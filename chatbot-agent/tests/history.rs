@@ -232,3 +232,22 @@ fn custom_tool_calls_receive_aborted_outputs() {
         vec![custom_call("custom"), custom_output("custom", "aborted")]
     );
 }
+
+#[test]
+fn message_items_round_trip_through_json() {
+    let item = ResponseItem::Message {
+        id: Some("item-1".to_owned()),
+        role: Role::User,
+        content: vec![
+            ContentItem::InputText("hello".to_owned()),
+            ContentItem::InputImage(ImageRef {
+                url: "data:image/png;base64,AA==".to_owned(),
+                detail: None,
+            }),
+            ContentItem::OutputText("hi".to_owned()),
+        ],
+        phase: None,
+    };
+    let value = serde_json::to_value(&item).expect("message serializes");
+    assert_eq!(serde_json::from_value::<ResponseItem>(value).unwrap(), item);
+}

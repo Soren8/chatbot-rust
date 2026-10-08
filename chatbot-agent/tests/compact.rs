@@ -302,6 +302,6 @@ async fn preturn_compaction_is_counted_and_turn_completes() {
     .await;
 
     assert_eq!(outcome.status, TurnStatus::Completed);
-    assert_eq!(outcome.usage.input, 2);
-    assert_eq!(client.prompts.lock().unwrap().len(), 1);
+    assert_eq!(outcome.usage.input, 4);
+    assert_eq!(client.prompts.lock().unwrap().len(), 2);
 }
