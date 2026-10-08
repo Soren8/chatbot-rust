@@ -39,6 +39,45 @@
     50% { opacity: 0.5; }
 }
 
+#agent-terminal {
+    margin-top: 0.75rem;
+    padding: 0.5rem;
+    border: 1px solid #555;
+    border-radius: 4px;
+    background: #111;
+}
+
+#agent-terminal .terminal-view-accessories {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-bottom: 0.5rem;
+}
+
+#agent-terminal .terminal-view-accessories button,
+#agent-terminal .terminal-view-lease button {
+    color: inherit;
+    background: #303030;
+    border: 1px solid #666;
+    border-radius: 3px;
+    padding: 0.2rem 0.55rem;
+}
+
+#agent-terminal .terminal-view-host {
+    height: min(40vh, 24rem);
+    min-height: 12rem;
+}
+
+#agent-terminal .terminal-view-lease,
+#agent-terminal .terminal-view-note {
+    margin-top: 0.4rem;
+    color: #bbb;
+}
+
+#agent-terminal .xterm {
+    height: 100%;
+}
+
 /* Message styling */
 .message {
     margin-bottom: 3px;

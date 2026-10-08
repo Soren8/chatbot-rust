@@ -14,6 +14,8 @@
     var panel = doc.getElementById('agent-area');
     var chat = doc.getElementById('chat-area');
     var view = null;
+    var terminalView = null;
+    var selectedThreadId = null;
     var opened = false;
 
     function persist(value) {
@@ -45,6 +47,27 @@
       var syncFactory = root.ChatThreadSync;
       var rendererFactory = root.ChatThreadRenderer;
       var approvalsFactory = root.ChatApprovals;
+      var terminalButton = doc.getElementById('agent-terminal-button');
+      var terminalContainer = doc.getElementById('agent-terminal');
+      var terminalFactory = root.ChatTerminalView;
+      if (terminalFactory && terminalButton && terminalContainer) {
+        terminalView = terminalFactory.createTerminalView({
+          document: doc,
+          WebSocket: win && win.WebSocket,
+          Terminal: win && win.Terminal,
+          FitAddon: win && win.FitAddon,
+          WebLinksAddon: win && win.WebLinksAddon,
+          location: win && win.location,
+          fetch: fetcher,
+          csrfToken: function () { return csrf && csrf.getAttribute('content') || ''; },
+          encKey: function () { return win && win.EncKey && win.EncKey.getKeyForRequestSync() || ''; }
+        });
+        terminalButton.addEventListener('click', function () {
+          if (selectedThreadId) terminalView.create(terminalContainer, selectedThreadId).catch(function (error) {
+            terminalContainer.textContent = error && error.message || 'Unable to create terminal';
+          });
+        });
+      }
       var renderer = rendererFactory && rendererFactory.createThreadRenderer({
         document: doc,
         diffView: root.ChatDiffView,
@@ -57,10 +80,17 @@
       var approvals = approvalsFactory && approvalsFactory.createApprovals({ document: doc, fetch: fetcher, idempotencyKey: idempotencyKey });
       var csrf = doc.querySelector && doc.querySelector('meta[name="csrf-token"]');
       var reducer = state && function (current, event) { return state.reduce(current, event); };
+      var threadFetch = function (url, options) {
+        if ((!options || options.method === 'GET') && typeof url === 'string') {
+          var match = url.match(/^\/threads\/([^/?]+)$/);
+          if (match) selectedThreadId = decodeURIComponent(match[1]);
+        }
+        return fetcher(url, options);
+      };
       view = root.ChatThreadView.createThreadView({
         document: doc,
         window: win,
-        fetch: fetcher,
+        fetch: threadFetch,
         idempotencyKey: idempotencyKey,
         csrfToken: csrf && csrf.getAttribute('content'),
         threadList: doc.getElementById('agent-thread-list'),
@@ -80,6 +110,11 @@
           return syncFactory.createThreadSync({ fetch: fetcher, reducer: reducer, onState: callbacks.onState, onError: callbacks.onError });
         } : undefined
       });
+      var originalOpen = view.open;
+      view.open = function (id, initialState) {
+        selectedThreadId = String(id || '');
+        return originalOpen.call(view, id, initialState);
+      };
       return view;
     }
     function setOpen(value, save) {
