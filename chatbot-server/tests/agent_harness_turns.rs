@@ -20,7 +20,7 @@ use chatbot_core::{
     account_service::AccountService,
     agent_log::{AgentLog, ThreadId},
     agent_thread::{
-        ApprovalKind, CompactionPhase, EventBody, FileChangeEntry, FileChangeKind, ItemStatus,
+        AgentStateSummary, ApprovalKind, CollabTool, CompactionPhase, EventBody, FileChangeEntry, FileChangeKind, ItemStatus,
         PlanStep, PlanStepStatus, ReviewDecision, ThreadEvent, ThreadItem, TurnStatus,
     },
     enc_key::EncryptionKey,
@@ -154,7 +154,8 @@ while IFS= read -r line; do
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"contextCompaction","id":"k1"}}}'
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"enteredReviewMode","id":"v1","review":"current changes"}}}'
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"imageView","id":"g1","path":"/work/a.png"}}}'
-      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"collabAgentToolCall","id":"a1","tool":"spawnAgent","status":"completed","agentsStates":{},"receiverThreadIds":[],"senderThreadId":"cx-thread"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"collabAgentToolCall","id":"a1","tool":"spawnAgent","status":"completed","prompt":"look","agentsStates":{"child-1":{"status":"pendingInit"}},"receiverThreadIds":["child-1"],"senderThreadId":"cx-thread"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"subAgentActivity","id":"a2","agentPath":"/root/explorer","agentThreadId":"child-1","kind":"completed"}}}'
       printf '%s\n' '{"method":"turn/plan/updated","params":{"threadId":"cx-thread","turnId":"cx-turn","explanation":"why","plan":[{"step":"read","status":"inProgress"}]}}'
       echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
     *'turn/start'*edit*)
@@ -804,7 +805,22 @@ async fn codex_items_are_normalized_into_thread_items() {
         "{items:#?}"
     );
     assert!(
-        has(&|item| matches!(item, ThreadItem::Unknown { kind, .. } if kind == "collabAgentToolCall")),
+        has(&|item| matches!(
+            item,
+            ThreadItem::SubagentCall { tool: CollabTool::SpawnAgent, target_paths, prompt, states, status: ItemStatus::Completed, .. }
+                if target_paths == &["child-1"]
+                    && prompt.as_deref() == Some("look")
+                    && states == &[AgentStateSummary { path: "child-1".into(), status: "pending_init".into() }]
+        )),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(
+            item,
+            ThreadItem::SubagentCall { tool: CollabTool::Wait, target_paths, states, status: ItemStatus::Completed, .. }
+                if target_paths == &["/root/explorer"]
+                    && states == &[AgentStateSummary { path: "/root/explorer".into(), status: "completed".into() }]
+        )),
         "{items:#?}"
     );
     let plan = vec![PlanStep {

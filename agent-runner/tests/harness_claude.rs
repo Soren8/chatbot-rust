@@ -56,6 +56,28 @@ fn fixture_maps_expected_events_and_pairs_items() {
 }
 
 #[test]
+fn subagent_calls_summarize_their_child_messages() {
+    let mut mapper = ClaudeMapper::new("turn-1", "claude-sonnet-4-6");
+    let lines = [
+        json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Agent","input":{"subagent_type":"Explore","description":"find it","prompt":"look around"}}]}}),
+        json!({"type":"assistant","parent_tool_use_id":"t1","message":{"id":"m2","content":[{"type":"text","text":"child text"},{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"ls"}}]}}),
+        json!({"type":"user","parent_tool_use_id":"t1","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"a"}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"found"}]}}),
+    ];
+    let events: Vec<_> = lines.iter().flat_map(|line| mapper.map(line)).collect();
+    assert_eq!(events.len(), 2, "{events:#?}");
+    let started = &events[0].body["item"];
+    assert_eq!(started["type"], "subagent_call");
+    assert_eq!(started["prompt"], "look around");
+    assert_eq!(started["target_paths"], json!(["Explore"]));
+    assert_eq!(started["states"], json!([{"path":"Explore","status":"running"}]));
+    let done = &events[1].body["item"];
+    assert_eq!(done["id"], started["id"]);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["states"], json!([{"path":"Explore","status":"completed"}]));
+}
+
+#[test]
 fn missing_result_fails_turn() {
     let mut mapper = ClaudeMapper::new("turn-1", "claude-sonnet-4-6");
     let event = mapper.finish_without_result(Some(7)).remove(0);

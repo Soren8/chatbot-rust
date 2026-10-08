@@ -262,6 +262,34 @@ impl CodexMapper {
                 json!({"type":"review","id":id,"entered":kind == "enteredReviewMode"})
             }
             "imageView" => json!({"type":"image_view","id":id,"path":item["path"]}),
+            "collabAgentToolCall" => {
+                let tool = match item["tool"].as_str().unwrap_or_default() {
+                    "spawnAgent" => "spawn_agent",
+                    "resumeAgent" => "resume_agent",
+                    "wait" => "wait",
+                    "closeAgent" | "interruptAgent" => "close_agent",
+                    "listAgents" => "list_agents",
+                    _ => "send_input",
+                };
+                let states = item["agentsStates"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(path, state)| json!({"path":path,"status":snake_case(state["status"].as_str().unwrap_or_default())}))
+                    .collect::<Vec<_>>();
+                json!({"type":"subagent_call","id":id,"tool":tool,"target_paths":item["receiverThreadIds"].as_array().cloned().unwrap_or_default(),"prompt":item.get("prompt"),"states":states,"status":status(&item["status"])})
+            }
+            "subAgentActivity" => {
+                let activity = item["kind"].as_str().unwrap_or_default();
+                let tool = match activity {
+                    "started" => "spawn_agent",
+                    "interacted" => "send_input",
+                    "interrupted" => "close_agent",
+                    _ => "wait",
+                };
+                let path = item["agentPath"].as_str().unwrap_or_default();
+                json!({"type":"subagent_call","id":id,"tool":tool,"target_paths":[path],"states":[{"path":path,"status":activity}],"status":"completed"})
+            }
             _ => json!({"type":"unknown","id":id,"kind":kind,"payload":item}),
         }
     }
@@ -581,6 +609,18 @@ async fn read_stderr(mut stderr: ChildStderr, ring: Arc<Mutex<Vec<u8>>>) {
 }
 
 /// Codex item statuses are camelCase (`inProgress`).
+/// `pendingInit` → `pending_init`.
+fn snake_case(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 4);
+    for c in value.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
 fn status(value: &Value) -> Value {
     match value.as_str() {
         Some("inProgress") => json!("in_progress"),

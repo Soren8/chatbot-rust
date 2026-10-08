@@ -125,6 +125,13 @@ impl ClaudeMapper {
 
     pub fn map(&mut self, line: &Value) -> Vec<NormalizedEvent> {
         let mut events = Vec::new();
+        // A subagent's own messages are summarized by its `subagent_call` item.
+        if line
+            .get("parent_tool_use_id")
+            .is_some_and(|parent| !parent.is_null())
+        {
+            return events;
+        }
         match line.get("type").and_then(Value::as_str).unwrap_or_default() {
             "system" => {
                 let subtype = line
@@ -288,8 +295,13 @@ impl ClaudeMapper {
         } else if name == "TodoWrite" {
             let steps = input.get("todos").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(|step| json!({"step":step.get("content").and_then(Value::as_str).unwrap_or(""),"status":match step.get("status").and_then(Value::as_str){Some("completed")=>"completed",Some("in_progress")=>"in_progress",_=>"pending"}})).collect::<Vec<_>>();
             json!({"type":"plan","id":id,"steps":steps})
-        } else if name == "Task" {
-            json!({"type":"subagent_call","id":id,"tool":"spawn_agent","target_paths":[],"prompt":input.get("prompt").cloned().unwrap_or(Value::Null),"states":[],"status":"in_progress"})
+        } else if name == "Task" || name == "Agent" {
+            let agent = input
+                .get("subagent_type")
+                .or_else(|| input.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("subagent");
+            json!({"type":"subagent_call","id":id,"tool":"spawn_agent","target_paths":[agent],"prompt":input.get("prompt").cloned().unwrap_or(Value::Null),"states":[{"path":agent,"status":"running"}],"status":"in_progress"})
         } else if name.starts_with("mcp__") {
             let mut parts = name.splitn(3, "__");
             let _ = parts.next();
@@ -331,9 +343,18 @@ impl ClaudeMapper {
             Some("file_change") => {
                 item["status"] = json!(if is_error { "failed" } else { "completed" })
             }
-            Some("mcp_tool_call" | "tool_call" | "subagent_call") => {
+            Some("mcp_tool_call" | "tool_call") => {
                 item["status"] = json!(if is_error { "failed" } else { "completed" });
                 item["output"] = json!({"type":"text","text":text});
+            }
+            Some("subagent_call") => {
+                let status = if is_error { "failed" } else { "completed" };
+                item["status"] = json!(status);
+                if let Some(states) = item["states"].as_array_mut() {
+                    for state in states {
+                        state["status"] = json!(status);
+                    }
+                }
             }
             _ => {}
         }

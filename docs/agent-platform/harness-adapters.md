@@ -206,8 +206,15 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   message itself. `imageView` becomes `ImageView`. `contextCompaction`
   becomes `ContextCompaction` with phase `started` on `item/started` and
   `completed` on `item/completed`; Codex reports no token counts, so both are
-  0. `collabAgentToolCall` and `subAgentActivity` stay `Unknown { kind }`
-  until their agent states are mapped.
+  0. `collabAgentToolCall` becomes `SubagentCall`: `tool` maps `spawnAgent`,
+  `resumeAgent`, `wait` and `listAgents` directly, `closeAgent` and
+  `interruptAgent` to `close_agent`, and `sendInput`, `sendMessage` and
+  `followupTask` to `send_input`; `receiverThreadIds` become `target_paths`
+  and each `agentsStates` entry an `AgentStateSummary` with a snake_case
+  status. `subAgentActivity` becomes a completed `SubagentCall` targeting its
+  `agentPath`, with the activity kind as that agent's status and `tool`
+  `spawn_agent` (started), `send_input` (interacted), `close_agent`
+  (interrupted) or `wait` (completed).
 - `POST /threads/{id}/compact` returns `400 unsupported_runtime` for harness
   threads; each harness manages its own context.
 
@@ -345,6 +352,12 @@ claude -p --output-format stream-json --input-format stream-json --verbose
 | `tool_use` `WebSearch`/`WebFetch` | `WebSearch` / `ToolCall` |
 | `tool_use` `TodoWrite` | `Plan` (`ItemUpdated`) |
 | `tool_use` `Task` (subagent) + messages with `parent_tool_use_id` | `SubagentCall`, child messages nested under it |
+
+The runner accepts `Task` and `Agent` as the subagent tool. Its
+`SubagentCall` targets `subagent_type` (else `description`) with one agent
+state, `running` until the tool result arrives and then `completed` or
+`failed`. Lines carrying a `parent_tool_use_id` are the subagent's own
+messages and tool calls; they are not mirrored as items of the parent thread.
 | `tool_use` `mcp__*` | `McpToolCall` |
 | `result` (`subtype: success \| error_*`, `usage`, `total_cost_usd`) | `TokenCount` (usage `Reported`, cost marked estimate) + `TurnCompleted` |
 | process exit without `result` | `TurnCompleted { Failed }` |

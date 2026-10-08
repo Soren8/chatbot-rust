@@ -77,6 +77,29 @@ fn fixture_maps_deltas_and_lifecycle_to_shared_ids() {
 }
 
 #[test]
+fn collab_items_become_subagent_calls() {
+    let mut mapper = CodexMapper::new("turn-1", "gpt-5-codex");
+    let events = mapper.map(&json!({"method":"item/completed","params":{"threadId":"t","turnId":"u","item":{
+        "type":"collabAgentToolCall","id":"a1","tool":"sendMessage","status":"inProgress","prompt":"go",
+        "agentsStates":{"child":{"status":"pendingInit"}},"receiverThreadIds":["child"],"senderThreadId":"t"
+    }}}));
+    let item = &events[0].body["item"];
+    assert_eq!(item["type"], "subagent_call");
+    assert_eq!(item["tool"], "send_input");
+    assert_eq!(item["status"], "in_progress");
+    assert_eq!(item["prompt"], "go");
+    assert_eq!(item["target_paths"], json!(["child"]));
+    assert_eq!(item["states"], json!([{"path":"child","status":"pending_init"}]));
+
+    let events = mapper.map(&json!({"method":"item/completed","params":{"threadId":"t","turnId":"u","item":{
+        "type":"subAgentActivity","id":"a2","agentPath":"/root/worker","agentThreadId":"child","kind":"started"
+    }}}));
+    let item = &events[0].body["item"];
+    assert_eq!(item["tool"], "spawn_agent");
+    assert_eq!(item["states"], json!([{"path":"/root/worker","status":"started"}]));
+}
+
+#[test]
 fn server_approval_response_shapes_are_method_specific() {
     assert_eq!(
         approval_response("item/commandExecution/requestApproval", "accept")["decision"],
