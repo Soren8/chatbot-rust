@@ -138,6 +138,21 @@
       var line = node('div', 'small mb-1');
       text(line, repo.owner + '/' + repo.name + ' · ' + repo.branch + ' → ' + repo.base_branch + (repo.private ? ' · private' : ' · public'));
       parent.appendChild(line);
+      var git = node('div', 'small mb-1');
+      parent.appendChild(git);
+      button(parent, 'Refresh status', null, function () {
+        var target = threadId;
+        request('GET', threadPath('/repository')).then(function (result) {
+          var status = result && result.status;
+          if (target !== threadId || !status) return;
+          clear(git);
+          text(git, [
+            status.branch || 'detached HEAD',
+            status.ahead == null ? 'base not fetched' : status.ahead + ' ahead · ' + status.behind + ' behind',
+            status.changed ? status.changed + ' changed' : 'clean'
+          ].join(' · '));
+        }).catch(failed);
+      });
       button(parent, 'Push branch', null, function () {
         message('Pushing…');
         request('POST', threadPath('/push'), {}).then(function (result) { message('Pushed ' + result.branch); }).catch(failed);

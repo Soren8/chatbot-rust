@@ -118,8 +118,21 @@ async function main() {
   assert.equal(requests[sent + 1].url, '/github_connections');
   assert.equal(find(container, n => n.tagName === 'select').children.length, 2);
 
+  panel.render('t1', { repository, pull_requests: [] });
+  replies.push({ status: 200, body: { repository, status: { branch: 'main', ahead: 2, behind: 1, changed: 3 } } });
+  buttonNamed(container, 'Refresh status').click();
+  await tick();
+  const statusRequest = requests[requests.length - 1];
+  assert.equal(statusRequest.method + ' ' + statusRequest.url, 'GET /threads/t1/repository');
+  assert.equal(statusRequest.headers['X-CSRF-Token'], undefined);
+  assert.match(textOf(container), /main · 2 ahead · 1 behind · 3 changed/);
+  replies.push({ status: 200, body: { repository, status: { branch: null, ahead: null, behind: null, changed: 0 } } });
+  buttonNamed(container, 'Refresh status').click();
+  await tick();
+  assert.match(textOf(container), /detached HEAD · base not fetched · clean/);
+
   panel.render(null, null);
   assert.equal(container.hidden, true);
-  console.log('repository panel: attach, push, pull request, links, errors and connections passed');
+  console.log('repository panel: attach, push, pull request, links, errors, status and connections passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -232,6 +232,9 @@ reducer's `repository` and `pull_requests` fields, which come from
 - With a repository it shows `owner/name · agent branch → base · visibility`,
   a push button and a pull request form (title, description, draft), and
   links each opened pull request; only `https://` URLs become links.
+- "Refresh status" reads `GET /threads/{id}/repository` and shows
+  `branch · N ahead · M behind · K changed`, with "detached HEAD",
+  "base not fetched" and "clean" for the empty cases.
 - Server error codes are shown as plain messages; `git_failed` and
   `github_rejected` show GitHub's or git's own message.
 - Choosing a harness runtime adds a "Harness default" model option with an
