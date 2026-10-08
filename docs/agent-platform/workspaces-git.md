@@ -224,6 +224,8 @@ Model-run commands (`git push` typed by the agent) must not see tokens.
 - `git_push {remote_branch?, force?}` and `create_pull_request {title, body,
   base?, draft?}` are tools registered when the workspace repository has a
   GitHub connection. They go through approval (§4.3) and then `GitOp`.
+  `remote_branch` defaults to the thread's branch; pushing to the repository's
+  default branch is rejected so agents must use a pull request.
 - For `GitOp`, the runner runs git outside the inner sandbox with the helper
   socket available; the helper answers only for the repository URL in the
   current `GitOp` and only with the token delivered with it, then forgets it.

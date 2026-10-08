@@ -65,6 +65,7 @@ struct TrustInput {
 struct PushInput {
     #[serde(default)]
     force: bool,
+    remote_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -482,7 +483,7 @@ pub async fn push(request: Request<Body>) -> Result<Response<Body>, HttpError> {
     let (parts, body) = request.into_parts();
     let context = context(&parts).await?;
     let input: PushInput = parse(body).await?;
-    let branch = context.push(input.force).await?;
+    let branch = context.push(input.force, input.remote_branch).await?;
     json_response(StatusCode::OK, json!({"branch":branch}))
 }
 
@@ -498,9 +499,13 @@ pub async fn pull_request(request: Request<Body>) -> Result<Response<Body>, Http
 
 impl Context {
     /// Pushes the workspace HEAD to the thread's branch.
-    async fn push(&self, force: bool) -> Result<String, HttpError> {
+    async fn push(&self, force: bool, remote_branch: Option<String>) -> Result<String, HttpError> {
         let repository = self.attached().await?;
         self.check_publication(&repository)?;
+        let branch = remote_branch.unwrap_or_else(|| repository.branch.clone());
+        if !valid_branch_name(&branch) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "invalid remote branch name"));
+        }
         let token = self
             .token(
                 repository.connection_id,
@@ -508,17 +513,35 @@ impl Context {
                 GitPermission::Write,
             )
             .await?;
+        let remote = self
+            .github(
+                "GET",
+                format!("/repos/{}/{}", repository.owner, repository.name),
+                token.clone(),
+                None,
+            )
+            .await?;
+        let default_branch = remote
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .ok_or_else(github_unavailable)?;
+        if branch == default_branch {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "pushing to the default branch is not allowed; open a pull request instead",
+            ));
+        }
         let workspace = self.workspace();
         self.git(
             GitOpKind::Push {
                 worktree: workspace.to_string_lossy().into_owned(),
-                remote_branch: repository.branch.clone(),
+                remote_branch: branch.clone(),
                 force,
             },
             &token,
         )
         .await?;
-        Ok(repository.branch)
+        Ok(branch)
     }
 
     /// Opens a pull request from the thread's branch.
@@ -571,6 +594,26 @@ impl Context {
         .await?;
         Ok((number, url))
     }
+}
+
+fn valid_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch != "@"
+        && !branch.starts_with('-')
+        && !branch.ends_with('/')
+        && !branch.ends_with('.')
+        && !branch.contains(".lock")
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.contains("@{")
+        && !branch.bytes().any(|byte| {
+            byte <= b' '
+                || byte == 0x7f
+                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+        && branch.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && !part.ends_with('.') && !part.ends_with(".lock")
+        })
 }
 
 fn valid_segment(segment: &str) -> bool {
@@ -660,14 +703,23 @@ pub fn git_tools(
                 access: access.clone(),
                 thread_id,
             });
+            let default_branch = format!("agent/{}", short_id(thread_id));
             Arc::new(ApprovalGate::new(
                 tool,
                 broker.clone(),
                 GIT_APPROVAL_TIMEOUT,
-                move |call| ApprovalKind::McpTool {
-                    server: "github".into(),
-                    tool: kind.name().into(),
-                    args: tool_arguments(call),
+                move |call| {
+                    let mut args = tool_arguments(call);
+                    if matches!(kind, GitTool::Push) {
+                        let args = args.as_object_mut().expect("tool arguments are an object");
+                        args.entry("remote_branch")
+                            .or_insert_with(|| json!(default_branch));
+                    }
+                    ApprovalKind::McpTool {
+                        server: "github".into(),
+                        tool: kind.name().into(),
+                        args,
+                    }
                 },
                 thread_id,
                 sandbox,
@@ -704,8 +756,8 @@ impl ToolHandler for GitToolHandler {
     fn spec(&self) -> ToolSpec {
         let (description, parameters) = match self.kind {
             GitTool::Push => (
-                "Push the workspace HEAD to the thread's branch on GitHub",
-                json!({"type":"object","properties":{"force":{"type":"boolean"}},"additionalProperties":false}),
+                "Push the workspace HEAD to the requested branch on GitHub; the repository's default branch is not allowed",
+                json!({"type":"object","properties":{"remote_branch":{"type":"string","description":"Remote branch to push to; defaults to the thread's branch"},"force":{"type":"boolean"}},"additionalProperties":false}),
             ),
             GitTool::PullRequest => (
                 "Open a GitHub pull request from the thread's branch",
@@ -741,7 +793,7 @@ impl ToolHandler for GitToolHandler {
                     GitTool::Push => {
                         let input: PushInput = serde_json::from_value(arguments)
                             .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"))?;
-                        let branch = context.push(input.force).await?;
+                        let branch = context.push(input.force, input.remote_branch).await?;
                         Ok(format!("pushed to {branch}"))
                     }
                     GitTool::PullRequest => {

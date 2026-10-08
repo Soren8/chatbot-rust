@@ -820,6 +820,116 @@ async fn repository_routes_check_runner_attachment_credentials_and_privacy() {
 }
 
 #[tokio::test]
+async fn native_git_push_can_target_remote_branch_but_rejects_default_branch() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("git_push", json!({"remote_branch":"agent/custom"})),
+        message("pushed"),
+        tool_call("git_push", json!({"remote_branch":"main"})),
+        message("rejected"),
+    ])
+    .await;
+    let setup = Setup::with_model(port);
+    let alice = setup.actor();
+    let (status, created) = setup
+        .post(
+            &alice,
+            "/threads",
+            json!({
+                "runtime":"native", "privacy":"private", "custody":"attended",
+                "title":"Repo", "settings":{"model":"local"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: ThreadId = serde_json::from_value(created["thread"]["id"].clone()).unwrap();
+    let path = format!("/threads/{id}");
+    let connection = setup.token_connection(&alice).await;
+    let (status, attached) = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":connection,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{attached}");
+    let workspace = setup.workspace(id);
+    std::fs::write(workspace.join("CHANGE.md"), "agent work\n").unwrap();
+    git(&workspace, &["add", "CHANGE.md"]);
+    git(&workspace, &["commit", "-q", "-m", "agent change"]);
+    let head = git(&workspace, &["rev-parse", "HEAD"]);
+    let bare = setup.dir.path().join("remotes/octo/repo.git");
+    let main_before = git(&bare, &["rev-parse", "refs/heads/main"]);
+    let mut events = setup.events(id).await;
+
+    for (input, expected_approval) in [
+        ("publish custom branch", Some("agent/custom")),
+        ("reject default branch", None),
+    ] {
+        let (status, body) = setup
+            .post(
+                &alice,
+                &format!("{path}/turns"),
+                json!({
+                    "input":[{"type":"text","text":input}],
+                    "settings":{"model":"local","permission_profile":"auto"}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let mut approvals = Vec::new();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                match &event.body {
+                    EventBody::ApprovalRequested { request } => {
+                        approvals.push(serde_json::to_value(&request.kind).unwrap());
+                        let (status, body) = setup
+                            .post(
+                                &alice,
+                                &format!("{path}/approvals/{}", request.id),
+                                json!({"decision":"approved"}),
+                            )
+                            .await;
+                        assert_eq!(status, StatusCode::OK, "{body}");
+                    }
+                    EventBody::TurnCompleted { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("turn completes");
+        match expected_approval {
+            Some(branch) => {
+                assert_eq!(approvals.len(), 1, "{approvals:?}");
+                assert_eq!(approvals[0]["args"]["remote_branch"], branch);
+                assert_eq!(
+                    git(&bare, &["rev-parse", "refs/heads/agent/custom"]),
+                    head
+                );
+            }
+            None => {
+                assert_eq!(approvals.len(), 1, "{approvals:?}");
+                assert_eq!(approvals[0]["args"]["remote_branch"], "main");
+                assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), main_before);
+            }
+        }
+    }
+
+    let tool_outputs: Vec<String> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|request| request["messages"].as_array().unwrap().iter())
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(tool_outputs.last().unwrap(), "git_push failed: {\"error\":\"pushing to the default branch is not allowed; open a pull request instead\"}");
+    assert!(tool_outputs.iter().any(|output| output == "pushed to agent/custom"));
+}
+
+#[tokio::test]
 async fn native_turns_push_and_open_pull_requests_through_approved_tools() {
     let _guard = serial();
     let (port, requests) = model_server(vec![
