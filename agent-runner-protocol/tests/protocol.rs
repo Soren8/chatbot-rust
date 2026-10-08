@@ -59,7 +59,7 @@ fn serde_round_trip_every_variant_and_tool_call_shape() {
         },
         RunnerBody::ReadContextFiles {
             cwd: "/work".into(),
-            project_root: "/work".into(),
+            max_bytes: 32768,
         },
         RunnerBody::Snapshot {
             worktree: "w".into(),

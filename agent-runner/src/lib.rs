@@ -1,3 +1,4 @@
+pub mod context;
 pub mod git;
 pub mod harness;
 mod pty;

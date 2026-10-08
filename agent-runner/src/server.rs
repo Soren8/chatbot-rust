@@ -452,6 +452,19 @@ async fn handle_frame(
                 let _ = send(&tx, reply_to, body).await;
             });
         }
+        RunnerBody::ReadContextFiles { cwd, max_bytes } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let files =
+                    crate::context::read_context_files(Path::new(&cwd), max_bytes as usize).await;
+                let body = RunnerBody::ContextFilesReport {
+                    project_root: files.project_root,
+                    docs: files.docs,
+                    skills: files.skills,
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
         RunnerBody::GitStatus { worktree, base } => {
             let tx = tx.clone();
             tokio::spawn(async move {

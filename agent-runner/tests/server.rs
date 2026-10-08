@@ -381,3 +381,43 @@ async fn git_status_reports_branch_divergence_and_changes() {
         }
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_context_files_replies_with_docs_and_skills() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    std::fs::write(repo.path().join("AGENTS.md"), "be careful").unwrap();
+    let skill = repo.path().join(".agents/skills/ship");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: ship\ndescription: Ship it\n---\n").unwrap();
+    let cwd = repo.path().to_string_lossy().into_owned();
+
+    let (mut client, _task) = connect("secret").await;
+    let mut decoder = FrameDecoder::default();
+    recv_frame(&mut client, &mut decoder).await;
+
+    send_frame(
+        &mut client,
+        &frame(
+            2,
+            RunnerBody::ReadContextFiles {
+                cwd: cwd.clone(),
+                max_bytes: 1024,
+            },
+        ),
+    )
+    .await;
+    let RunnerBody::ContextFilesReport {
+        project_root,
+        docs,
+        skills,
+    } = recv_reply(&mut client, &mut decoder, 2).await
+    else {
+        panic!("expected context files report");
+    };
+    assert_eq!(project_root.as_deref(), Some(cwd.as_str()));
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].contents, "be careful");
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "ship");
+}

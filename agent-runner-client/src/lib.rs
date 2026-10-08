@@ -9,7 +9,9 @@ use agent_runner_protocol::{
     FrameDecoder, FrameId, GitOpKind, IssuedIds, PROTOCOL_VERSION, ProtocolViolation, PtySessionId,
     RunnerBody, RunnerFrame, encode_frame,
 };
-pub use agent_runner_protocol::{CallId, EnvironmentSpec, ThreadId, ToolOutput, TurnId};
+pub use agent_runner_protocol::{
+    CallId, ContextDoc, EnvironmentSpec, SkillEntry, ThreadId, ToolOutput, TurnId,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
@@ -425,6 +427,29 @@ impl RunnerClient {
         {
             RunnerBody::SnapshotsPruned { deleted } => Ok(deleted),
             _ => Err(ClientError::Frame("unexpected prune reply".to_owned())),
+        }
+    }
+
+    /// `(project_root, docs, skills)` for `cwd`; see
+    /// [`RunnerBody::ContextFilesReport`].
+    pub async fn read_context_files(
+        &self,
+        cwd: impl Into<String>,
+        max_bytes: u32,
+    ) -> Result<(Option<String>, Vec<ContextDoc>, Vec<SkillEntry>), ClientError> {
+        match self
+            .request(RunnerBody::ReadContextFiles {
+                cwd: cwd.into(),
+                max_bytes,
+            })
+            .await?
+        {
+            RunnerBody::ContextFilesReport {
+                project_root,
+                docs,
+                skills,
+            } => Ok((project_root, docs, skills)),
+            _ => Err(ClientError::Frame("unexpected context files reply".to_owned())),
         }
     }
 

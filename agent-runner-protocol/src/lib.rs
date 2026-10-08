@@ -70,10 +70,6 @@ pub enum RunnerBody {
     PtyKill {
         session_id: PtySessionId,
     },
-    ReadContextFiles {
-        cwd: String,
-        project_root: String,
-    },
     Snapshot {
         worktree: String,
         ref_name: String,
@@ -119,6 +115,11 @@ pub enum RunnerBody {
     },
     HarnessStop {
         harness_session_id: HarnessSessionId,
+    },
+    /// Project docs and repository skills for `cwd` (agent-loop.md §6.2–§6.3).
+    ReadContextFiles {
+        cwd: String,
+        max_bytes: u32,
     },
     /// Branch, divergence from `base` and changed-path count of a worktree.
     GitStatus {
@@ -201,10 +202,30 @@ pub enum RunnerBody {
         behind: Option<u32>,
         changed: u32,
     },
+    /// `docs` are root-first; `project_root` is the nearest `.git` ancestor.
+    ContextFilesReport {
+        project_root: Option<String>,
+        docs: Vec<ContextDoc>,
+        skills: Vec<SkillEntry>,
+    },
     Error {
         code: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextDoc {
+    pub path: String,
+    pub contents: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillEntry {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub allow_implicit_invocation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -402,6 +423,7 @@ impl IssuedIds {
             | RunnerBody::SnapshotsPruned { .. }
             | RunnerBody::GitOpDone
             | RunnerBody::GitStatusReport { .. }
+            | RunnerBody::ContextFilesReport { .. }
             | RunnerBody::Error { .. } => Ok(()),
             _ => Err(ProtocolViolation::Direction),
         }
