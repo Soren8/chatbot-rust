@@ -425,17 +425,20 @@ async fn run_protocol(
     turn: CodexTurn,
 ) {
     let mut input = BufWriter::new(stdin);
-    if write_message(&mut input, &initialize_request())
-        .await
-        .is_err()
-    {
-        return;
-    }
     let mut decoder = JsonlDecoder::new();
     let mut mapper = CodexMapper::new(
         turn.turn_id.clone(),
         turn.model.clone().unwrap_or_else(|| "unknown".into()),
     );
+    if write_message(&mut input, &initialize_request())
+        .await
+        .is_err()
+    {
+        for event in mapper.finish_without_result(None) {
+            let _ = tx.send(event).await;
+        }
+        return;
+    }
     let mut chunk = [0u8; 8192];
     let mut initialized = false;
     let mut thread_id = String::new();
