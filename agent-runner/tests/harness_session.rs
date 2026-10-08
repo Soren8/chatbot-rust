@@ -638,6 +638,16 @@ async fn claude_permission_prompts_are_answered_through_the_runner() {
         json!({"behavior":"allow","updatedInput":fetch})
     );
 
+    let other = json!({"url":"https://example.org"});
+    let refetched = call(9, "mcp__docs__fetch", other.clone());
+    assert_eq!(
+        within(refetched).await,
+        json!({"behavior":"allow","updatedInput":other})
+    );
+    let _rerun = call(10, "Bash", bash.clone());
+    let approval = next_approval(&mut client, &mut decoder).await;
+    assert_eq!(approval["kind"], "exec");
+
     std::fs::write(dir.path().join("release"), "").unwrap();
     loop {
         let frame = read_frame(&mut client, &mut decoder).await;

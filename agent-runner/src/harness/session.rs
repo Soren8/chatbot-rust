@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -293,6 +293,7 @@ impl HarnessSessions {
         let approvals = approvals.map(|server| ClaudeApprovals {
             server,
             pending: HashMap::new(),
+            granted: HashSet::new(),
             next: 0,
         });
         tokio::spawn(run_session(
@@ -713,7 +714,10 @@ async fn run_session(
                         let _ = session.answer(&request_id, &answer).await;
                     } else if let Some(approvals) = &mut approvals {
                         match approvals.pending.remove(&request_id) {
-                            Some((input, reply)) => {
+                            Some((grant, input, reply)) => {
+                                if answer["decision"] == "acceptForSession" {
+                                    approvals.granted.insert(grant);
+                                }
                                 let _ = reply.send(permission_result(&answer, input));
                             }
                             None => {
@@ -770,10 +774,14 @@ async fn run_session(
     }
 }
 
-/// Permission prompts of a Claude session waiting for the user's answer.
+/// Permission prompts of a Claude session waiting for the user's answer,
+/// keyed by request id with their session grant.
 struct ClaudeApprovals {
     server: ApprovalServer,
-    pending: HashMap<String, (Value, oneshot::Sender<Value>)>,
+    pending: HashMap<String, (String, Value, oneshot::Sender<Value>)>,
+    /// Grants approved for the session; matching prompts are allowed
+    /// without asking.
+    granted: HashSet<String>,
     next: u64,
 }
 
@@ -783,16 +791,34 @@ async fn next_permission(approvals: &mut Option<ClaudeApprovals>) -> Value {
     let Some(approvals) = approvals else {
         return std::future::pending().await;
     };
-    let Some(request) = approvals.server.next().await else {
-        return std::future::pending().await;
-    };
-    approvals.next += 1;
-    let request_id = format!("permission-{}", approvals.next);
-    let body = permission_approval(&request_id, &request.tool_name, &request.input);
-    approvals
-        .pending
-        .insert(request_id, (request.input, request.reply));
-    body
+    loop {
+        let Some(request) = approvals.server.next().await else {
+            return std::future::pending().await;
+        };
+        let grant = session_grant(&request.tool_name, &request.input);
+        if approvals.granted.contains(&grant) {
+            let _ = request
+                .reply
+                .send(json!({"behavior":"allow","updatedInput":request.input}));
+            continue;
+        }
+        approvals.next += 1;
+        let request_id = format!("permission-{}", approvals.next);
+        let body = permission_approval(&request_id, &request.tool_name, &request.input);
+        approvals
+            .pending
+            .insert(request_id, (grant, request.input, request.reply));
+        return body;
+    }
+}
+
+/// What "approve for session" covers: one Bash command, or every call of
+/// any other tool.
+fn session_grant(tool: &str, input: &Value) -> String {
+    match tool {
+        "Bash" => format!("Bash\n{}", input["command"].as_str().unwrap_or_default()),
+        _ => tool.to_owned(),
+    }
 }
 
 /// Bash prompts become exec approvals and file edits patch approvals; any
