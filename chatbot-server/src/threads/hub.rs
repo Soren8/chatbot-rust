@@ -24,6 +24,7 @@ pub struct LoadedThread {
     pub requests: Arc<super::requests::ServerRequestBroker>,
     pub events: broadcast::Sender<Arc<ThreadEvent>>,
     pub grants: Arc<super::grants::ExecGrants>,
+    resume_pending: AsyncMutex<bool>,
 }
 
 impl ThreadHub {
@@ -67,6 +68,7 @@ impl ThreadHub {
             requests: Arc::new(super::requests::ServerRequestBroker::new(owner.to_owned(), id, self.log.clone())),
             events: broadcast::channel(1024).0,
             grants: Arc::new(super::grants::ExecGrants::default()),
+            resume_pending: AsyncMutex::new(false),
         });
         {
             let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -93,6 +95,10 @@ impl ThreadHub {
         let id = loaded.id;
         let run_key = loaded.run_key.clone();
         let grants = loaded.grants.clone();
+        let custody = self
+            .log
+            .get_thread(&loaded.owner, loaded.id)?
+            .map(|thread| thread.custody);
         let (open, approvals) = tokio::task::spawn_blocking(move || {
             let mut open = None;
             let mut approvals = Vec::new();
@@ -131,6 +137,7 @@ impl ThreadHub {
         turn.status = agent_thread::TurnStatus::Interrupted;
         turn.completed_at_ms = Some(now);
         let turn_id = turn.id;
+        let resume = custody == Some(chatbot_core::agent_log::CustodyMode::RunKey);
         let mut events: Vec<EventBody> = approvals
             .into_iter()
             .map(|request_id| EventBody::ApprovalResolved {
@@ -149,7 +156,11 @@ impl ThreadHub {
         loaded
             .emit_many(self.log.clone(), Some(turn_id), EventOrigin::Control, events, now)
             .await
-            .map(|_| ())
+            .map(|_| ())?;
+        if resume {
+            *loaded.resume_pending.lock().await = true;
+        }
+        Ok(())
     }
 
     /// Whether any loaded thread of `owner` attached to `workspace_id` has a
@@ -215,6 +226,11 @@ impl ThreadHub {
 }
 
 impl LoadedThread {
+    pub async fn take_resume_pending(&self) -> bool {
+        let mut pending = self.resume_pending.lock().await;
+        std::mem::take(&mut *pending)
+    }
+
     pub async fn actor(
         self: &Arc<Self>,
         log: Arc<AgentLog>,
@@ -431,7 +447,7 @@ mod tests {
                     conversation_id: None,
                     runtime: RuntimeKind::Native,
                     privacy: PrivacyLevel::Private,
-                    custody: chatbot_core::agent_log::CustodyMode::RunKey,
+                    custody: chatbot_core::agent_log::CustodyMode::Attended,
                 },
                 &key,
                 1,
@@ -509,5 +525,48 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(count, events.len(), "recovery runs once");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_key_restart_marks_continuation_for_next_start() {
+        use chatbot_core::agent_thread::{TurnStatus, TurnSummary};
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(AgentLog::open(dir.path()).unwrap());
+        let key = EncryptionKey::from_header_value("hub-runkey-restart").unwrap();
+        let (index, _) = log
+            .create_thread(
+                NewThread {
+                    owner: "alice".into(),
+                    conversation_id: None,
+                    runtime: RuntimeKind::Native,
+                    privacy: PrivacyLevel::Private,
+                    custody: chatbot_core::agent_log::CustodyMode::RunKey,
+                },
+                &key,
+                1,
+            )
+            .unwrap();
+        let turn_id = TurnId::new();
+        let before = ThreadHub::new(log.clone())
+            .load("alice", index.id, &key)
+            .await
+            .unwrap();
+        before.emit_many(log.clone(), Some(turn_id), EventOrigin::Native, vec![
+            EventBody::TurnStarted { turn: TurnSummary {
+                id: turn_id, ordinal: 0, status: TurnStatus::InProgress,
+                started_at_ms: 2, completed_at_ms: None, usage: Default::default(), model: "local".into(),
+            }},
+        ], 2).await.unwrap();
+        let after = ThreadHub::new(log.clone()).load("alice", index.id, &key).await.unwrap();
+        assert!(after.take_resume_pending().await, "Run-key recovery queues one continuation");
+        assert!(!after.take_resume_pending().await, "continuation is claimed once");
+        let events: Vec<_> = log.read("alice", index.id, &after.run_key, 0, usize::MAX).unwrap()
+            .iter().map(|record| agent_thread::decode(index.id, record).unwrap()).collect();
+        let starts: Vec<_> = events.iter().filter_map(|event| match &event.body {
+            EventBody::TurnStarted { turn } => Some(turn.id), _ => None,
+        }).collect();
+        assert_eq!(starts, vec![turn_id], "actor start happens on the next request path");
+        assert!(events.iter().any(|event| matches!(&event.body,
+            EventBody::TurnCompleted { turn } if turn.id == turn_id && turn.status == TurnStatus::Interrupted)));
     }
 }

@@ -1054,8 +1054,14 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
             .map_err(map_log)?;
     }
     let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
+    let mut turn_input = input.input;
+    if loaded.take_resume_pending().await {
+        turn_input.insert(0, agent_thread::UserInput::Text {
+            text: "The previous turn was interrupted by a server restart. Continue the task from where it stopped.".into(),
+        });
+    }
     let Some((turn_id, queued)) = actor
-        .start_or_queue(input.input, backend, steer_if_active)
+        .start_or_queue(turn_input, backend, steer_if_active)
         .await
     else {
         return Err(api_error(

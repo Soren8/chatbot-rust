@@ -340,3 +340,9 @@ its log) completes a turn the previous process left open with status
 as `abort`, and the thread's entries in the pending-request table are dropped,
 since the waiters that would have received their answers are gone. The user
 continues the work with a new turn.
+
+For Run-key custody, recovery also marks one continuation as pending. The next
+normal turn-start request consumes it and starts a new turn with a continuation
+note before the user's input; the interrupted turn remains recorded as
+`interrupted`. Attended threads do not get this automatic continuation and wait
+for the user to restart the work.
