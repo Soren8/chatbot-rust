@@ -1,0 +1,65 @@
+'use strict';
+const assert = require('node:assert/strict');
+const modulePath = process.argv[2];
+assert(modulePath, 'usage: bun thread_view_test.js <absolute static/thread-view.js>');
+const View = require(modulePath);
+function makeNode(tag) {
+  return { tagName: tag, nodeType: 1, children: [], attributes: {}, listeners: {}, className: '', value: '', disabled: false,
+    get firstChild() { return this.children[0] || null; },
+    get textContent() { return this._text || '' + this.children.map(child => child.textContent).join(''); },
+    set textContent(value) { this._text = String(value); this.children = []; },
+    appendChild(child) { if (child.parentNode) child.parentNode.removeChild(child); child.parentNode = this; this.children.push(child); return child; },
+    removeChild(child) { const i = this.children.indexOf(child); this.children.splice(i, 1); child.parentNode = null; return child; },
+    addEventListener(name, fn) { this.listeners[name] = fn; }, setAttribute(name, value) { this.attributes[name] = String(value); },
+    removeAttribute(name) { delete this.attributes[name]; }, getAttribute(name) { return this.attributes[name] || null; }, click() { if (this.listeners.click) this.listeners.click({}); }
+  };
+}
+const doc = { createElement: makeNode, createTextNode(value) { return { nodeType: 3, data: String(value), get textContent() { return this.data; }, parentNode: null }; } };
+function all(node, predicate, out = []) { if (predicate(node)) out.push(node); (node.children || []).forEach(child => all(child, predicate, out)); return out; }
+const tick = () => new Promise(resolve => setImmediate(resolve));
+async function main() {
+  const status = makeNode('p'), composer = makeNode('textarea');
+  let call, confirms = 0;
+  const ui = View.createThreadView({ document: doc, fetch: (url, options) => {
+    call = { url, options };
+    if (options.method === 'GET' && url === '/threads') return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
+    return Promise.resolve({ ok: true, status: 202, json: () => Promise.resolve({ queued: url.endsWith('/turns') && JSON.parse(options.body).mode === 'StartOrQueue' }) });
+  }, idempotencyKey: () => 'key', status, composer, confirm: () => { confirms++; return false; } });
+  ui.open('thread-1', { status: 'idle', turns: [], items: {}, pending: {} });
+  await tick(); await tick();
+  composer.value = 'hello';
+  await ui.send('StartOrQueue');
+  assert.equal(call.url, '/threads/thread-1/turns');
+  assert.equal(JSON.parse(call.options.body).input[0].text, 'hello');
+  assert.equal(call.options.credentials, 'same-origin');
+  assert.equal(call.options.headers['Idempotency-Key'], 'key');
+  ui.state({ status: 'running', turns: [{ id: 'turn 1' }], items: {}, pending: {} });
+  composer.value = 'steer';
+  await ui.send('StartOrSteer');
+  assert.equal(call.url, '/threads/thread-1/turns/turn%201/steer');
+  assert.equal(JSON.parse(call.options.body).input[0].text, 'steer');
+  composer.value = 'queue';
+  await ui.send('StartOrQueue');
+  assert.equal(JSON.parse(call.options.body).mode, 'StartOrQueue');
+  await ui.stop();
+  assert.equal(call.url, '/threads/thread-1/turns/turn%201/interrupt');
+  ui.state({ status: 'idle', turns: [{ id: 'turn 2', summary: { status: 'in_progress' } }], items: {}, pending: {} });
+  composer.value = 'steer by turn status';
+  await ui.send('StartOrSteer');
+  assert.equal(call.url, '/threads/thread-1/turns/turn%202/steer');
+  composer.value = '/compact';
+  await ui.send('StartOrSteer');
+  assert.equal(call.url, '/threads/thread-1/compact');
+  assert.equal(await ui.createThread({ preset: 'Full access' }), false);
+  assert.equal(confirms, 1);
+  let bad = true;
+  const errorStatus = makeNode('p'), errorComposer = makeNode('textarea');
+  const failing = View.createThreadView({ document: doc, fetch: (url, options) => url === '/threads' ? Promise.resolve({ ok: true, json: () => Promise.resolve([]) }) : Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: 'denied' }) }), status: errorStatus, composer: errorComposer, idempotencyKey: () => 'key' });
+  failing.open('denied', { status: 'idle', turns: [], items: {}, pending: {} });
+  await tick(); await tick();
+  errorComposer.value = 'rejected message';
+  await failing.send('StartOrSteer');
+  assert.equal(errorStatus.textContent, 'denied');
+  console.error('thread view: send, steer, queue, stop, compact, confirmation, and error scenarios passed');
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
