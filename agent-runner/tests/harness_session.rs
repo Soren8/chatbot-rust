@@ -213,9 +213,9 @@ async fn unsupported_input_and_answer_return_specific_errors() {
         },
     )
     .await;
-    let _ = read_frame(&mut client, &mut decoder).await;
-    let _ = read_frame(&mut client, &mut decoder).await;
 
+    // The session is registered before the next frame is read, while the
+    // fake Claude is still sleeping.
     for (id, body) in [
         (
             3,
