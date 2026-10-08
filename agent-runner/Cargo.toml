@@ -1,0 +1,10 @@
+[package]
+name = "agent-runner"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+portable-pty = "0.9"
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+thiserror = "2.0"
+agent-runner-protocol = { path = "../agent-runner-protocol" }

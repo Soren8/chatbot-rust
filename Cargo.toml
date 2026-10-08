@@ -5,7 +5,8 @@ members = [
     "chatbot-test-support",
     "chatbot-agent",
     "apply-patch",
-    "agent-runner-protocol"
+    "agent-runner-protocol",
+    "agent-runner"
 ]
 resolver = "2"
 
