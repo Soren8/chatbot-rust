@@ -320,3 +320,64 @@ async fn snapshot_restore_and_git_op_frames_reply() {
     assert_eq!(code, "git_failed");
     assert!(!message.contains("secret-token"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn git_status_reports_branch_divergence_and_changes() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.path().join("a.txt"), "one").unwrap();
+    git(repo.path(), &["add", "a.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+    git(repo.path(), &["branch", "base"]);
+    std::fs::write(repo.path().join("a.txt"), "two").unwrap();
+    git(repo.path(), &["commit", "-q", "-am", "next"]);
+    std::fs::write(repo.path().join("a.txt"), "three").unwrap();
+    std::fs::write(repo.path().join("new.txt"), "x").unwrap();
+    let worktree = repo.path().to_string_lossy().into_owned();
+
+    let (mut client, _task) = connect("secret").await;
+    let mut decoder = FrameDecoder::default();
+    recv_frame(&mut client, &mut decoder).await;
+
+    send_frame(
+        &mut client,
+        &frame(
+            2,
+            RunnerBody::GitStatus {
+                worktree: worktree.clone(),
+                base: Some("base".into()),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(
+        recv_reply(&mut client, &mut decoder, 2).await,
+        RunnerBody::GitStatusReport {
+            branch: Some("main".into()),
+            ahead: Some(1),
+            behind: Some(0),
+            changed: 2,
+        }
+    );
+
+    send_frame(
+        &mut client,
+        &frame(
+            3,
+            RunnerBody::GitStatus {
+                worktree,
+                base: Some("origin/missing".into()),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(
+        recv_reply(&mut client, &mut decoder, 3).await,
+        RunnerBody::GitStatusReport {
+            branch: Some("main".into()),
+            ahead: None,
+            behind: None,
+            changed: 2,
+        }
+    );
+}

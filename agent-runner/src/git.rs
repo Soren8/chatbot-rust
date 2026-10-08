@@ -526,3 +526,69 @@ pub async fn push(
     run_git_configured(worktree, &args, &creds, &envs).await?;
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub branch: Option<String>,
+    /// Commits on `HEAD` but not on the base, and on the base but not `HEAD`.
+    pub divergence: Option<(u32, u32)>,
+    pub changed: u32,
+}
+
+pub async fn status(worktree: &Path, base: Option<&str>) -> Result<Status, GitError> {
+    let branch = run(
+        worktree,
+        &[
+            "symbolic-ref".into(),
+            "--quiet".into(),
+            "--short".into(),
+            "HEAD".into(),
+        ],
+        None,
+    )
+    .await
+    .ok()
+    .map(|out| String::from_utf8_lossy(&out).trim().to_owned());
+    let porcelain = run(
+        worktree,
+        &["status".into(), "--porcelain=v1".into(), "-z".into()],
+        None,
+    )
+    .await?;
+    let mut changed = 0;
+    let mut entries = porcelain
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty());
+    while let Some(entry) = entries.next() {
+        changed += 1;
+        if matches!(entry.first(), Some(b'R' | b'C')) {
+            entries.next();
+        }
+    }
+    let divergence = match base.filter(|base| !base.starts_with('-')) {
+        Some(base) => run(
+            worktree,
+            &[
+                "rev-list".into(),
+                "--left-right".into(),
+                "--count".into(),
+                format!("HEAD...{base}"),
+                "--".into(),
+            ],
+            None,
+        )
+        .await
+        .ok()
+        .and_then(|out| {
+            let out = String::from_utf8_lossy(&out);
+            let mut counts = out.split_whitespace().map(str::parse::<u32>);
+            Some((counts.next()?.ok()?, counts.next()?.ok()?))
+        }),
+        None => None,
+    };
+    Ok(Status {
+        branch,
+        divergence,
+        changed,
+    })
+}

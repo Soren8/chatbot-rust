@@ -101,6 +101,11 @@ pub enum RunnerBody {
     HarnessStop {
         harness_session_id: HarnessSessionId,
     },
+    /// Branch, divergence from `base` and changed-path count of a worktree.
+    GitStatus {
+        worktree: String,
+        base: Option<String>,
+    },
     GitOp {
         op: GitOpKind,
         /// The broker-minted token for this operation only; empty for anonymous access.
@@ -159,6 +164,14 @@ pub enum RunnerBody {
         skipped: Vec<String>,
     },
     GitOpDone,
+    /// `branch` is `None` on a detached HEAD; `ahead`/`behind` are `None`
+    /// when `base` was not given or does not resolve.
+    GitStatusReport {
+        branch: Option<String>,
+        ahead: Option<u32>,
+        behind: Option<u32>,
+        changed: u32,
+    },
     Error {
         code: String,
         message: String,
@@ -350,6 +363,7 @@ impl IssuedIds {
             | RunnerBody::SnapshotTaken { .. }
             | RunnerBody::Restored { .. }
             | RunnerBody::GitOpDone
+            | RunnerBody::GitStatusReport { .. }
             | RunnerBody::Error { .. } => Ok(()),
             _ => Err(ProtocolViolation::Direction),
         }

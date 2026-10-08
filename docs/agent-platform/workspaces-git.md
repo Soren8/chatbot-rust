@@ -163,6 +163,7 @@ workspace (`{workspace_root}/{user}/{thread}`), which is also the harness cwd.
 | Route | Body | Result |
 |---|---|---|
 | `POST /threads/{id}/repository` | `{connection_id, owner, name, branch?}` | Reads `GET /repos/{owner}/{name}` for the default branch and visibility, clones with `filter: blob:none`, records `RepositoryAttached`; `201 {repository}` |
+| `GET /threads/{id}/repository` | — | `200 {repository, status: {branch, ahead, behind, changed}}` with divergence measured against `origin/<base_branch>`; both fields are `null` when no repository is attached |
 | `POST /threads/{id}/push` | `{force?}` | Pushes `HEAD` to the thread's agent branch; `200 {branch}` |
 | `POST /threads/{id}/pull_request` | `{title, body?, base?, draft?}` | Opens a PR from the agent branch (base defaults to the attached base branch), records `PullRequestCreated`; `201 {number, url}` |
 

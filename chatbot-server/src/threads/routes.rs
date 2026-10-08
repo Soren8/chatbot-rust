@@ -62,7 +62,7 @@ fn csrf(
     Ok(())
 }
 
-fn context(
+pub(super) fn context(
     services: &AppServices,
     headers: &axum::http::HeaderMap,
     cookie: Option<&str>,

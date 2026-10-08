@@ -335,6 +335,30 @@ impl RunnerClient {
         }
     }
 
+    /// `(branch, ahead, behind, changed)` for a worktree; see
+    /// [`RunnerBody::GitStatusReport`].
+    pub async fn git_status(
+        &self,
+        worktree: impl Into<String>,
+        base: Option<String>,
+    ) -> Result<(Option<String>, Option<u32>, Option<u32>, u32), ClientError> {
+        match self
+            .request(RunnerBody::GitStatus {
+                worktree: worktree.into(),
+                base,
+            })
+            .await?
+        {
+            RunnerBody::GitStatusReport {
+                branch,
+                ahead,
+                behind,
+                changed,
+            } => Ok((branch, ahead, behind, changed)),
+            _ => Err(ClientError::Frame("unexpected git status reply".to_owned())),
+        }
+    }
+
     pub async fn git_op(&self, op: GitOpKind, token: &str) -> Result<(), ClientError> {
         match self
             .request_within(

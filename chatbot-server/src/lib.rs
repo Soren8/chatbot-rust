@@ -500,7 +500,7 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
         .route("/threads/{id}/compact", post(threads::compact_thread))
         .route(
             "/threads/{id}/repository",
-            post(threads::repositories::attach),
+            post(threads::repositories::attach).get(threads::repositories::status),
         )
         .route("/threads/{id}/push", post(threads::repositories::push))
         .route(

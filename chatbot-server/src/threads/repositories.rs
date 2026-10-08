@@ -23,7 +23,9 @@ use zeroize::Zeroizing;
 
 use super::{
     hub::{LoadedThread, ThreadHub},
-    routes::{authorized, hub, json_response, map_log, mutation_context, parse},
+    routes::{
+        authorized, context as read_context, hub, json_response, map_log, mutation_context, parse,
+    },
 };
 use crate::{
     github_connections::map_connection,
@@ -73,7 +75,15 @@ struct Context {
 async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpError> {
     let services = AppServices::from_extensions(&parts.extensions);
     let hub = hub(&services)?;
-    let data = mutation_context(&services, &parts.headers)?;
+    let data = if parts.method == axum::http::Method::GET {
+        read_context(
+            &services,
+            &parts.headers,
+            crate::request_context::extract_cookie(&parts.headers).as_deref(),
+        )?
+    } else {
+        mutation_context(&services, &parts.headers)?
+    };
     let verified = authorized(&services, &data)?;
     crate::github_connections::authorized(&services, &data)?;
     let user = verified.username().to_owned();
@@ -209,13 +219,7 @@ impl Context {
             .client()
             .await
             .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
-        client.git_op(op, token).await.map_err(|err| match err {
-            ClientError::Runner { message, .. } => api_error_json(
-                StatusCode::BAD_GATEWAY,
-                json!({"error":"git_failed","message":message}),
-            ),
-            _ => api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"),
-        })
+        client.git_op(op, token).await.map_err(map_runner)
     }
 
     async fn emit(&self, body: EventBody) -> Result<(), HttpError> {
@@ -308,6 +312,36 @@ pub async fn attach(request: Request<Body>) -> Result<Response<Body>, HttpError>
         })
         .await?;
     json_response(StatusCode::CREATED, json!({"repository":repository}))
+}
+
+/// `GET /threads/{id}/repository`: the attached repository and the
+/// workspace's git status against the base branch.
+pub async fn status(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, _) = request.into_parts();
+    let context = context(&parts).await?;
+    let Some(repository) = context.repository().await? else {
+        return json_response(StatusCode::OK, json!({"repository":null,"status":null}));
+    };
+    let client = context
+        .registry
+        .client()
+        .await
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+    let workspace = context.registry.workspace(&context.user, context.id);
+    let (branch, ahead, behind, changed) = client
+        .git_status(
+            workspace.to_string_lossy(),
+            Some(format!("origin/{}", repository.base_branch)),
+        )
+        .await
+        .map_err(map_runner)?;
+    json_response(
+        StatusCode::OK,
+        json!({
+            "repository": repository,
+            "status": {"branch":branch,"ahead":ahead,"behind":behind,"changed":changed},
+        }),
+    )
 }
 
 /// `POST /threads/{id}/push`: pushes the workspace HEAD to the thread's
@@ -424,6 +458,16 @@ fn map_github(err: GithubError) -> HttpError {
         | GithubError::Http(_)
         | GithubError::Transport(_)
         | GithubError::Malformed => github_unavailable(),
+    }
+}
+
+fn map_runner(err: ClientError) -> HttpError {
+    match err {
+        ClientError::Runner { message, .. } => api_error_json(
+            StatusCode::BAD_GATEWAY,
+            json!({"error":"git_failed","message":message}),
+        ),
+        _ => api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"),
     }
 }
 

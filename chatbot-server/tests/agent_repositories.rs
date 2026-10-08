@@ -269,6 +269,28 @@ external_connections:
         )
     }
 
+    async fn get(&self, actor: &Actor, path: &str) -> (StatusCode, Value) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::COOKIE, &actor.cookie)
+                    .header("X-Enc-Key", KEY_A)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
     async fn thread(&self, actor: &Actor, privacy: &str) -> (String, ThreadId) {
         let (status, created) = self
             .post(
@@ -418,6 +440,48 @@ async fn attach_push_and_open_a_pull_request() {
         }
         other => panic!("expected pull_request_created, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn repository_status_reports_branch_divergence_and_changes() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "non_private").await;
+    let connection = setup.token_connection(&alice).await;
+
+    let (status, empty) = setup.get(&alice, &format!("{path}/repository")).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty, json!({"repository":null,"status":null}));
+
+    let (status, attached) = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":connection,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{attached}");
+    let (status, clean) = setup.get(&alice, &format!("{path}/repository")).await;
+    assert_eq!(status, StatusCode::OK, "{clean}");
+    assert_eq!(clean["repository"], attached["repository"]);
+    assert_eq!(
+        clean["status"],
+        json!({"branch":"main","ahead":0,"behind":0,"changed":0})
+    );
+
+    let workspace = setup.workspace(id);
+    std::fs::write(workspace.join("CHANGE.md"), "agent work\n").unwrap();
+    git(&workspace, &["add", "CHANGE.md"]);
+    git(&workspace, &["commit", "-q", "-m", "agent change"]);
+    std::fs::write(workspace.join("README.md"), "edited\n").unwrap();
+    std::fs::write(workspace.join("NEW.md"), "new\n").unwrap();
+    let (status, dirty) = setup.get(&alice, &format!("{path}/repository")).await;
+    assert_eq!(status, StatusCode::OK, "{dirty}");
+    assert_eq!(
+        dirty["status"],
+        json!({"branch":"main","ahead":1,"behind":0,"changed":2})
+    );
 }
 
 #[tokio::test]

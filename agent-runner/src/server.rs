@@ -299,6 +299,21 @@ async fn handle_frame(
                 let _ = send(&tx, reply_to, body).await;
             });
         }
+        RunnerBody::GitStatus { worktree, base } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let body = match git::status(Path::new(&worktree), base.as_deref()).await {
+                    Ok(status) => RunnerBody::GitStatusReport {
+                        branch: status.branch,
+                        ahead: status.divergence.map(|(ahead, _)| ahead),
+                        behind: status.divergence.map(|(_, behind)| behind),
+                        changed: status.changed,
+                    },
+                    Err(error) => git_error(error),
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
         RunnerBody::GitOp { op, token_ref } => {
             let tx = tx.clone();
             tokio::spawn(async move {

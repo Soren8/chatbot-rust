@@ -152,6 +152,11 @@ struct RunnerFrame {
   empty string means anonymous. The runner exposes the token to git only
   through a host-scoped credential helper that reads it from the child
   environment, never through argv, and drops it when the operation ends.
+- `GitStatus { worktree, base }` answers `GitStatusReport { branch, ahead,
+  behind, changed }`: the current branch (`null` when detached), commits on
+  `HEAD` and not on `base` and the reverse (`null` when `base` is absent or
+  does not resolve), and the number of changed or untracked paths. It runs
+  under the ordinary request timeout and needs no token.
 
 ### 3.3.2 Control-plane client
 
