@@ -18,9 +18,15 @@ impl RunnerConnector for UnixConnector {
     fn connect(&self) -> ConnectFuture {
         let path = self.path.clone();
         let credential = self.credential.clone();
+        let runner_id = path.display().to_string();
         Box::pin(async move {
             RunnerClient::connect_unix(&path, &credential, ClientOptions::default())
-                .await.map(|(client, _)| client)
+                .await.map(|(client, info)| {
+                    if !info.orphaned_calls.is_empty() {
+                        tracing::warn!(runner_id = %runner_id, orphaned_calls = ?info.orphaned_calls, "runner restarted with orphaned tool calls");
+                    }
+                    client
+                })
         })
     }
 }

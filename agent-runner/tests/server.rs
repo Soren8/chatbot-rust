@@ -78,6 +78,38 @@ async fn connect(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn hello_reports_journal_orphans_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_path = dir.path().join("calls.log");
+    std::fs::write(&journal_path, "lost-1\n").unwrap();
+    let (journal, orphaned) = agent_runner::journal::CallJournal::open(&journal_path).unwrap();
+    let orphaned = std::sync::Arc::new(std::sync::Mutex::new(orphaned));
+    let mut config = RunnerConfig::new("secret");
+    config.sandbox = SandboxMode::Disabled;
+    config.journal = Some(journal);
+    config.orphaned_calls = orphaned;
+
+    for expected in [vec![CallId("lost-1".to_owned())], vec![]] {
+        let (mut client, server) = duplex(64 * 1024);
+        let task = tokio::spawn(serve(server, config.clone(), PtyManager::new(PtyLimits::default())));
+        send_frame(
+            &mut client,
+            &frame(1, RunnerBody::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                runner_credential: "secret".to_owned(),
+            }),
+        ).await;
+        let RunnerBody::HelloReply { orphaned_calls, .. } =
+            recv_frame(&mut client, &mut FrameDecoder::default()).await.body else {
+                panic!("expected hello reply");
+            };
+        assert_eq!(orphaned_calls, expected);
+        drop(client);
+        assert!(timeout(Duration::from_secs(5), task).await.unwrap().unwrap().is_ok());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn handshake_accepts_valid_credential() {
     let (mut client, task) = connect("secret").await;
     let response = recv_frame(&mut client, &mut FrameDecoder::default()).await;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_runner_protocol::{
@@ -19,6 +19,7 @@ use tokio::time;
 
 use zeroize::Zeroizing;
 
+use crate::journal::CallJournal;
 use crate::harness::session::{HarnessPrograms, HarnessSessions};
 use crate::tools::exec::{ExecContext, ExecSessions};
 use crate::tools::{self, ToolOutcome};
@@ -46,6 +47,8 @@ pub struct RunnerConfig {
     pub harnesses: HarnessPrograms,
     pub sandbox: SandboxMode,
     pub hidden_paths: Vec<PathBuf>,
+    pub journal: Option<CallJournal>,
+    pub orphaned_calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl RunnerConfig {
@@ -57,6 +60,8 @@ impl RunnerConfig {
             harnesses: HarnessPrograms::default(),
             sandbox: SandboxMode::Bwrap { program: "bwrap".into() },
             hidden_paths: Vec::new(),
+            journal: None,
+            orphaned_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -149,6 +154,9 @@ where
         SandboxMode::Bwrap { .. } if sandbox_probe.is_ok() => json!(["bwrap"]),
         SandboxMode::Bwrap { .. } => json!([]),
     };
+    let orphaned_calls = config.orphaned_calls.lock().expect("orphaned calls poisoned").drain(..)
+        .map(agent_runner_protocol::CallId)
+        .collect();
     send(
         &tx,
         Some(hello_id),
@@ -159,7 +167,7 @@ where
             os: std::env::consts::OS.to_owned(),
             sandboxes,
             harnesses: json!(["claude", "codex", "opencode"]),
-            orphaned_calls: Vec::new(),
+            orphaned_calls,
         },
     )
     .await?;
@@ -227,9 +235,13 @@ async fn handle_frame(
             };
             let preserve_session = tool == "exec_command"
                 && input.get("tty").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(journal) = &config.journal {
+                let _ = journal.begin(call_id.0.clone());
+            }
             let (cancel_tx, mut cancel_rx) = watch::channel(false);
             tool_calls.cancellations.lock().await.insert(call_id.0.clone(), cancel_tx);
             let tool_calls_cancel = tool_calls.cancellations.clone();
+            let journal = config.journal.clone();
             let tx = tx.clone();
             let reply_id = frame.id;
             tokio::spawn(async move {
@@ -268,6 +280,9 @@ async fn handle_frame(
                     }
                 };
                 tool_calls_cancel.lock().await.remove(&call_id.0);
+                if let Some(journal) = journal {
+                    let _ = journal.end(&call_id.0);
+                }
                 let output = agent_runner_protocol::ToolOutput {
                     model: Value::String(outcome.model),
                     item: outcome.item,

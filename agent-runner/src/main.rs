@@ -24,6 +24,16 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let journal = match env::var_os("AGENT_RUNNER_JOURNAL") {
+        Some(path) => match agent_runner::journal::CallJournal::open(path) {
+            Ok((journal, orphaned)) => Some((journal, orphaned)),
+            Err(error) => {
+                eprintln!("cannot open AGENT_RUNNER_JOURNAL: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let socket = env::var("AGENT_RUNNER_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_owned());
     let _ = std::fs::remove_file(&socket);
     let listener = match UnixListener::bind(&socket) {
@@ -34,6 +44,11 @@ async fn main() -> ExitCode {
         }
     };
     let ptys = PtyManager::new(PtyLimits::default());
+    let (journal, orphaned_calls) = match journal {
+        Some((journal, orphaned)) => (Some(journal), orphaned),
+        None => (None, Vec::new()),
+    };
+    let orphaned_calls = std::sync::Arc::new(std::sync::Mutex::new(orphaned_calls));
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -44,6 +59,8 @@ async fn main() -> ExitCode {
         };
         let mut config = RunnerConfig::new(credential.clone());
         config.sandbox = sandbox.clone();
+        config.journal = journal.clone();
+        config.orphaned_calls = orphaned_calls.clone();
         let ptys = ptys.clone();
         tokio::spawn(async move {
             if let Err(error) = serve(stream, config, ptys).await {

@@ -194,7 +194,10 @@ The runner journals each accepted `ToolCall` and its PTY session ids in the
 workspace volume. After a restart it reports `Hello` with `orphaned_calls`;
 the control plane completes each orphaned call with the `runner_lost` outcome
 so the model sees a tool error instead of a hang, and the turn continues or
-fails according to `agent-loop.md` §8.
+fails according to `agent-loop.md` §8. The journal file is configured by the
+`AGENT_RUNNER_JOURNAL` environment variable; orphaned calls are reported only
+on the first hello after restart, and the control plane logs them. In-flight
+calls on a dropped connection already fail as `runner_unavailable`.
 
 ## 4. Provider gateway
 
