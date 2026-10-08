@@ -414,8 +414,12 @@ async fn view_image_returns_the_image_to_the_model() {
     let mut events = setup.events(id).await;
     let workspace = setup.workspace(id);
     std::fs::create_dir_all(&workspace).unwrap();
-    let bytes = b"\x89PNG\r\n\x1a\nimage bytes";
-    std::fs::write(workspace.join("pixel.png"), bytes).unwrap();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(1, 1)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = bytes.into_inner();
+    std::fs::write(workspace.join("pixel.png"), &bytes).unwrap();
 
     setup.start(&alice, &path, "look at this").await;
     let seen = run_turn(&setup, &alice, &path, &mut events, |kind| {
