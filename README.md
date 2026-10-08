@@ -54,6 +54,7 @@ Not a single line of code in this repository was written manually. Human work in
 ## Documentation
 - Overview and roadmap: `docs/design.md`
 - Privacy posture and data handling guidelines: `docs/design-privacy.md`
+- Agent platform target design (agent loop, workspaces, harness adapters): `docs/agent-platform/README.md`
 
 ## Contributing
 - Follow the guidelines in `AGENTS.md` for coding style, testing strategy, and cache usage.

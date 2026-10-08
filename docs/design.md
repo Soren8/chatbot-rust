@@ -106,6 +106,8 @@ Optional `Idempotency-Key` operation IDs give fork mutations encrypted, owner-sc
 
 ## Roadmap
 
+The agent platform (native coding agent, workspaces, GitHub, wrapped agent harnesses) is specified in [agent-platform/README.md](agent-platform/README.md), with its phases in [agent-platform/roadmap.md](agent-platform/roadmap.md).
+
 ### Top Priority Improvements
 
 - [x] **Rust Refactor:** All Flask routes, bridge helpers, and provider integrations have been ported to Rust.
