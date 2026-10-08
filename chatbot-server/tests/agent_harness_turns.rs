@@ -110,6 +110,12 @@ printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"t
 printf '%s\n' '{"type":"result","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
 "#;
 
+/// Records the config it was started with, then fails to start.
+const FAKE_OPENCODE: &str = r#"#!/bin/sh
+echo "$OPENCODE_CONFIG_CONTENT" > "$(dirname "$0")/opencode-config.json"
+exit 1
+"#;
+
 /// Speaks the Codex app-server protocol: every turn asks to run a command,
 /// or to apply a patch when the prompt contains "edit", and completes once the
 /// approval is answered. Prompts containing "items" emit one of each item
@@ -202,7 +208,7 @@ external_connections:
         let programs = HarnessPrograms {
             claude: script("fake-claude", FAKE_CLAUDE),
             codex: script("fake-codex", FAKE_CODEX),
-            opencode: "opencode-not-installed".into(),
+            opencode: script("fake-opencode", FAKE_OPENCODE),
         };
         let mut services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
             identity.clone(),
@@ -701,6 +707,22 @@ async fn codex_items_are_normalized_into_thread_items() {
         )),
         "{items:#?}"
     );
+}
+
+#[tokio::test]
+async fn opencode_turns_ask_before_running_commands() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "opencode", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "hello").await;
+    turn_events(&mut events).await;
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(setup.runner_dir.path().join("opencode-config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config, json!({"permission":{"bash":"ask"}}));
 }
 
 #[tokio::test]

@@ -441,3 +441,38 @@ async fn opencode_spawn_failure_includes_stderr() {
         matches!(response.body, RunnerBody::Error { code, message } if code == "harness_unavailable" && message.contains("boom"))
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn opencode_server_gets_the_permission_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fake-opencode-config");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\necho \"$OPENCODE_CONFIG_CONTENT\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    let mut programs = HarnessPrograms::default();
+    programs.opencode = path.to_string_lossy().into_owned();
+    let (mut client, mut decoder, _task) = connect(programs).await;
+    write_frame(
+        &mut client,
+        RunnerFrame {
+            id: FrameId(2),
+            reply_to: None,
+            body: RunnerBody::HarnessStart {
+                harness_session_id: HarnessSessionId("oc-config".into()),
+                harness: "opencode".into(),
+                payload: json!({"turn_id":"turn","cwd":"/","text":"hello","permission":{"bash":"ask"}}),
+            },
+        },
+    )
+    .await;
+    let response = read_frame(&mut client, &mut decoder).await;
+    assert!(
+        matches!(&response.body, RunnerBody::Error { message, .. } if message.contains(r#"{"permission":{"bash":"ask"}}"#)),
+        "{response:?}"
+    );
+}

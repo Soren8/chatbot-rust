@@ -230,13 +230,36 @@ impl OpenCodeMapper {
                 let plan_id = self.item_id("plan");
                 out.push(self.event(json!({"type":"item_updated","item":{"type":"plan","id":plan_id,"steps":props.get("todos").or_else(|| props.get("todo")).cloned().unwrap_or(Value::Null)}}), self.provider(event, "", ""), event));
             }
-            "permission.updated" => {
+            "permission.updated" | "permission.asked" => {
                 let permission_id = props
                     .get("id")
                     .or_else(|| props.pointer("/permission/id"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                out.push(self.event(json!({"type":"approval_requested","kind":"permission","request_id":permission_id,"permission_id":permission_id,"params":props}), self.provider(event, "", ""), event));
+                let mut body = json!({"type":"approval_requested","kind":"other","request_id":permission_id,"permission_id":permission_id,"params":props});
+                let patterns = props["patterns"]
+                    .as_array()
+                    .map(|patterns| {
+                        patterns
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                match props["permission"].as_str() {
+                    Some("bash") => {
+                        body["kind"] = json!("exec");
+                        body["params"] = json!({"command":props["metadata"]["command"].as_str().unwrap_or(&patterns)});
+                    }
+                    Some("edit") => {
+                        body["kind"] = json!("patch");
+                        body["params"] = json!({});
+                        body["changes"] = json!([{"path":props["metadata"]["filepath"].as_str().unwrap_or(&patterns),"kind":{"type":"update"},"unified_diff":props["metadata"]["diff"].as_str().unwrap_or("")}]);
+                    }
+                    _ => {}
+                }
+                out.push(self.event(body, self.provider(event, "", ""), event));
             }
             "session.idle" => {
                 self.completed = true;
@@ -450,7 +473,21 @@ impl OpenCodeSession {
                         return;
                     }
                 }
-                for normalized in mapper.map(&event) {
+                for mut normalized in mapper.map(&event) {
+                    // Only exec and patch permissions reach the user; the rest
+                    // are rejected here, as the Codex adapter declines them.
+                    if normalized.body["type"] == "approval_requested"
+                        && normalized.body["kind"] == "other"
+                    {
+                        let permission = normalized.body["request_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let _ = client_task
+                            .respond_permission(&session_task, &permission, "reject")
+                            .await;
+                        normalized.body = json!({"type":"warning","message":format!("Rejected OpenCode {} permission", normalized.body["params"]["permission"].as_str().unwrap_or("unknown"))});
+                    }
                     let done = normalized.body["type"] == "turn_completed";
                     if tx.send(normalized).await.is_err() || done {
                         return;
@@ -469,5 +506,17 @@ impl OpenCodeSession {
     }
     pub async fn interrupt(&self) -> Result<(), reqwest::Error> {
         self.client.abort(&self.session_id).await
+    }
+    /// Answers a permission with the decision vocabulary the control plane
+    /// uses for Codex (`accept`, `acceptForSession`, `decline`, `cancel`).
+    pub async fn answer(&self, permission_id: &str, answer: &Value) -> Result<(), reqwest::Error> {
+        let response = match answer["decision"].as_str() {
+            Some("accept") => "once",
+            Some("acceptForSession") => "always",
+            _ => "reject",
+        };
+        self.client
+            .respond_permission(&self.session_id, permission_id, response)
+            .await
     }
 }

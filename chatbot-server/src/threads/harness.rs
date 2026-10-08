@@ -71,6 +71,7 @@ impl HarnessTarget {
                 "cwd": cwd,
                 "text": text,
                 "session_id": session,
+                "permission": {"bash": "ask"},
             }),
         };
         if let Some(model) = &self.model {
@@ -256,8 +257,8 @@ pub async fn run_harness_turn(
 }
 
 /// Builds the thread's approval request for a harness `approval_requested`
-/// event. Only Codex exec and patch approvals wait for a decision; the runner
-/// answers every other server request itself.
+/// event. Only exec and patch approvals wait for a decision; the runner
+/// answers every other harness request itself.
 fn approval_request(
     thread: &LoadedThread,
     turn_id: TurnId,

@@ -88,6 +88,8 @@ struct OpenCodePayload {
     model: Option<Value>,
     base_url: Option<String>,
     password: Option<String>,
+    /// OpenCode `permission` config for a runner-spawned server.
+    permission: Option<Value>,
 }
 
 enum Process {
@@ -411,7 +413,14 @@ async fn run_opencode_start(
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let mut child = match Command::new(&program)
+        let mut command = Command::new(&program);
+        if let Some(permission) = &payload.permission {
+            command.env(
+                "OPENCODE_CONFIG_CONTENT",
+                serde_json::json!({"permission":permission}).to_string(),
+            );
+        }
+        let mut child = match command
             .args([
                 "serve",
                 "--hostname",
@@ -651,6 +660,8 @@ async fn run_session(
                 Some(SessionControl::Answer { request_id, answer, reply_to }) => {
                     if let Process::Codex(process) = &process {
                         let _ = process.answer(request_id, answer).await;
+                    } else if let Process::OpenCode { session, .. } = &process {
+                        let _ = session.answer(&request_id, &answer).await;
                     } else {
                         error(
                             &sink,

@@ -169,8 +169,15 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   `acceptForSession`, denied or timed out → `decline`, abort or turn end →
   `cancel`. Patch approvals carry the changes of the in-progress `fileChange`
   item they name. The runner declines every
-  other Codex server request itself. Claude and OpenCode permission prompts
-  are not bridged.
+  other Codex server request itself. Claude permission prompts are not
+  bridged.
+- Runner-spawned OpenCode servers start with `OPENCODE_CONFIG_CONTENT`
+  `{"permission":{"bash":"ask"}}`. OpenCode `permission.asked` (or the older
+  `permission.updated`) `bash` and `edit` requests become exec and patch
+  approvals; `edit` carries `metadata.filepath` and `metadata.diff` as the
+  change. Decisions answer `POST /session/:id/permissions/:permissionID` with
+  `once` (approved), `always` (approved for session) or `reject`. The runner
+  rejects every other permission itself and records a `Warning`.
 - The runner renames Codex `FileUpdateChange.diff` to `unified_diff` and
   `inProgress` item statuses to `in_progress`.
 - Codex `userMessage` items are dropped; the server records the user's
@@ -376,7 +383,7 @@ reconnect, refetch `/session/:id/message` and reconcile by message/part ids.
 | part `tool` with `edit`/`write`/`patch` | `FileChange` |
 | other `tool` parts | `ToolCall` / `McpToolCall` |
 | `todo.updated` | `Plan` |
-| `permission.updated` | `ApprovalRequested` |
+| `permission.asked` / `permission.updated` | `ApprovalRequested` |
 | `session.idle` | `TurnCompleted { Completed }` |
 | `session.error` | `TurnCompleted { Failed }` |
 
