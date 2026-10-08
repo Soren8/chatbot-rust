@@ -218,6 +218,25 @@ as nested item groups.
 - GitHub connections: install app / connect account / add token; list of
   accessible repositories; clone into a workspace.
 
+### 6.4.1 Thread repository controls
+
+`repository-panel.js` renders under the agent timeline for users the agent
+runner allows (`agent_runner_enabled` in the page context, which also adds
+the Claude Code, Codex and OpenCode runtime options). It follows the thread
+reducer's `repository` and `pull_requests` fields, which come from
+`repository_attached` and `pull_request_created` events.
+
+- Without a repository it lists the user's GitHub connections and offers an
+  attach form (connection, owner, repository, optional base branch) and an
+  "Add GitHub token" form that creates a `token` connection.
+- With a repository it shows `owner/name · agent branch → base · visibility`,
+  a push button and a pull request form (title, description, draft), and
+  links each opened pull request; only `https://` URLs become links.
+- Server error codes are shown as plain messages; `git_failed` and
+  `github_rejected` show GitHub's or git's own message.
+- Choosing a harness runtime adds a "Harness default" model option with an
+  empty value, so the harness uses its own configured model.
+
 ### 6.5 Status and usage
 
 - Header badges: runtime, model, privacy level (existing colors), workspace
