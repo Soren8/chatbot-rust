@@ -240,6 +240,15 @@ reducer's `repository` and `pull_requests` fields, which come from
 - Choosing a harness runtime adds a "Harness default" model option with an
   empty value, so the harness uses its own configured model.
 
+### 6.4.2 Workspace panel
+
+The agent panel lists the user's workspaces and provides a create form for
+private or standard workspaces. Each workspace can be deleted by typing its
+name to confirm; errors such as the workspace limit, permission denial, or a
+revision conflict appear as plain text. The new-thread form can select a
+workspace, and the selected workspace's privacy level is submitted with the
+thread creation request.
+
 ### 6.5 Status and usage
 
 - Header badges: runtime, model, privacy level (existing colors), workspace

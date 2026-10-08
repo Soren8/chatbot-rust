@@ -128,6 +128,7 @@
       var settings = form.settings || { model: form.model || '' };
       var input = { runtime: form.runtime || 'native', privacy: form.privacy || 'private', custody: form.custody || 'attended', settings: settings };
       if (form.title) input.title = form.title;
+      if (form.workspace_id) input.workspace_id = form.workspace_id;
       return request('POST', '/threads', input).then(function (result) { return loadThreads().then(function () { return open(result.thread && result.thread.id || result.id, result); }); }).catch(showError);
     }
     var view = { list: deps.threadList, timeline: deps.timeline, approvals: deps.approvalBanner, metadata: deps.metadata, status: deps.status, composer: deps.composer };
@@ -145,6 +146,9 @@
       event.preventDefault();
       var fields = {}, elements = view.newThreadForm.elements || [];
       for (var i = 0; i < elements.length; i++) if (elements[i].name) fields[elements[i].name] = elements[i].value;
+      var workspaceSelect = doc.getElementById && doc.getElementById('agent-workspace');
+      var workspaceOption = workspaceSelect && workspaceSelect.options && workspaceSelect.options[workspaceSelect.selectedIndex];
+      if (fields.workspace_id && workspaceOption && workspaceOption.getAttribute('data-privacy')) fields.privacy = workspaceOption.getAttribute('data-privacy');
       fields.settings = { model: fields.model || '', reasoning_effort: fields.reasoning_effort || null, collaboration_mode: fields.collaboration_mode || null };
       createThread(fields);
     });

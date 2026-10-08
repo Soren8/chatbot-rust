@@ -77,6 +77,16 @@ async function main() {
   assert.deepEqual(syncCalls, ['open live', 'close', 'open next']);
   synced.close();
   assert.equal(syncCalls[syncCalls.length - 1], 'close');
-  console.error('thread view: send, steer, queue, stop, compact, confirmation, sync, and error scenarios passed');
+  const creates = [];
+  const creating = View.createThreadView({ document: doc, idempotencyKey: () => 'key',
+    fetch: (url, options) => {
+      creates.push({ url, options });
+      return Promise.resolve({ ok: true, status: 202, json: () => Promise.resolve({ thread: { id: 'workspace-thread' } }) });
+    } });
+  await creating.createThread({ workspace_id: 'ws-1', privacy: 'standard' });
+  const post = creates.find(request => request.options.method === 'POST');
+  assert.equal(post.url, '/threads');
+  assert.deepEqual(JSON.parse(post.options.body), { runtime: 'native', privacy: 'standard', custody: 'attended', settings: { model: '' }, workspace_id: 'ws-1' });
+  console.error('thread view: send, steer, queue, stop, compact, confirmation, sync, workspace creation, and error scenarios passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

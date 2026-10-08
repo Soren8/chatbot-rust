@@ -15,6 +15,7 @@
     var chat = doc.getElementById('chat-area');
     var view = null;
     var repositoryPanel = null;
+    var workspacePanel = null;
     var terminalView = null;
     var selectedThreadId = null;
     var opened = false;
@@ -97,6 +98,19 @@
         csrfToken: function () { return csrf && csrf.getAttribute('content') || ''; },
         encKey: function () { return win && win.EncKey && win.EncKey.getKeyForRequestSync() || ''; }
       });
+      var workspaceContainer = doc.getElementById('agent-workspaces');
+      var workspacePicker = doc.getElementById('agent-workspace');
+      workspacePanel = root.ChatWorkspacePanel && workspaceContainer && root.ChatWorkspacePanel.createWorkspacePanel({
+        document: doc,
+        fetch: fetcher,
+        container: workspaceContainer,
+        picker: workspacePicker,
+        idempotencyKey: idempotencyKey,
+        csrfToken: function () { return csrf && csrf.getAttribute('content') || ''; },
+        encKey: function () { return win && win.EncKey && win.EncKey.getKeyForRequestSync() || ''; },
+        prompt: win && win.prompt ? win.prompt.bind(win) : undefined
+      });
+      if (workspacePanel) workspacePanel.load();
       var renderer = rendererFactory && rendererFactory.createThreadRenderer({
         document: doc,
         diffView: root.ChatDiffView,

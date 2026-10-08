@@ -68,6 +68,10 @@ fn first_party_static_js_parses() {
     );
     assert_script_parses("static/enc-key.js", include_str!("../../static/enc-key.js"));
     assert_script_parses("static/tt.js", include_str!("../../static/tt.js"));
+    assert_script_parses(
+        "static/workspace-panel.js",
+        include_str!("../../static/workspace-panel.js"),
+    );
 }
 
 #[test]
