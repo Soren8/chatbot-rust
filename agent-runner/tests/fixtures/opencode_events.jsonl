@@ -1,0 +1,9 @@
+{"type":"message.part.updated","properties":{"sessionID":"sess-1","part":{"id":"part-text","messageID":"msg-1","type":"text","text":"Hi"}}}
+{"type":"message.part.updated","properties":{"sessionID":"sess-1","part":{"id":"part-text","messageID":"msg-1","type":"text","text":"Hi there"}}}
+{"type":"message.part.updated","properties":{"sessionID":"sess-1","part":{"id":"part-text","messageID":"msg-1","type":"text","text":"Hi there!"}}}
+{"type":"message.part.updated","properties":{"sessionID":"sess-1","part":{"id":"part-bash","messageID":"msg-1","type":"tool","tool":"bash","state":{"status":"running","input":{"command":"echo hello","cwd":"/tmp"}}}}}
+{"type":"message.part.updated","properties":{"sessionID":"sess-1","part":{"id":"part-bash","messageID":"msg-1","type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"echo hello","cwd":"/tmp"},"output":"hello","exitCode":0}}}}
+{"type":"message.part.updated","properties":{"sessionID":"sess-1","part":{"id":"part-edit","messageID":"msg-1","type":"tool","tool":"edit","state":{"status":"completed","input":{"filePath":"a.txt","content":"new"}}}}}
+{"type":"permission.updated","properties":{"sessionID":"sess-1","id":"perm-1"}}
+{"type":"message.part.updated","properties":{"sessionID":"other","part":{"id":"other-part","type":"text","text":"ignore"}}}
+{"type":"session.idle","properties":{"sessionID":"sess-1"}}

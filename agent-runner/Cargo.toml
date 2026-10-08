@@ -11,6 +11,9 @@ zeroize = "1.8.1"
 serde = { version = "1.0.225", features = ["derive"] }
 serde_json = "1.0.145"
 base64 = "0.23.0"
+reqwest = { version = "0.12.23", default-features = false, features = ["json", "stream"] }
+futures-util = "0.3.31"
+bytes = "1"
 agent-runner-protocol = { path = "../agent-runner-protocol" }
 
 [dev-dependencies]
