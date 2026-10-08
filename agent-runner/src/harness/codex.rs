@@ -430,15 +430,7 @@ async fn run_protocol(
         turn.turn_id.clone(),
         turn.model.clone().unwrap_or_else(|| "unknown".into()),
     );
-    if write_message(&mut input, &initialize_request())
-        .await
-        .is_err()
-    {
-        for event in mapper.finish_without_result(None) {
-            let _ = tx.send(event).await;
-        }
-        return;
-    }
+    let _ = write_message(&mut input, &initialize_request()).await;
     let mut chunk = [0u8; 8192];
     let mut initialized = false;
     let mut thread_id = String::new();
