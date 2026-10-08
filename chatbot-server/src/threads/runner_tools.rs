@@ -132,6 +132,37 @@ fn patch_changes(input: &Value) -> Vec<FileChangeEntry> {
         .collect()
 }
 
+/// Changes the runner reports for an applied patch.
+fn applied_changes(item: &Value) -> Vec<FileChangeEntry> {
+    item.get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|change| {
+            let kind = match change.get("kind")?.as_str()? {
+                "add" => FileChangeKind::Add,
+                "delete" => FileChangeKind::Delete,
+                "update" => FileChangeKind::Update {
+                    move_path: change
+                        .get("move_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                },
+                _ => return None,
+            };
+            Some(FileChangeEntry {
+                path: change.get("path")?.as_str()?.to_owned(),
+                kind,
+                unified_diff: change
+                    .get("unified_diff")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// Applies the exec policy before an `exec_command` call: allowed commands run
 /// directly, prompts go through the approval gate, forbidden ones fail.
 struct PolicyGate {
@@ -266,6 +297,18 @@ impl ToolHandler for RunnerTool {
                 {
                     return failure(error.to_string());
                 }
+            } else if name == "apply_patch" {
+                let item = ThreadItem::FileChange {
+                    id: item_id.clone(),
+                    changes: Vec::new(),
+                    status: ItemStatus::InProgress,
+                };
+                if let Err(error) = sink
+                    .emit(call.turn_id, vec![EventBody::ItemStarted { item }])
+                    .await
+                {
+                    return failure(error.to_string());
+                }
             }
             let call_id = CallId(format!("{}:{}", call.turn_id, call.call_id.0));
             let env = EnvironmentSpec {
@@ -330,6 +373,23 @@ impl ToolHandler for RunnerTool {
                     exit_code,
                     duration_ms.or_else(|| Some(started.elapsed().as_millis() as u64)),
                 );
+                let _ = sink
+                    .emit(call.turn_id, vec![EventBody::ItemCompleted { item }])
+                    .await;
+            } else if name == "apply_patch" {
+                let item = ThreadItem::FileChange {
+                    id: item_id,
+                    changes: output
+                        .as_ref()
+                        .filter(|_| success)
+                        .map(|output| applied_changes(&output.item))
+                        .unwrap_or_default(),
+                    status: if success {
+                        ItemStatus::Completed
+                    } else {
+                        ItemStatus::Failed
+                    },
+                };
                 let _ = sink
                     .emit(call.turn_id, vec![EventBody::ItemCompleted { item }])
                     .await;

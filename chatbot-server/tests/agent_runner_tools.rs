@@ -494,3 +494,49 @@ async fn denied_and_forbidden_tools_do_not_run() {
         .iter()
         .any(|output| output.contains("approval denied")));
 }
+
+#[tokio::test]
+async fn approved_patches_apply_through_the_runner() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call(
+            "apply_patch",
+            json!({"input":"*** Begin Patch\n*** Add File: patched.txt\n+hi\n*** End Patch\n"}),
+        ),
+        message("patched"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+
+    setup.start(&alice, &path, "patch it").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace(id).join("patched.txt")).unwrap(),
+        "hi\n"
+    );
+    let changes: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemCompleted {
+                item:
+                    ThreadItem::FileChange {
+                        changes, status, ..
+                    },
+            } => Some((changes.clone(), status.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].1, ItemStatus::Completed);
+    assert_eq!(changes[0].0[0].path, "patched.txt");
+    assert!(changes[0].0[0].unified_diff.contains("+hi"), "{changes:?}");
+
+    let requests = requests.lock().unwrap().clone();
+    assert!(tool_outputs(&requests[1])
+        .iter()
+        .any(|output| output == "A patched.txt"));
+}

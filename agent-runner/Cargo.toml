@@ -15,6 +15,7 @@ reqwest = { version = "0.12.23", default-features = false, features = ["json", "
 futures-util = "0.3.31"
 bytes = "1"
 agent-runner-protocol = { path = "../agent-runner-protocol" }
+apply-patch = { path = "../apply-patch" }
 
 [dev-dependencies]
 tempfile = "3"

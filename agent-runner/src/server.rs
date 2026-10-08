@@ -254,6 +254,7 @@ async fn handle_frame(
                             "read_file" => tools::files::read_file(input, &root, &root).await,
                             "list_dir" => tools::files::list_dir(input, &root, &root).await,
                             "grep_files" => tools::files::grep_files(input, &root, &root).await,
+                            "apply_patch" => tools::patch::apply_patch(input, &root, &env.sandbox_profile).await,
                             _ => ToolOutcome::new(format!("unknown tool {tool}"), false),
                         }
                     } => outcome,

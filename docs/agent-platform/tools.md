@@ -224,6 +224,8 @@ because local models in the provider list are much weaker at shell quoting.
 They are read-only and parallel-safe, and they respect the sandbox's read
 policy.
 
+These tools are available to native turns when an agent runner is configured. `exec_command` and `write_stdin` run in the runner's per-thread workspace; file reads, directory listing, and grep use that same workspace. `apply_patch` accepts `{"input": string}` and applies the patch through the runner.
+
 ### 3.5 `update_plan`
 
 ```json

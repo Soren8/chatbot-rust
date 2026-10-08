@@ -20,3 +20,4 @@ impl ToolOutcome {
 
 pub mod exec;
 pub mod files;
+pub mod patch;

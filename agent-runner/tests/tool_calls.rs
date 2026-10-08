@@ -116,6 +116,18 @@ async fn confines_read_file_to_thread_cwd() {
 }
 
 #[tokio::test]
+async fn dispatches_apply_patch_in_thread_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path()).await;
+    let patch = "*** Begin Patch\n*** Add File: made.txt\n+patched\n*** End Patch\n";
+    let output = harness.tool(dir.path(), "thread-a", "patch-1", "apply_patch", json!({"input": patch})).await;
+    assert!(output.success, "{:?}", output.model);
+    assert_eq!(output.model.as_str().unwrap(), "A made.txt");
+    assert_eq!(output.item["changes"][0]["path"], "made.txt");
+    assert_eq!(std::fs::read_to_string(dir.path().join("made.txt")).unwrap(), "patched\n");
+}
+
+#[tokio::test]
 async fn cancellation_and_unknown_tool_return_failures() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = Harness::new(dir.path()).await;
