@@ -67,7 +67,7 @@ manager; the control plane checks them first for good error messages.
 | `GET /workspaces` | — | `200 {workspaces: [...]}`; `503 workspaces_unavailable` |
 | `POST /workspaces` | `{name, privacy}` | `201 {workspace}`; `400 invalid_workspace`; `409 workspace_limit`; `503 workspaces_unavailable` |
 | `GET /workspaces/{id}` | — | `200 {workspace}`; `404 workspace_not_found`; `503 workspaces_unavailable` |
-| `DELETE /workspaces/{id}` | `{expected_revision, confirm_name}` | `204`; `400 confirmation_mismatch`; `409 revision_conflict` (with `current_revision`); `404 workspace_not_found`; `503 workspaces_unavailable` |
+| `DELETE /workspaces/{id}` | `{expected_revision, confirm_name}` | `204`; `400 confirmation_mismatch`; `409 revision_conflict` (with `current_revision`); `409 thread_running` while a thread attached to the workspace has a turn in progress; `404 workspace_not_found`; `503 workspaces_unavailable` |
 
 ## 2. Repositories
 

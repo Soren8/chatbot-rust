@@ -198,6 +198,15 @@ pub async fn delete(request: Request<Body>) -> Result<Response<Body>, HttpError>
     if input.confirm_name != record.name {
         return Err(api_error(StatusCode::BAD_REQUEST, "confirmation_mismatch"));
     }
+    if let Some(hub) = services.thread_hub() {
+        if hub
+            .workspace_busy(verified.username(), id)
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable"))?
+        {
+            return Err(api_error(StatusCode::CONFLICT, "thread_running"));
+        }
+    }
     store
         .delete(
             verified.username(),

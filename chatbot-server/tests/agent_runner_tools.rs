@@ -22,6 +22,7 @@ use chatbot_core::{
     enc_key::EncryptionKey,
     session::{ChatService, ChatSessionStore},
     session_identity::HttpSessionStore,
+    workspaces::WorkspaceService,
 };
 use chatbot_server::{
     build_router_with_services,
@@ -209,7 +210,8 @@ external_connections:
             true,
         ))
         .with_chat_service(chat)
-        .with_account_service(accounts)
+        .with_account_service(accounts.clone())
+        .with_workspace_service(WorkspaceService::open(workspace.path(), accounts).unwrap())
         .with_thread_hub(hub.clone())
         .with_runner_registry(Arc::new(RunnerRegistry::new(
             Arc::new(DuplexConnector),
@@ -241,6 +243,31 @@ external_connections:
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &actor.cookie)
+                    .header("X-Enc-Key", &actor.key)
+                    .header("X-CSRF-Token", &actor.csrf)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn delete(&self, actor: &Actor, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
                     .uri(path)
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, &actor.cookie)
@@ -786,4 +813,70 @@ async fn forks_copy_history_and_the_workspace_at_a_turn() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn workspaces_with_a_running_thread_cannot_be_deleted() {
+    let _guard = serial();
+    let (port, _requests) = model_server(vec![
+        tool_call(
+            "apply_patch",
+            json!({"input":"*** Begin Patch\n*** Add File: held.txt\n+hi\n*** End Patch\n"}),
+        ),
+        message("done"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (status, created) = setup
+        .post(&alice, "/workspaces", json!({"name":"Busy","privacy":"private"}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let workspace_id = created["workspace"]["id"].as_str().unwrap().to_owned();
+    let (status, thread) = setup
+        .post(
+            &alice,
+            "/threads",
+            json!({
+                "runtime":"native", "privacy":"private", "custody":"attended",
+                "settings":{"model":"local"}, "workspace_id": workspace_id
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let id: ThreadId = serde_json::from_value(thread["thread"]["id"].clone()).unwrap();
+    let path = format!("/threads/{id}");
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "patch it").await;
+    let request_id = timeout(Duration::from_secs(10), async {
+        loop {
+            if let EventBody::ApprovalRequested { request } = &events.recv().await.unwrap().body {
+                break request.id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let target = format!("/workspaces/{workspace_id}");
+    let confirm = json!({"expected_revision":1,"confirm_name":"Busy"});
+    let (status, body) = setup.delete(&alice, &target, confirm.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "thread_running");
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/approvals/{request_id}"),
+            json!({"decision":"approved"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    timeout(Duration::from_secs(10), async {
+        while !matches!(events.recv().await.unwrap().body, EventBody::TurnCompleted { .. }) {}
+    })
+    .await
+    .unwrap();
+    let (status, body) = setup.delete(&alice, &target, confirm).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }

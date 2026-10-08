@@ -148,6 +148,48 @@ impl ThreadHub {
             .map(|_| ())
     }
 
+    /// Whether any loaded thread of `owner` attached to `workspace_id` has a
+    /// turn in progress. Turns only run in loaded threads.
+    pub async fn workspace_busy(
+        &self,
+        owner: &str,
+        workspace_id: uuid::Uuid,
+    ) -> Result<bool, LogError> {
+        let threads: Vec<_> = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|loaded| loaded.owner == owner)
+            .cloned()
+            .collect();
+        let log = self.log.clone();
+        tokio::task::spawn_blocking(move || {
+            for loaded in threads {
+                let mut attached = false;
+                let mut running = false;
+                for record in log.read(&loaded.owner, loaded.id, &loaded.run_key, 0, usize::MAX)? {
+                    let event =
+                        agent_thread::decode(loaded.id, &record).map_err(|_| LogError::Corrupt)?;
+                    match event.body {
+                        EventBody::WorkspaceAttached { workspace_id: next } => {
+                            attached = next == workspace_id
+                        }
+                        EventBody::TurnStarted { .. } => running = true,
+                        EventBody::TurnCompleted { .. } => running = false,
+                        _ => {}
+                    }
+                }
+                if attached && running {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|e| LogError::Storage(e.to_string()))?
+    }
+
     pub fn unload(&self, id: ThreadId) {
         let loaded = self
             .loaded
