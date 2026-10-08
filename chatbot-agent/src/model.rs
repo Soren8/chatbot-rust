@@ -76,7 +76,7 @@ pub struct ImageRef {
     pub detail: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ToolOutputPayload {
     Text(String),
     Items(Vec<ContentItem>),

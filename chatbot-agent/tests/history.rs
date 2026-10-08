@@ -251,3 +251,18 @@ fn message_items_round_trip_through_json() {
     let value = serde_json::to_value(&item).expect("message serializes");
     assert_eq!(serde_json::from_value::<ResponseItem>(value).unwrap(), item);
 }
+
+#[test]
+fn tool_output_items_round_trip_through_json() {
+    for output in [
+        ToolOutputPayload::Text("done".to_owned()),
+        ToolOutputPayload::Items(vec![ContentItem::InputText("listing".to_owned())]),
+    ] {
+        let item = ResponseItem::FunctionCallOutput {
+            call_id: CallId("call-1".to_owned()),
+            output,
+        };
+        let value = serde_json::to_value(&item).expect("tool output serializes");
+        assert_eq!(serde_json::from_value::<ResponseItem>(value).unwrap(), item);
+    }
+}
