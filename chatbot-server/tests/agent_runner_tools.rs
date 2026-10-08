@@ -540,3 +540,58 @@ async fn approved_patches_apply_through_the_runner() {
         .iter()
         .any(|output| output == "A patched.txt"));
 }
+
+#[tokio::test]
+async fn project_docs_and_skills_reach_the_model_once() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![message("first"), message("second")]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents/skills/ship")).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "Use tabs.").unwrap();
+    std::fs::write(
+        workspace.join(".agents/skills/ship/SKILL.md"),
+        "---\nname: ship\ndescription: Release the crate\n---\n",
+    )
+    .unwrap();
+
+    setup.start(&alice, &path, "hello").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+    setup.start(&alice, &path, "again").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+
+    let requests = requests.lock().unwrap().clone();
+    let contents = |request: &Value, needle: &str| -> Vec<(String, String)> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| {
+                let text = message["content"].as_str()?;
+                text.contains(needle).then(|| {
+                    (
+                        message["role"].as_str().unwrap_or_default().to_owned(),
+                        text.to_owned(),
+                    )
+                })
+            })
+            .collect()
+    };
+    let docs = contents(&requests[0], "<project_instructions");
+    assert_eq!(docs.len(), 1, "{:#}", requests[0]);
+    assert_eq!(docs[0].0, "user");
+    assert!(docs[0].1.contains("Use tabs."), "{}", docs[0].1);
+    assert!(docs[0]
+        .1
+        .contains(&format!("path=\"{}\"", workspace.join("AGENTS.md").display())));
+    let skills = contents(&requests[0], "Release the crate");
+    assert_eq!(skills.len(), 1, "{:#}", requests[0]);
+    assert_eq!(skills[0].0, "system");
+    assert!(skills[0].1.contains("ship"));
+
+    assert_eq!(contents(&requests[1], "<project_instructions").len(), 1);
+    assert_eq!(contents(&requests[1], "Release the crate").len(), 1);
+}

@@ -199,6 +199,7 @@ fn start_run(
         thread: thread.clone(),
         now_ms: Arc::new(now_ms),
     });
+    let context_workspace = workspace.clone();
     let tools = ToolRegistry::new();
     let mut handlers: Vec<Arc<dyn ToolHandler>> = vec![
         Arc::new(chatbot_agent::builtin::UpdatePlanTool::new()),
@@ -238,6 +239,9 @@ fn start_run(
     let (done_tx, done_rx) = oneshot::channel();
     let mut history = std::mem::take(history);
     tokio::spawn(async move {
+        if let Some(workspace) = &context_workspace {
+            cfg.context = super::runner_tools::context_items(workspace).await;
+        }
         let result = chatbot_agent::turn::run_turn(
             &cfg,
             &deps,

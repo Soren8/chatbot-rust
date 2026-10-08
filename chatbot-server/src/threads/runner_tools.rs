@@ -6,7 +6,7 @@ use agent_runner_client::{ThreadId as RunnerThreadId, TurnId as RunnerTurnId};
 use chatbot_agent::{
     approval::ApprovalGate,
     exec_policy::{exec_approval, AskForApproval, ExecApproval, Policy},
-    model::{ToolOutputPayload, ToolSpec},
+    model::{ContentItem, ResponseItem, Role, ToolOutputPayload, ToolSpec},
     registry::ToolHandler,
     requests::ApprovalBroker,
     sink::EventSink,
@@ -38,8 +38,58 @@ pub struct RunnerWorkspace {
     pub thread_id: ThreadId,
 }
 
+const PROJECT_DOC_MAX_BYTES: u32 = 32 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SANDBOX_PROFILE: &str = "workspace_write";
+
+/// The skills catalog (developer message) and project docs (user
+/// instructions message) for the workspace cwd (agent-loop.md §6.1–§6.3).
+pub async fn context_items(workspace: &RunnerWorkspace) -> Vec<ResponseItem> {
+    let (_, docs, skills) = match workspace
+        .client
+        .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
+        .await
+    {
+        Ok(files) => files,
+        Err(error) => {
+            tracing::warn!(%error, "reading workspace context files failed");
+            return Vec::new();
+        }
+    };
+    let message = |role, text: String| ResponseItem::Message {
+        id: None,
+        role,
+        content: vec![ContentItem::InputText(text)],
+        phase: None,
+    };
+    let mut items = Vec::new();
+    if !skills.is_empty() {
+        let catalog: Vec<String> = skills
+            .iter()
+            .map(|skill| format!("- {}: {} ({})", skill.name, skill.description, skill.path))
+            .collect();
+        items.push(message(
+            Role::Developer,
+            format!(
+                "## Skills\nThese skills are available in this workspace. Read a skill's file with `read_file` before following it.\n{}",
+                catalog.join("\n")
+            ),
+        ));
+    }
+    if !docs.is_empty() {
+        let docs: Vec<String> = docs
+            .iter()
+            .map(|doc| {
+                format!(
+                    "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
+                    doc.path, doc.contents
+                )
+            })
+            .collect();
+        items.push(message(Role::User, docs.join("\n\n")));
+    }
+    items
+}
 
 /// Runner-backed tools. `exec_command` runs without review when the exec
 /// policy allows it under `on-request` approvals and asks otherwise;

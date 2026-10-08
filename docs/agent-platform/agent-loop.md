@@ -488,6 +488,11 @@ Codex discovery, reproduced:
   calls the `load_skill` tool for a skill with implicit invocation allowed.
 - Supporting files in the skill directory are readable through normal tools.
 
+Native turns with a runner workspace read the docs and repository skills from
+the runner at turn start. The skills catalog becomes a developer message and
+the docs one user message; each is recorded into history only when history
+does not already hold an identical item.
+
 ### 6.4 Memories
 
 Out of scope for phase 1. The existing per-conversation memory field is injected
