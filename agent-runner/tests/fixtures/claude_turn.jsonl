@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","session_id":"session-1","model":"claude-sonnet-4-6","tools":["Bash","Edit"],"mcp_servers":[]}
+{"type":"stream_event","event":{"type":"content_block_delta","message":{"id":"msg-1"},"delta":{"type":"text_delta","text":"Hello "}}}
+{"type":"stream_event","event":{"type":"content_block_delta","message":{"id":"msg-1"},"delta":{"type":"text_delta","text":"world."}}}
+{"type":"assistant","message":{"id":"msg-1","content":[{"type":"text","text":"Hello world."}]}}
+{"type":"assistant","message":{"id":"msg-2","content":[{"type":"tool_use","id":"tool-bash-1","name":"Bash","input":{"command":"echo ok","cwd":"/workspace"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-bash-1","content":"ok\n"}]}}
+{"type":"assistant","message":{"id":"msg-3","content":[{"type":"tool_use","id":"tool-edit-1","name":"Edit","input":{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-edit-1","content":"updated"}]}}
+{"type":"result","subtype":"success","usage":{"input_tokens":123,"cache_read_input_tokens":10,"cache_creation_input_tokens":2,"output_tokens":45},"total_cost_usd":0.01}
