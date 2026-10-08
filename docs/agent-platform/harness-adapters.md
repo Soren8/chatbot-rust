@@ -465,7 +465,8 @@ reconnect, refetch `/session/:id/message` and reconcile by message/part ids.
 
 ACP version and capabilities are negotiated per launch and recorded on the
 thread; an agent request for an unadvertised capability returns a JSON-RPC
-error instead of hanging.
+error instead of hanging. In this runner slice, fs and terminal capabilities
+are not offered yet, and `chatbot-server` does not expose an ACP runtime kind.
 
 ## 7. Terminals (PTY)
 

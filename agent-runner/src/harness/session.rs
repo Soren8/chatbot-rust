@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::time::Instant;
 
+use super::acp::AcpProcess;
 use super::opencode::{OpenCodeClient, OpenCodeSession};
 
 use agent_runner_protocol::{FrameId, HarnessSessionId, RunnerBody};
@@ -27,6 +28,7 @@ pub struct HarnessPrograms {
     pub claude: String,
     pub codex: String,
     pub opencode: String,
+    pub acp: String,
 }
 
 impl Default for HarnessPrograms {
@@ -35,6 +37,7 @@ impl Default for HarnessPrograms {
             claude: "claude".to_owned(),
             codex: "codex".to_owned(),
             opencode: "opencode".to_owned(),
+            acp: "gemini --acp".to_owned(),
         }
     }
 }
@@ -108,9 +111,17 @@ struct OpenCodePayload {
     images: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct AcpPayload {
+    turn_id: String,
+    cwd: String,
+    text: String,
+}
+
 enum Process {
     Claude(ClaudeProcess, String),
     Codex(CodexProcess),
+    Acp(AcpProcess),
     OpenCode {
         server: Option<OpenCodeServer>,
         session: OpenCodeSession,
@@ -240,6 +251,18 @@ impl HarnessSessions {
                     }
                     .await
                 }
+                Err(err) => Err(PayloadError::Invalid(err.to_string())),
+            },
+            "acp" => match serde_json::from_value::<AcpPayload>(payload) {
+                Ok(payload) => AcpProcess::spawn(
+                    &programs.acp,
+                    payload.turn_id,
+                    payload.cwd,
+                    payload.text,
+                )
+                .await
+                .map(Process::Acp)
+                .map_err(PayloadError::Spawn),
                 Err(err) => Err(PayloadError::Invalid(err.to_string())),
             },
             "codex" => match serde_json::from_value::<CodexPayload>(payload) {
@@ -724,6 +747,8 @@ async fn run_session(
                 Some(SessionControl::Answer { request_id, answer, reply_to }) => {
                     if let Process::Codex(process) = &process {
                         let _ = process.answer(request_id, answer).await;
+                    } else if let Process::Acp(process) = &process {
+                        let _ = process.answer(request_id, answer).await;
                     } else if let Process::OpenCode { session, .. } = &process {
                         let _ = session.answer(&request_id, &answer).await;
                     } else if let Some(approvals) = &mut approvals {
@@ -764,6 +789,14 @@ async fn run_session(
         }
     }
     let code = wait(&mut process).await;
+    if let Process::Acp(process) = &process {
+        if code.unwrap_or_default() != 0 {
+            let stderr = process.stderr_tail();
+            if !stderr.trim().is_empty() {
+                eprintln!("ACP agent exited with {code:?}: {stderr}");
+            }
+        }
+    }
     let _ = send(
         &sink,
         Some(reply_to),
@@ -924,6 +957,7 @@ async fn recv(process: &mut Process) -> Option<super::NormalizedEvent> {
     match process {
         Process::Claude(process, _) => process.recv().await,
         Process::Codex(process) => process.recv().await,
+        Process::Acp(process) => process.recv().await,
         Process::OpenCode { session, .. } => session.recv().await,
     }
 }
@@ -934,6 +968,9 @@ async fn interrupt(process: &mut Process) {
             let _ = process.interrupt().await;
         }
         Process::Codex(process) => {
+            let _ = process.interrupt().await;
+        }
+        Process::Acp(process) => {
             let _ = process.interrupt().await;
         }
         Process::OpenCode { session, .. } => {
@@ -948,6 +985,9 @@ async fn shutdown(process: &mut Process) {
             let _ = process.shutdown().await;
         }
         Process::Codex(process) => {
+            let _ = process.shutdown().await;
+        }
+        Process::Acp(process) => {
             let _ = process.shutdown().await;
         }
         Process::OpenCode {
@@ -965,6 +1005,7 @@ async fn wait(process: &mut Process) -> Option<i32> {
     match process {
         Process::Claude(process, _) => process.wait().await.ok().flatten(),
         Process::Codex(process) => process.wait().await.ok().flatten(),
+        Process::Acp(process) => process.wait().await.ok().flatten(),
         Process::OpenCode {
             server: Some(server),
             ..

@@ -166,7 +166,7 @@ where
             tools: json!([]),
             os: std::env::consts::OS.to_owned(),
             sandboxes,
-            harnesses: json!(["claude", "codex", "opencode"]),
+            harnesses: json!(["claude", "codex", "opencode", "acp"]),
             orphaned_calls,
         },
     )

@@ -1,4 +1,5 @@
 pub mod approval_mcp;
+pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod jsonl;

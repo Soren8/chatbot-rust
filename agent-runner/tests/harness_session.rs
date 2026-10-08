@@ -98,6 +98,7 @@ fn fake_claude() -> (tempfile::TempDir, HarnessPrograms) {
             claude: path.to_string_lossy().into_owned(),
             codex: "codex-not-installed".into(),
             opencode: "opencode-not-installed".into(),
+            acp: "acp-not-installed".into(),
         },
     )
 }
