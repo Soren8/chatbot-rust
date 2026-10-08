@@ -1,6 +1,7 @@
 pub mod claude;
 pub mod codex;
 pub mod jsonl;
+pub mod session;
 
 use serde_json::Value;
 

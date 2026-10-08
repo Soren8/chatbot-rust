@@ -56,6 +56,7 @@ async fn connect(
         credential: credential.to_owned(),
         shell: "/bin/sh".to_owned(),
         heartbeat: Duration::from_millis(100),
+        ..RunnerConfig::default()
     };
     let task = tokio::spawn(serve(server, config, ptys));
     send_frame(

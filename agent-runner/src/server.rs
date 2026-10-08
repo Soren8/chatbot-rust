@@ -17,6 +17,7 @@ use tokio::time;
 
 use zeroize::Zeroizing;
 
+use crate::harness::session::{HarnessPrograms, HarnessSessions};
 use crate::{git, PtyEvent, PtyManager, PtySpawn};
 
 #[derive(Debug, Clone)]
@@ -24,6 +25,7 @@ pub struct RunnerConfig {
     pub credential: String,
     pub shell: String,
     pub heartbeat: Duration,
+    pub harnesses: HarnessPrograms,
 }
 
 impl RunnerConfig {
@@ -32,6 +34,7 @@ impl RunnerConfig {
             credential: credential.into(),
             shell: "/bin/sh".to_owned(),
             heartbeat: Duration::from_secs(5),
+            harnesses: HarnessPrograms::default(),
         }
     }
 }
@@ -56,7 +59,7 @@ pub enum ServeError {
 
 const OUTBOUND_QUEUE: usize = 256;
 
-struct Outbound {
+pub(crate) struct Outbound {
     reply_to: Option<FrameId>,
     body: RunnerBody,
 }
@@ -119,19 +122,20 @@ where
             tools: json!([]),
             os: std::env::consts::OS.to_owned(),
             sandboxes: json!([]),
-            harnesses: json!([]),
+            harnesses: json!(["claude", "codex"]),
             orphaned_calls: Vec::new(),
         },
     )
     .await?;
 
     let mut heartbeat = time::interval(config.heartbeat.max(Duration::from_millis(1)));
+    let harnesses = HarnessSessions::default();
     heartbeat.tick().await;
     let result = loop {
         tokio::select! {
             frame = read_frame(&mut reader, &mut decoder) => {
                 match frame {
-                    Ok(frame) => handle_frame(frame, &config, &ptys, &tx).await,
+                    Ok(frame) => handle_frame(frame, &config, &ptys, &harnesses, &tx).await,
                     Err(ServeError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
                         break Ok(());
                     }
@@ -149,6 +153,7 @@ where
         }
     };
 
+    harnesses.stop_all().await;
     writer_task.abort();
     result
 }
@@ -157,6 +162,7 @@ async fn handle_frame(
     frame: RunnerFrame,
     config: &RunnerConfig,
     ptys: &PtyManager,
+    harnesses: &HarnessSessions,
     tx: &mpsc::Sender<Outbound>,
 ) {
     let reply_to = Some(frame.id);
@@ -321,6 +327,42 @@ async fn handle_frame(
                 let _ = send(&tx, reply_to, body).await;
             });
         }
+        RunnerBody::HarnessStart {
+            harness_session_id,
+            harness,
+            payload,
+        } => {
+            harnesses
+                .start(
+                    harness_session_id,
+                    harness,
+                    payload,
+                    &config.harnesses,
+                    tx.clone(),
+                    frame.id,
+                )
+                .await;
+        }
+        RunnerBody::HarnessInput {
+            harness_session_id,
+            input,
+        } => {
+            harnesses
+                .input(&harness_session_id, input, tx, frame.id)
+                .await;
+        }
+        RunnerBody::HarnessAnswer {
+            harness_session_id,
+            request_id,
+            answer,
+        } => {
+            harnesses
+                .answer(&harness_session_id, request_id, answer, tx, frame.id)
+                .await;
+        }
+        RunnerBody::HarnessStop { harness_session_id } => {
+            harnesses.stop(&harness_session_id, tx, frame.id).await;
+        }
         _ => {
             let _ = send(
                 tx,
@@ -365,7 +407,7 @@ async fn pty_result(
     }
 }
 
-async fn send(
+pub(crate) async fn send(
     tx: &mpsc::Sender<Outbound>,
     reply_to: Option<FrameId>,
     body: RunnerBody,

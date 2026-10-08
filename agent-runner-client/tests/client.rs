@@ -23,6 +23,7 @@ async fn real_runner(credential: &str) -> (RunnerClient, tokio::task::JoinHandle
         credential: credential.into(),
         shell: "/bin/sh".into(),
         heartbeat: Duration::from_millis(100),
+        ..RunnerConfig::default()
     };
     let task = tokio::spawn(async move {
         let _ = serve(server_stream, config, PtyManager::new(PtyLimits::default())).await;
