@@ -152,6 +152,49 @@ pub fn validate_endpoint(policy: &ExternalConnectionsConfig, user: &str, input: 
     Ok(base)
 }
 
+/// Resolve and authorize every destination address, returning addresses the transport must pin.
+pub fn authorize_pins(
+    policy: &ExternalConnectionsConfig,
+    user: &str,
+    input: &str,
+    resolver: &impl Resolver,
+) -> Result<(CanonicalBase, Vec<SocketAddr>), EgressError> {
+    let base = validate_endpoint(policy, user, input)?;
+    let answers = resolver.resolve(base.host(), base.port())?;
+    if answers.is_empty() {
+        return Err(EgressError::Blocked);
+    }
+    let literal = base.host().parse::<IpAddr>().ok().map(normalized_ip);
+    let target = policy.targets.iter().find(|t| t.canonical_base_url() == base.as_str());
+    let mut pins = Vec::new();
+    let mut seen = HashSet::new();
+    for answer in answers {
+        let ip = normalized_ip(answer);
+        if forbidden_even_for_target(ip) || literal.is_some_and(|address| address != ip) {
+            return Err(EgressError::Blocked);
+        }
+        // Reserve private/restricted destinations against alternate hostnames.
+        if policy.targets.iter().any(|t| {
+            t.port() == base.port()
+                && t.allowed_ips.iter().any(|v| normalized_ip(*v) == ip)
+                && Some(t.id.as_str()) != target.map(|t| t.id.as_str())
+        }) {
+            return Err(EgressError::Blocked);
+        }
+        if let Some(t) = target {
+            if !t.allowed_ips.iter().any(|v| normalized_ip(*v) == ip) {
+                return Err(EgressError::Blocked);
+            }
+        } else if !public_ip(ip) {
+            return Err(EgressError::Blocked);
+        }
+        if seen.insert(ip) {
+            pins.push(SocketAddr::new(ip, base.port()));
+        }
+    }
+    Ok((base, pins))
+}
+
 /// Resolver is invoked for *every operation*, including literal-IP destinations.
 pub trait Resolver {
     fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, EgressError>;
@@ -174,25 +217,7 @@ impl<R: Resolver, T: Transport> OpenCodeClient<R, T> {
     pub fn new(resolver: R, transport: T) -> Self { Self { resolver, transport } }
 
     pub fn check(&self, policy: &ExternalConnectionsConfig, user: &str, base_url: &str, basic_user: &str, basic_password: &str) -> Result<T::Response, EgressError> {
-        let base = validate_endpoint(policy, user, base_url)?;
-        let answers = self.resolver.resolve(base.host(), base.port())?;
-        if answers.is_empty() { return Err(EgressError::Blocked); }
-        let literal = base.host().parse::<IpAddr>().ok().map(normalized_ip);
-        let target = policy.targets.iter().find(|t| t.canonical_base_url() == base.as_str());
-        let mut pins = Vec::new();
-        let mut seen = HashSet::new();
-        for answer in answers {
-            let ip = normalized_ip(answer);
-            if forbidden_even_for_target(ip) || literal.is_some_and(|address| address != ip) { return Err(EgressError::Blocked); }
-            // Reserve private/restricted destinations against alternate hostnames.
-            if policy.targets.iter().any(|t| t.port() == base.port() && t.allowed_ips.iter().any(|v| normalized_ip(*v) == ip) && Some(t.id.as_str()) != target.map(|t| t.id.as_str())) {
-                return Err(EgressError::Blocked);
-            }
-            if let Some(t) = target {
-                if !t.allowed_ips.iter().any(|v| normalized_ip(*v) == ip) { return Err(EgressError::Blocked); }
-            } else if !public_ip(ip) { return Err(EgressError::Blocked); }
-            if seen.insert(ip) { pins.push(SocketAddr::new(ip, base.port())); }
-        }
+        let (base, pins) = authorize_pins(policy, user, base_url, &self.resolver)?;
         self.transport.get_health(&base.health_url(), &pins, basic_user, basic_password)
     }
 }

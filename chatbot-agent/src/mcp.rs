@@ -1,6 +1,11 @@
-//! MCP Streamable HTTP client. Endpoint egress/privacy validation is the caller's responsibility.
+//! MCP Streamable HTTP client. Production construction validates endpoint egress policy.
 
 use std::time::Duration;
+
+use chatbot_core::{
+    agent_egress::{authorize_pins, EgressError, Resolver},
+    ExternalConnectionsConfig,
+};
 
 use futures_util::StreamExt;
 use reqwest::{header, Client, Response, StatusCode};
@@ -54,6 +59,8 @@ pub enum McpError {
     Cancelled,
     #[error("MCP protocol error: {0}")]
     Protocol(String),
+    #[error("MCP endpoint rejected by egress policy: {0}")]
+    Egress(#[from] EgressError),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,7 +106,33 @@ pub struct McpHttpClient {
 }
 
 impl McpHttpClient {
-    pub async fn connect(cfg: McpHttpConfig, http: Client) -> Result<Self, McpError> {
+    pub async fn connect(
+        cfg: McpHttpConfig,
+        policy: &ExternalConnectionsConfig,
+        user: &str,
+        resolver: impl Resolver + Send + 'static,
+    ) -> Result<Self, McpError> {
+        let input_url = cfg.url.clone();
+        let policy = policy.clone();
+        let user = user.to_owned();
+        let (base, pins) = tokio::task::spawn_blocking(move || {
+            authorize_pins(&policy, &user, &input_url, &resolver)
+        })
+        .await
+        .map_err(|_| McpError::Protocol("endpoint resolution task failed".into()))??;
+        let host = base.host().to_owned();
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &pins)
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|error| McpError::Protocol(error.to_string()))?;
+        Self::connect_unchecked(cfg, http).await
+    }
+
+    /// Connect without endpoint validation; only for explicitly isolated mock tests.
+    pub async fn connect_unchecked(cfg: McpHttpConfig, http: Client) -> Result<Self, McpError> {
         let mut client = Self {
             cfg,
             http,

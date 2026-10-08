@@ -5,6 +5,7 @@ pub mod history;
 pub mod mcp;
 pub mod model;
 pub mod registry;
+pub mod requests;
 pub mod sink;
 pub mod tools;
 pub mod turn;

@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 
-use chatbot_core::config::{agent_egress::{CanonicalBase, EgressError, OpenCodeClient, Resolver, Transport, validate_endpoint}, ExternalConnectionsConfig};
+use chatbot_core::config::agent_egress::{authorize_pins, CanonicalBase, EgressError, OpenCodeClient, Resolver, Transport, validate_endpoint};
+use chatbot_core::config::ExternalConnectionsConfig;
 use url::Url;
 
 struct FakeResolver { answers: RefCell<Vec<IpAddr>>, calls: Cell<usize> }
@@ -32,6 +33,29 @@ fn policy(yaml: &str) -> ExternalConnectionsConfig {
 }
 const PUBLIC: &str = "enabled: true\nallowed_users: [alice]\nallow_public_https: true\n";
 const RESTRICTED: &str = "enabled: true\nallowed_users: [alice, bob]\nallow_public_https: true\ntargets:\n  - id: tunnel\n    base_url: http://127.0.0.1:14096\n    allowed_users: [alice]\n    allowed_ips: [127.0.0.1]\n    allow_tunneled_http: true\n";
+
+#[test]
+fn authorize_pins_rejects_private_public_hostname_and_pins_allowed_target() {
+    let public_policy = policy(PUBLIC);
+    let private = FakeResolver::new(&["127.0.0.1"]);
+    assert_eq!(
+        authorize_pins(&public_policy, "alice", "https://public.example", &&private)
+            .map(|(_, pins)| pins),
+        Err(EgressError::Blocked)
+    );
+
+    let target_policy = policy(RESTRICTED);
+    let allowed = FakeResolver::new(&["127.0.0.1"]);
+    let (base, pins) = authorize_pins(
+        &target_policy,
+        "alice",
+        "http://127.0.0.1:14096",
+        &&allowed,
+    )
+    .unwrap();
+    assert_eq!(base.host(), "127.0.0.1");
+    assert_eq!(pins, vec!["127.0.0.1:14096".parse().unwrap()]);
+}
 
 #[test]
 fn offline_validation_and_canonical_safe_base_join() {

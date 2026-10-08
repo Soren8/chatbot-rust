@@ -1,6 +1,10 @@
 use chatbot_agent::mcp::{McpCallResult, McpError, McpHttpClient, McpHttpConfig};
+use chatbot_core::{
+    agent_egress::{EgressError, Resolver},
+    ExternalConnectionsConfig,
+};
+use std::{net::{IpAddr, SocketAddr}, time::Duration};
 use serde_json::{json, Value};
-use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -42,6 +46,89 @@ async fn reply(socket: &mut TcpStream, content_type: &str, body: &str, extra: &s
 
 fn config(address: SocketAddr) -> McpHttpConfig {
     McpHttpConfig::new("mock", format!("http://{address}/mcp"))
+}
+
+struct FakeResolver(Vec<IpAddr>);
+
+impl Resolver for FakeResolver {
+    fn resolve(&self, _: &str, _: u16) -> Result<Vec<IpAddr>, EgressError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn production_constructor_rejects_public_host_resolving_to_loopback() {
+    let policy = ExternalConnectionsConfig {
+        enabled: true,
+        allowed_users: vec!["alice".into()],
+        allow_public_https: true,
+        targets: Vec::new(),
+    };
+    let result = McpHttpClient::connect(
+        McpHttpConfig::new("public", "https://public.example/mcp"),
+        &policy,
+        "alice",
+        FakeResolver(vec!["127.0.0.1".parse().unwrap()]),
+    )
+    .await;
+    assert!(matches!(result, Err(McpError::Egress(EgressError::Blocked))));
+}
+
+#[tokio::test]
+async fn production_constructor_pins_matching_target_address() {
+    let policy = ExternalConnectionsConfig {
+        enabled: true,
+        allowed_users: vec!["alice".into()],
+        allow_public_https: false,
+        targets: vec![chatbot_core::config::ExternalTarget {
+            id: "internal".into(),
+            base_url: "https://service.example/internal".into(),
+            allowed_users: vec!["alice".into()],
+            allowed_ips: vec!["10.1.2.3".parse().unwrap()],
+            allow_tunneled_http: false,
+        }],
+    };
+    let client = McpHttpClient::connect(
+        McpHttpConfig::new("internal", "https://service.example/internal"),
+        &policy,
+        "alice",
+        FakeResolver(vec!["10.1.2.3".parse().unwrap()]),
+    )
+    .await;
+    // Startup attempts a network connection, but authorization/pinning occurs before it.
+    assert!(!matches!(client, Err(McpError::Egress(_))));
+}
+
+#[tokio::test]
+async fn production_constructor_rejects_private_loopback_under_default_policy() {
+    let result = McpHttpClient::connect(
+        config("127.0.0.1:8000".parse().unwrap()),
+        &ExternalConnectionsConfig::default(),
+        "alice",
+        FakeResolver(vec!["127.0.0.1".parse().unwrap()]),
+    )
+    .await;
+    assert!(matches!(result, Err(McpError::Egress(EgressError::Blocked))));
+}
+
+#[tokio::test]
+async fn production_constructor_accepts_policy_allowed_public_endpoint() {
+    let policy = ExternalConnectionsConfig {
+        enabled: true,
+        allowed_users: vec!["alice".into()],
+        allow_public_https: true,
+        targets: Vec::new(),
+    };
+    // Constructor validates before connecting; this valid endpoint need not be reachable.
+    let result = McpHttpClient::connect(
+        McpHttpConfig::new("public", "https://example.com/mcp"),
+        &policy,
+        "alice",
+        FakeResolver(vec!["8.8.8.8".parse().unwrap()]),
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(!matches!(result, Err(McpError::Egress(_))));
 }
 
 #[tokio::test]
@@ -92,7 +179,7 @@ async fn json_init_session_and_sse_tool_response() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     });
     let http = reqwest::Client::new();
-    let mut client = McpHttpClient::connect(config(address), http).await.unwrap();
+    let mut client = McpHttpClient::connect_unchecked(config(address), http).await.unwrap();
     let result = tokio::time::timeout(
         Duration::from_millis(100),
         client.call_tool("hello", json!({}), CancellationToken::new()),
@@ -141,7 +228,7 @@ async fn pagination_filters_and_schema_sanitizing() {
     let mut cfg = config(address);
     cfg.enabled_tools = Some(vec!["keep".into(), "huge".into(), "second".into()]);
     cfg.disabled_tools = vec!["huge".into()];
-    let mut client = McpHttpClient::connect(cfg, reqwest::Client::new())
+    let mut client = McpHttpClient::connect_unchecked(cfg, reqwest::Client::new())
         .await
         .unwrap();
     let tools = client.list_tools().await.unwrap();
@@ -186,7 +273,7 @@ async fn json_rpc_error_timeout_cancel_and_output_format() {
     });
     let mut cfg = config(address);
     cfg.tool_timeout = Duration::from_millis(50);
-    let mut client = McpHttpClient::connect(cfg, reqwest::Client::new())
+    let mut client = McpHttpClient::connect_unchecked(cfg, reqwest::Client::new())
         .await
         .unwrap();
     assert!(matches!(
@@ -243,7 +330,7 @@ async fn session_expired_on_request_404() {
             .await
             .unwrap();
     });
-    let mut client = McpHttpClient::connect(config(address), reqwest::Client::new())
+    let mut client = McpHttpClient::connect_unchecked(config(address), reqwest::Client::new())
         .await
         .unwrap();
     assert!(matches!(
@@ -279,7 +366,7 @@ async fn cancellation_sends_notification() {
     });
     let mut cfg = config(address);
     cfg.tool_timeout = Duration::from_secs(2);
-    let mut client = McpHttpClient::connect(cfg, reqwest::Client::new())
+    let mut client = McpHttpClient::connect_unchecked(cfg, reqwest::Client::new())
         .await
         .unwrap();
     let cancel = CancellationToken::new();
