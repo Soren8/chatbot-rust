@@ -209,6 +209,8 @@ pub enum RunnerBody {
         skills: Vec<SkillEntry>,
         #[serde(default)]
         config: Option<String>,
+        #[serde(default)]
+        rules: Vec<(String, String)>,
     },
     Error {
         code: String,

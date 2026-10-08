@@ -634,6 +634,12 @@ effective rules).
 The agent crate implements this Starlark subset, layered strictest-wins evaluation,
 command safety checks, network host rules, and the §6.2 exec approval decision table.
 
+In the current build, operator rules load from `/etc/chatbot/agent-rules/*.rules`,
+overridable with `CHATBOT_AGENT_RULES_DIR`; trusted workspaces also load
+`.agents/rules/*.rules`. Invalid files are warned about and skipped, and repository
+files containing allow rules are ignored. The user layer is currently empty because
+user rules are not yet stored.
+
 ## 9. MCP
 
 ### 9.1 Configuration

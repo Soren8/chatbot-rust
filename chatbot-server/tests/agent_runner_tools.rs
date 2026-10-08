@@ -993,6 +993,68 @@ disabled_tools = ["exec_command", "load_skill", "repo_status"]
 }
 
 #[tokio::test]
+async fn trusted_repository_rules_forbid_exec_commands() {
+    let _guard = serial();
+    let (port, _) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"rm foo"})),
+        message("done"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents/rules")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(
+        workspace.join(".agents/rules/x.rules"),
+        "prefix_rule(pattern=[\"rm\"], decision=\"forbidden\")\n",
+    )
+    .unwrap();
+
+    setup.start(&alice, &path, "remove foo").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval"))
+        .await;
+
+    assert!(commands(&seen).iter().any(|(command, _, output)| {
+        command == "rm foo" && output.contains("exec denied")
+    }));
+}
+
+#[tokio::test]
+async fn operator_rules_forbid_exec_commands() {
+    let _guard = serial();
+    let rules_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        rules_dir.path().join("x.rules"),
+        "prefix_rule(pattern=[\"touch\"], decision=\"forbidden\")\n",
+    )
+    .unwrap();
+    std::env::set_var("CHATBOT_AGENT_RULES_DIR", rules_dir.path());
+    let (port, _) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"touch forbidden.txt"})),
+        message("done"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    std::fs::create_dir_all(setup.workspace(id)).unwrap();
+
+    setup.start(&alice, &path, "touch it").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval"))
+        .await;
+    std::env::remove_var("CHATBOT_AGENT_RULES_DIR");
+
+    assert!(!setup.workspace(id).join("forbidden.txt").exists());
+    assert!(commands(&seen).iter().any(|(command, _, output)| {
+        command == "touch forbidden.txt" && output.contains("exec denied")
+    }));
+}
+
+#[tokio::test]
 async fn permission_profiles_set_the_sandbox_and_approval_policy() {
     let _guard = serial();
     let patch = json!({"input":"*** Begin Patch\n*** Add File: patched.txt\n+hi\n*** End Patch\n"});

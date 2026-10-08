@@ -5,7 +5,10 @@ use agent_runner_protocol::{CallId, EnvironmentSpec, SkillEntry};
 use agent_runner_client::{ThreadId as RunnerThreadId, TurnId as RunnerTurnId};
 use chatbot_agent::{
     approval::ApprovalGate,
-    exec_policy::{exec_approval, parse_command, AskForApproval, Commands, ExecApproval, Policy},
+    exec_policy::{
+        exec_approval, parse_command, AskForApproval, Commands, EffectivePolicy, ExecApproval,
+        Policy,
+    },
     model::{ContentItem, ImageRef, ResponseItem, Role, ToolOutputPayload, ToolSpec},
     registry::ToolHandler,
     requests::ApprovalBroker,
@@ -42,9 +45,63 @@ pub struct RunnerWorkspace {
     /// Untrusted workspaces load no project docs or skills.
     pub trusted: bool,
     pub disabled_tools: Vec<String>,
+    pub policy: EffectivePolicy,
     pub grants: Arc<super::grants::ExecGrants>,
     /// Set when a GitHub repository is attached; registers the git tools.
     pub git: Option<super::repositories::GitAccess>,
+}
+
+pub fn operator_policy() -> Policy {
+    let dir = std::env::var_os("CHATBOT_AGENT_RULES_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/chatbot/agent-rules"));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Policy::default();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rules"))
+        .collect();
+    paths.sort();
+    let policies = paths.into_iter().filter_map(|path| {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(file = %path.display(), %error, "ignoring unreadable operator rule file");
+                return None;
+            }
+        };
+        match Policy::parse(&text) {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                tracing::warn!(file = %path.display(), line = error.line, %error, "ignoring invalid operator rule file");
+                None
+            }
+        }
+    });
+    Policy::merge(policies)
+}
+
+pub fn effective_policy(rules: &[(String, String)], trusted: bool) -> EffectivePolicy {
+    let repo = if trusted {
+        Policy::merge(rules.iter().filter_map(|(name, text)| match Policy::parse(text) {
+            Ok(policy) => match EffectivePolicy::new(Policy::default(), Policy::default(), policy.clone()) {
+                Ok(_) => Some(policy),
+                Err(error) => {
+                    tracing::warn!(file = name, line = error.line, %error, "ignoring repository rule file");
+                    None
+                }
+            },
+            Err(error) => {
+                tracing::warn!(file = name, line = error.line, %error, "ignoring invalid repository rule file");
+                None
+            }
+        }))
+    } else {
+        Policy::default()
+    };
+    EffectivePolicy::new(operator_policy(), Policy::default(), repo).unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -156,7 +213,7 @@ pub async fn context_items(workspace: &RunnerWorkspace, input: &[UserInput]) -> 
     if !workspace.trusted {
         return Vec::new();
     }
-    let (_, docs, skills, _) = match workspace
+    let (_, docs, skills, _, _) = match workspace
         .client
         .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
         .await
@@ -262,7 +319,7 @@ impl ToolHandler for LoadSkillTool {
                 .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
                 .await
             {
-                Ok((_, _, skills, _)) => skills,
+                Ok((_, _, skills, _, _)) => skills,
                 Err(error) => return failure(format!("reading skills failed: {error}")),
             };
             match skills.iter().find(|skill| skill.name == name) {
@@ -322,7 +379,7 @@ pub fn handlers(
                     Arc::new(PolicyGate {
                         direct: tool,
                         gated: Arc::new(gate),
-                        policy: Policy::default(),
+                        policy: workspace.policy.clone(),
                         approval: workspace.profile.approval(),
                         cwd: workspace.cwd.clone(),
                     }) as Arc<dyn ToolHandler>
@@ -455,7 +512,7 @@ fn applied_changes(item: &Value) -> Vec<FileChangeEntry> {
 struct PolicyGate {
     direct: Arc<dyn ToolHandler>,
     gated: Arc<dyn ToolHandler>,
-    policy: Policy,
+    policy: EffectivePolicy,
     approval: AskForApproval,
     cwd: PathBuf,
 }
@@ -481,7 +538,46 @@ impl ToolHandler for PolicyGate {
             ExecApproval::RunSandboxed => self.direct.handle(call, sink, cancel),
             ExecApproval::Ask => self.gated.handle(call, sink, cancel),
             ExecApproval::Deny { reason } => {
-                Box::pin(async move { failure(format!("exec denied: {reason}")) })
+                let command = arguments(&call)
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let cwd = self.cwd.to_string_lossy().into_owned();
+                let item_id = ItemId(format!("{}:runner:{}", call.turn_id, call.call_id.0));
+                let turn_id = call.turn_id;
+                let tty = arguments(&call)
+                    .get("tty")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Box::pin(async move {
+                    let output = format!("exec denied: {reason}");
+                    let started = command_item(
+                        item_id.clone(),
+                        command.clone(),
+                        cwd.clone(),
+                        ItemStatus::InProgress,
+                        String::new(),
+                        None,
+                        None,
+                        "workspace_write",
+                        tty,
+                    );
+                    let _ = sink.emit(turn_id, vec![EventBody::ItemStarted { item: started }]).await;
+                    let item = command_item(
+                        item_id,
+                        command,
+                        cwd,
+                        ItemStatus::Failed,
+                        output.clone(),
+                        None,
+                        None,
+                        "workspace_write",
+                        tty,
+                    );
+                    let _ = sink.emit(turn_id, vec![EventBody::ItemCompleted { item }]).await;
+                    failure(output)
+                })
             }
         }
     }

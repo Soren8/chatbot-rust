@@ -971,22 +971,25 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
                 let mut effective_profile = profile;
                 let mut disabled_tools = Vec::new();
+                let mut policy = super::runner_tools::effective_policy(&[], false);
                 if trusted {
                     match client
                         .read_context_files(cwd.to_string_lossy(), 32 * 1024)
                         .await
                     {
-                        Ok((_, _, _, Some(config))) => {
-                            if let Some((repo_profile, disabled)) =
-                                super::runner_tools::parse_repo_config(&config)
-                            {
-                                if let Some(repo_profile) = repo_profile {
-                                    effective_profile = super::runner_tools::stricter_profile(profile, repo_profile);
+                        Ok((_, _, _, config, rules)) => {
+                            if let Some(config) = config {
+                                if let Some((repo_profile, disabled)) =
+                                    super::runner_tools::parse_repo_config(&config)
+                                {
+                                    if let Some(repo_profile) = repo_profile {
+                                        effective_profile = super::runner_tools::stricter_profile(profile, repo_profile);
+                                    }
+                                    disabled_tools = disabled;
                                 }
-                                disabled_tools = disabled;
                             }
+                            policy = super::runner_tools::effective_policy(&rules, true);
                         }
-                        Ok(_) => {}
                         Err(error) => tracing::warn!(%error, "reading repository agent config failed"),
                     }
                 }
@@ -997,6 +1000,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     profile: effective_profile,
                     trusted,
                     disabled_tools,
+                    policy,
                     grants: loaded.grants.clone(),
                     git: attached.then(|| super::repositories::GitAccess {
                         services: services.clone(),
@@ -1125,6 +1129,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         profile: super::runner_tools::PermissionProfile::Review,
         trusted,
         disabled_tools: Vec::new(),
+        policy: super::runner_tools::effective_policy(&[], false),
         grants: loaded.grants.clone(),
         git: None,
     };
@@ -1227,6 +1232,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         profile: super::runner_tools::PermissionProfile::Auto,
         trusted,
         disabled_tools: Vec::new(),
+        policy: super::runner_tools::effective_policy(&[], false),
         grants: loaded.grants.clone(),
         git: None,
     };

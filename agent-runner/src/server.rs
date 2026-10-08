@@ -486,6 +486,7 @@ async fn handle_frame(
                     docs: files.docs,
                     skills: files.skills,
                     config: files.config,
+                    rules: files.rules,
                 };
                 let _ = send(&tx, reply_to, body).await;
             });

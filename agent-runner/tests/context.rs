@@ -23,6 +23,29 @@ async fn repository_config_is_read_from_project_root_when_present() {
 }
 
 #[tokio::test]
+async fn repository_rules_are_sorted_and_capped() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let rules = root.join(".agents/rules");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(rules.join("b.rules"), "second").unwrap();
+    fs::write(rules.join("a.rules"), "first").unwrap();
+    fs::write(rules.join("ignored.txt"), "not a rule").unwrap();
+    for index in 0..33 {
+        fs::write(rules.join(format!("extra-{index:02}.rules")), "x").unwrap();
+    }
+    fs::write(rules.join("oversized.rules"), "x".repeat(64 * 1024 + 1)).unwrap();
+
+    let report = read_context_files(root, 32 * 1024).await;
+
+    assert_eq!(report.rules.len(), 32);
+    assert_eq!(report.rules[0], ("a.rules".into(), "first".into()));
+    assert_eq!(report.rules[1], ("b.rules".into(), "second".into()));
+    assert!(!report.rules.iter().any(|(name, _)| name == "oversized.rules"));
+}
+
+#[tokio::test]
 async fn docs_are_collected_from_the_project_root_down_to_cwd() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");

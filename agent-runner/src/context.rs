@@ -10,6 +10,7 @@ pub struct ContextFiles {
     pub docs: Vec<ContextDoc>,
     pub skills: Vec<SkillEntry>,
     pub config: Option<String>,
+    pub rules: Vec<(String, String)>,
 }
 
 /// Project docs and repository skills from the project root (nearest `.git`
@@ -24,6 +25,7 @@ pub async fn read_context_files(cwd: &Path, max_bytes: usize) -> ContextFiles {
             docs: Vec::new(),
             skills: Vec::new(),
             config: None,
+            rules: Vec::new(),
         })
 }
 
@@ -85,11 +87,36 @@ fn read_blocking(cwd: &Path, max_bytes: usize) -> ContextFiles {
         std::fs::read_to_string(path).ok()
     });
 
+    let rules = project_root.as_ref().map_or_else(Vec::new, |root| {
+        let dir = root.join(".agents/rules");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "rules"))
+            .collect();
+        paths.sort();
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                if std::fs::metadata(&path).ok()?.len() > 64 * 1024 {
+                    return None;
+                }
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                Some((name, std::fs::read_to_string(path).ok()?))
+            })
+            .take(32)
+            .collect()
+    });
+
     ContextFiles {
         project_root: project_root.map(|root| root.to_string_lossy().into_owned()),
         docs: cap(docs, max_bytes),
         skills: skills.into_values().collect(),
         config,
+        rules,
     }
 }
 
