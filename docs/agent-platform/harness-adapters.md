@@ -140,6 +140,35 @@ to its closest supported option and the reduction is shown in the item (e.g.
 are not enforced on harness commands beyond what the harness reports; the
 runtime picker labels this.
 
+### 2.6 Harness-backed turns
+
+A thread created with `runtime` `claude`, `codex` or `opencode` runs each
+`POST /threads/{id}/turns` on the agent runner instead of the native loop.
+
+- The turn requires a `non_private`-eligible thread (`403 privacy_denied`)
+  and a user listed in `agent_runner.allowed_users`
+  (`403 agent_runner_unavailable`).
+- The harness cwd is the thread workspace. Claude runs with
+  `permission_mode: acceptEdits`; Codex with `approval_policy: on-request`
+  and `sandbox: workspace-write`. For OpenCode, a `provider/model` setting
+  becomes `{providerID, modelID}`.
+- The harness's own session id is recorded as a `HarnessSession { harness,
+  session }` event and resumed on the next turn. The first Claude turn names
+  its session after the thread id.
+- Harness events are forwarded except thread lifecycle, turn start/complete
+  and history records, which the server writes itself. Image inputs are not
+  sent to harnesses.
+- After `turn_completed` the server waits 2 s for trailing events, then
+  sends `HarnessStop`. A run that ends without completing records
+  `Failed(RunnerUnavailable)`, or `Interrupted` when the user interrupted it.
+- Codex exec and patch approvals become `ApprovalRequested` events and wait
+  on the thread's approval broker. Decisions map to Codex as: approved (and
+  policy amendments) → `accept`, `approved_for_session` →
+  `acceptForSession`, denied or timed out → `decline`, abort or turn end →
+  `cancel`. Patch approvals carry no file list. The runner declines every
+  other Codex server request itself. Claude and OpenCode permission prompts
+  are not bridged.
+
 ## 3. Codex (`codex app-server`)
 
 ### 3.1 Transport

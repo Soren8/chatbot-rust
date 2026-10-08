@@ -158,6 +158,10 @@ enum EventBody {
     StreamError { message: String, retrying_in_ms: Option<u64>, attempt: u32 },
     Warning { message: String },
     Error { error: TurnError },
+    // Harness and repository
+    HarnessSession { harness: String, session: String },   // harness's own session id, resumed next turn; not forwarded from harnesses
+    RepositoryAttached { repository: ThreadRepository },   // workspaces-git.md §4.3.1
+    PullRequestCreated { number: u64, url: String, head: String, base: String },
     // Storage
     HistoryAppend { items: Vec<ResponseItem> },              // not sent to clients
     HistoryReplace { items: Vec<ResponseItem>, reason: ReplaceReason },  // compaction; not sent to clients

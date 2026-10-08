@@ -155,6 +155,38 @@ Pushing to a public repository is a publication event and is checked against
 thread privacy (architecture.md §5.1): a `private` thread cannot push to a
 public repository.
 
+### 4.3.1 Thread repository routes
+
+A thread holds at most one repository, cloned directly into the thread
+workspace (`{workspace_root}/{user}/{thread}`), which is also the harness cwd.
+
+| Route | Body | Result |
+|---|---|---|
+| `POST /threads/{id}/repository` | `{connection_id, owner, name, branch?}` | Reads `GET /repos/{owner}/{name}` for the default branch and visibility, clones with `filter: blob:none`, records `RepositoryAttached`; `201 {repository}` |
+| `POST /threads/{id}/push` | `{force?}` | Pushes `HEAD` to the thread's agent branch; `200 {branch}` |
+| `POST /threads/{id}/pull_request` | `{title, body?, base?, draft?}` | Opens a PR from the agent branch (base defaults to the attached base branch), records `PullRequestCreated`; `201 {number, url}` |
+
+- The agent branch is `agent/` plus the first eight alphanumeric characters
+  of the thread id. Commits are made by the agent or harness; there is no
+  commit route.
+- Each operation mints its own token: a user-token connection is used
+  directly; an installation connection requires the `github_app` config
+  (`app_id`, `private_key_env` naming the environment variable holding the
+  PEM) and otherwise answers `409 github_app_not_configured`.
+- A `private` thread may not push to or open a PR on a public repository
+  (`403 privacy_denied`).
+- Errors: `400 invalid_repository` (owner/name segments must match
+  `[A-Za-z0-9._-]`, at most 100 characters, no leading `.`),
+  `409 repository_already_attached`, `409 workspace_not_empty`,
+  `409 repository_not_attached`, `403 github_unauthorized`,
+  `404 repository_not_found`, `422 github_rejected`,
+  `502 github_unavailable`, `502 git_failed` (with the runner's message),
+  `503 runner_unavailable`, `403 agent_runner_unavailable`.
+- Clone and push run under the runner client's request timeout (60 s by
+  default), which bounds the size of repository that can be attached.
+- The clone base URL is `https://github.com`;
+  `AppServices::with_github_git_base` overrides it for tests.
+
 ### 4.4 Git credential helper
 
 Model-run commands (`git push` typed by the agent) must not see tokens.

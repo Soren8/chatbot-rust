@@ -165,6 +165,24 @@ that session only; the connection stays up. A watchdog closes the
 connection and fails every pending request when no frame arrives within the
 heartbeat timeout (15 s by default, three runner heartbeats).
 
+### 3.3.3 Server configuration
+
+The control plane connects to one runner, configured as:
+
+```yaml
+agent_runner:
+  enabled: true
+  socket_path: /run/agent-runner/runner.sock
+  credential_env: AGENT_RUNNER_CREDENTIAL   # env var holding the Hello credential
+  workspace_root: /work                     # thread workspaces: {root}/{user}/{thread}
+  allowed_users: [operator]
+```
+
+`enabled` without the three paths fails startup; a missing credential
+variable logs a warning and leaves the runner disabled. The registry
+reconnects lazily when the connection drops. Only `allowed_users` may run
+harness turns, terminals and repository operations.
+
 ### 3.4 Runner restart
 
 The runner journals each accepted `ToolCall` and its PTY session ids in the
