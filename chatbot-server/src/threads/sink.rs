@@ -6,7 +6,6 @@ use chatbot_core::{
     agent_log::{AgentLog, TurnId},
     agent_thread::{self, EventBody, EventOrigin, HistoryRecord, ReplaceReason},
 };
-use serde_json::Value;
 use std::sync::Arc;
 
 pub struct ThreadEventSink {
@@ -78,23 +77,38 @@ impl EventSink for ThreadEventSink {
     }
 }
 
-pub fn decode_history(value: Value) -> Result<HistoryEntry, serde_json::Error> {
-    #[derive(serde::Deserialize)]
-    struct StoredHistoryEntry {
-        item: chatbot_agent::model::ResponseItem,
-        provider: Option<String>,
-    }
-    let entry: StoredHistoryEntry = serde_json::from_value(value)?;
-    Ok(HistoryEntry {
-        item: entry.item,
-        provider: entry.provider,
-    })
-}
-
 pub fn decode_history_record(
     record: chatbot_core::agent_thread::HistoryRecord,
 ) -> Result<HistoryEntry, serde_json::Error> {
-    let mut entry = decode_history(record.item)?;
-    entry.provider = record.provider;
-    Ok(entry)
+    Ok(HistoryEntry {
+        item: serde_json::from_value(record.item)?,
+        provider: record.provider,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chatbot_agent::model::{ContentItem, ResponseItem, Role};
+
+    #[test]
+    fn recorded_history_decodes_on_replay() {
+        let entry = HistoryEntry {
+            item: ResponseItem::Message {
+                id: None,
+                role: Role::User,
+                content: vec![ContentItem::InputText("hi".into())],
+                phase: None,
+            },
+            provider: Some("local".into()),
+        };
+        let record = ThreadEventSink::history_records(vec![entry.clone()])
+            .unwrap()
+            .remove(0);
+
+        let decoded = decode_history_record(record).unwrap();
+
+        assert_eq!(decoded.item, entry.item);
+        assert_eq!(decoded.provider, entry.provider);
+    }
 }
