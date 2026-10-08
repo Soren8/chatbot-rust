@@ -270,20 +270,30 @@ external_connections:
     }
 
     async fn post(&self, actor: &Actor, path: &str, body: Value) -> (StatusCode, Value) {
+        self.post_with_key(actor, path, body, None).await
+    }
+
+    async fn post_with_key(
+        &self,
+        actor: &Actor,
+        path: &str,
+        body: Value,
+        key: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, &actor.cookie)
+            .header("X-Enc-Key", &actor.key)
+            .header("X-CSRF-Token", &actor.csrf);
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
         let response = self
             .app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::COOKIE, &actor.cookie)
-                    .header("X-Enc-Key", &actor.key)
-                    .header("X-CSRF-Token", &actor.csrf)
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -921,6 +931,68 @@ async fn a_codex_app_server_killed_mid_turn_is_resumed_next() {
         .find(|line| line["method"] == "thread/resume")
         .expect("second turn resumes the Codex thread");
     assert_eq!(resume["params"]["threadId"], "cx-thread");
+}
+
+#[tokio::test]
+async fn retried_posts_with_an_idempotency_key_replay_the_first_result() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let create = json!({
+        "runtime":"claude", "privacy":"non_private", "custody":"attended",
+        "title":"Harness", "settings":{"model":"sonnet"}
+    });
+    let first = setup
+        .post_with_key(&alice, "/threads", create.clone(), Some("create-thread-key-0001"))
+        .await;
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+    let again = setup
+        .post_with_key(&alice, "/threads", create, Some("create-thread-key-0001"))
+        .await;
+    assert_eq!(again, first);
+    let id: ThreadId = serde_json::from_value(first.1["thread"]["id"].clone()).unwrap();
+    let path = format!("/threads/{id}");
+    let mut events = setup.events(id).await;
+
+    let turn = json!({"input":[{"type":"text","text":"slow"}]});
+    let started = setup
+        .post_with_key(&alice, &format!("{path}/turns"), turn.clone(), Some("start-turn-key-00001"))
+        .await;
+    assert_eq!(started.0, StatusCode::ACCEPTED, "{}", started.1);
+    let retried = setup
+        .post_with_key(&alice, &format!("{path}/turns"), turn, Some("start-turn-key-00001"))
+        .await;
+    assert_eq!(retried, started);
+    let (status, body) = setup
+        .post_with_key(
+            &alice,
+            &format!("{path}/turns"),
+            json!({"input":[{"type":"text","text":"other"}]}),
+            Some("start-turn-key-00001"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "operation_id_reused");
+
+    let turn_id = started.1["turn_id"].as_str().unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !setup.calls().contains("cwd ") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("harness never started");
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/turns/{turn_id}/interrupt"), Value::Null)
+        .await;
+    assert!(status.is_success(), "{body}");
+    turn_events(&mut events).await;
+    let calls = setup.calls();
+    assert_eq!(
+        calls.lines().filter(|line| line.starts_with("argv ")).count(),
+        1,
+        "{calls}"
+    );
 }
 
 #[tokio::test]

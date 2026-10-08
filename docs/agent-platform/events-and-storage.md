@@ -326,6 +326,15 @@ All routes are owner-scoped, require CSRF for mutations (existing
 `session-client.js` flow), accept `Idempotency-Key` on every POST that creates
 work, and use the existing idempotency receipt store.
 
+Thread receipts are RAM-only and owner-scoped (64 per owner, same expiry as STT
+receipts). They cover thread creation, terminal creation, approval and
+user-input answers, turn start, steer, compact, repository attach, push and
+pull request. Requests carrying the same key are serialized; a retry whose route
+and body match replays the recorded status and body without reaching the
+handler, and a different route or body under that key gets
+`409 operation_id_reused`. Client errors are recorded, server errors are not, so
+a retry after a `5xx` runs again. Requests without the header are unchanged.
+
 ### 6.1 Threads
 
 | Method | Route | Body / query | Result |

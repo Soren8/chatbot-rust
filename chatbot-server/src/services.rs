@@ -91,6 +91,7 @@ pub struct AppServices {
     config: ConfigSource,
     set_privacy: SetPrivacyCoordinator,
     stt_receipts: Arc<crate::idempotency::SttReceipts>,
+    thread_receipts: Arc<crate::threads::idempotency::ThreadReceipts>,
     generations: Arc<crate::generations::GenerationRegistry>,
 }
 
@@ -120,6 +121,7 @@ impl AppServices {
             config: ConfigSource::global(),
             set_privacy: SetPrivacyCoordinator::default(),
             stt_receipts: Arc::new(crate::idempotency::SttReceipts::default()),
+            thread_receipts: Arc::default(),
             generations: Arc::new(crate::generations::GenerationRegistry::default()),
         }
     }
@@ -154,6 +156,7 @@ impl AppServices {
             config,
             set_privacy: SetPrivacyCoordinator::default(),
             stt_receipts: Arc::new(crate::idempotency::SttReceipts::default()),
+            thread_receipts: Arc::default(),
             generations: Arc::new(crate::generations::GenerationRegistry::default()),
         }
     }
@@ -193,6 +196,7 @@ impl AppServices {
             config,
             set_privacy: SetPrivacyCoordinator::default(),
             stt_receipts: Arc::new(crate::idempotency::SttReceipts::default()),
+            thread_receipts: Arc::default(),
             generations: Arc::new(crate::generations::GenerationRegistry::default()),
         }
     }
@@ -413,6 +417,10 @@ impl AppServices {
 
     pub(crate) fn stt_receipts(&self) -> Arc<crate::idempotency::SttReceipts> {
         self.stt_receipts.clone()
+    }
+
+    pub(crate) fn thread_receipts(&self) -> Arc<crate::threads::idempotency::ThreadReceipts> {
+        self.thread_receipts.clone()
     }
 
     pub(crate) fn generations(&self) -> Arc<crate::generations::GenerationRegistry> {

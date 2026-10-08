@@ -1,6 +1,7 @@
 pub mod actor;
 pub mod harness;
 pub mod hub;
+pub mod idempotency;
 pub mod provider;
 pub mod repositories;
 pub mod requests;

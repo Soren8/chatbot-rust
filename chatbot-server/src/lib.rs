@@ -468,7 +468,12 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
             "/github_connections/{id}/check",
             post(github_connections::check),
         )
-        .route("/threads", get(threads::list).post(threads::create))
+        .route(
+            "/threads",
+            get(threads::list)
+                .post(threads::create)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
         .route("/requests", get(threads::pending_requests))
         .route(
             "/threads/{id}",
@@ -477,35 +482,57 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
                 .delete(threads::delete),
         )
         .route("/threads/{id}/events", get(threads::events))
-        .route("/threads/{id}/terminals", post(threads::terminals::create))
+        .route(
+            "/threads/{id}/terminals",
+            post(threads::terminals::create)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
         .route("/threads/{id}/terminals/{tid}/kill", post(threads::terminals::kill))
         .route("/threads/{id}/terminals/{tid}", get(threads::terminals::websocket))
         .route(
             "/threads/{id}/approvals/{request_id}",
-            post(threads::decide_approval),
+            post(threads::decide_approval)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
         )
         .route(
             "/threads/{id}/user_input/{request_id}",
-            post(threads::answer_user_input),
+            post(threads::answer_user_input)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
         )
-        .route("/threads/{id}/turns", post(threads::start_turn))
+        .route(
+            "/threads/{id}/turns",
+            post(threads::start_turn)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
         .route(
             "/threads/{id}/turns/{turn_id}/steer",
-            post(threads::steer_turn),
+            post(threads::steer_turn)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
         )
         .route(
             "/threads/{id}/turns/{turn_id}/interrupt",
             post(threads::interrupt_turn),
         )
-        .route("/threads/{id}/compact", post(threads::compact_thread))
+        .route(
+            "/threads/{id}/compact",
+            post(threads::compact_thread)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
         .route(
             "/threads/{id}/repository",
-            post(threads::repositories::attach).get(threads::repositories::status),
+            post(threads::repositories::attach)
+                .get(threads::repositories::status)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
         )
-        .route("/threads/{id}/push", post(threads::repositories::push))
+        .route(
+            "/threads/{id}/push",
+            post(threads::repositories::push)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
         .route(
             "/threads/{id}/pull_request",
-            post(threads::repositories::pull_request),
+            post(threads::repositories::pull_request)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
         )
         .route("/create_set", post(sets::handle_create_set))
         .route("/fork_set", post(sets::handle_fork_set))
