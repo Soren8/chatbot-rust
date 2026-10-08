@@ -228,6 +228,8 @@ async fn clone_fetch_and_push_work_with_local_bare_remote() {
         .unwrap();
     fetch(&dest, None).await.unwrap();
     fs::write(dest.join("file.txt"), "pushed\n").unwrap();
+    git(&dest, &["config", "user.name", "Test User"]);
+    git(&dest, &["config", "user.email", "test@example.com"]);
     commit_all(&dest, "pushed");
     push(&dest, "agent/test", false, None).await.unwrap();
     assert_eq!(
