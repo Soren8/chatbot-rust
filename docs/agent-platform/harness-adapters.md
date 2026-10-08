@@ -168,8 +168,12 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   policy amendments) → `accept`, `approved_for_session` →
   `acceptForSession`, denied or timed out → `decline`, abort or turn end →
   `cancel`. Patch approvals carry the changes of the in-progress `fileChange`
-  item they name. The runner declines every
-  other Codex server request itself.
+  item they name. Codex `item/permissions/requestApproval` becomes runner
+  kind `permissions`, recorded as `McpTool { server: "codex", tool:
+  "permissions", args: {reason, permissions} }`. `accept` grants the
+  requested profile's non-null fields with scope `turn`, `acceptForSession`
+  the same with scope `session`, anything else grants `{}`. The runner
+  declines every other Codex server request itself.
 - Claude turns send `"approvals": true`. The runner then binds a loopback
   MCP server (streamable HTTP, JSON responses, bearer token) for that turn and
   passes it inline as `--mcp-config` with `--permission-prompt-tool

@@ -59,11 +59,35 @@ pub fn approval_response(method: &str, decision: &str) -> Value {
     let response = match method {
         "item/commandExecution/requestApproval" => json!({"decision":decision}),
         "item/fileChange/requestApproval" => json!({"decision":decision}),
-        "item/permissions/requestApproval" => json!({"permissions":[],"scope":"turn"}),
+        "item/permissions/requestApproval" => permissions_response(&Value::Null, "decline"),
         "mcpServer/elicitation/request" => json!({"action":"decline"}),
         _ => json!({"error":{"code":-32601,"message":"unsupported Codex server request"}}),
     };
     response
+}
+
+/// Grants the non-null parts of a `RequestPermissionProfile` for the turn or,
+/// with `acceptForSession`, the session; any other decision grants nothing.
+pub fn permissions_response(requested: &Value, decision: &str) -> Value {
+    let scope = if decision == "acceptForSession" {
+        "session"
+    } else {
+        "turn"
+    };
+    let permissions = match decision {
+        "accept" | "acceptForSession" => requested
+            .as_object()
+            .map(|profile| {
+                profile
+                    .iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => serde_json::Map::new(),
+    };
+    json!({"permissions":permissions,"scope":scope})
 }
 
 pub struct CodexMapper {
@@ -369,7 +393,7 @@ async fn run_protocol(
     let mut thread_id = String::new();
     let mut codex_turn_id = String::new();
     let mut next_request = 4u64;
-    let mut awaiting: HashMap<String, (Value, String)> = HashMap::new();
+    let mut awaiting: HashMap<String, (Value, String, Value)> = HashMap::new();
     let mut stdout = stdout;
     'read: loop {
         let n = tokio::select! {
@@ -387,9 +411,14 @@ async fn run_protocol(
                         }
                     }
                     Control::Answer { request_id, answer } => {
-                        if let Some((id, method)) = awaiting.remove(&request_id) {
+                        if let Some((id, method, requested)) = awaiting.remove(&request_id) {
                             let decision = answer.get("decision").and_then(Value::as_str).unwrap_or("decline");
-                            let reply = json!({"id":id,"result":approval_response(&method, decision)});
+                            let result = if method == "item/permissions/requestApproval" {
+                                permissions_response(&requested, decision)
+                            } else {
+                                approval_response(&method, decision)
+                            };
+                            let reply = json!({"id":id,"result":result});
                             let _ = write_message(&mut input, &reply).await;
                         }
                     }
@@ -480,7 +509,7 @@ async fn run_protocol(
                 let kind = match method {
                     "item/commandExecution/requestApproval" => "exec",
                     "item/fileChange/requestApproval" => "patch",
-                    "item/permissions/requestApproval" => "network",
+                    "item/permissions/requestApproval" => "permissions",
                     "mcpServer/elicitation/request" => "mcp",
                     "item/tool/requestUserInput" => "user_input",
                     _ => "other",
@@ -499,8 +528,9 @@ async fn run_protocol(
                     Some(value.clone()),
                 );
                 let _ = tx.send(ev).await;
-                if matches!(kind, "exec" | "patch") {
-                    awaiting.insert(request_id, (id, method.to_owned()));
+                if matches!(kind, "exec" | "patch" | "permissions") {
+                    let requested = value.pointer("/params/permissions").cloned().unwrap_or(Value::Null);
+                    awaiting.insert(request_id, (id, method.to_owned(), requested));
                     continue;
                 }
                 let response = approval_response(method, "decline");

@@ -258,7 +258,7 @@ pub async fn run_harness_turn(
 }
 
 /// Builds the thread's approval request for a harness `approval_requested`
-/// event. Exec, patch and tool approvals wait for a decision; the runner
+/// event. Exec, patch, tool and permission approvals wait for a decision; the runner
 /// answers every other harness request itself.
 fn approval_request(
     thread: &LoadedThread,
@@ -284,6 +284,11 @@ fn approval_request(
             server: text("server")?,
             tool: text("tool")?,
             args: params["input"].clone(),
+        },
+        "permissions" => ApprovalKind::McpTool {
+            server: target.harness.to_owned(),
+            tool: "permissions".into(),
+            args: json!({"reason": params["reason"], "permissions": params["permissions"]}),
         },
         _ => return None,
     };

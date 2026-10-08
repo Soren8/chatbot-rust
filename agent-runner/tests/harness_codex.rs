@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use agent_runner::harness::codex::{
-    CodexMapper, CodexProcess, CodexTurn, approval_response, initialize_request,
+    CodexMapper, CodexProcess, CodexTurn, approval_response, initialize_request, permissions_response,
     initialized_notification, thread_resume_request, turn_start_request,
 };
 use agent_runner::harness::jsonl::{JsonlDecoder, JsonlError, MAX_JSONL_LINE};
@@ -76,6 +76,25 @@ fn server_approval_response_shapes_are_method_specific() {
             .get("error")
             .is_some()
     );
+}
+
+#[test]
+fn permission_responses_grant_the_requested_profile() {
+    let requested = json!({"network":{"enabled":true},"fileSystem":null});
+    assert_eq!(
+        permissions_response(&requested, "accept"),
+        json!({"permissions":{"network":{"enabled":true}},"scope":"turn"})
+    );
+    assert_eq!(
+        permissions_response(&requested, "acceptForSession"),
+        json!({"permissions":{"network":{"enabled":true}},"scope":"session"})
+    );
+    for decision in ["decline", "cancel"] {
+        assert_eq!(
+            permissions_response(&requested, decision),
+            json!({"permissions":{},"scope":"turn"})
+        );
+    }
 }
 
 #[test]
@@ -312,5 +331,48 @@ async fn exec_approval_waits_for_the_answer() {
     .await
     .expect("approval was answered");
     assert_eq!(reply["result"]["decision"], "accept");
+    process.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_request_waits_for_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.jsonl");
+    let script = format!(
+        "LOG='{}'\n{}",
+        log.display(),
+        FAKE_SERVER.replace(
+            r#"'{"id":"srv-1","method":"weird/request","params":{}}'"#,
+            r#"'{"id":8,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"cx-turn","itemId":"i1","cwd":"/tmp","reason":"fetch crates","permissions":{"network":{"enabled":true},"fileSystem":null}}}'"#,
+        )
+    );
+    let mut process = CodexProcess::spawn("/bin/sh", vec!["-c".into(), script], turn())
+        .await
+        .unwrap();
+    let request = next_of_type(&mut process, "approval_requested").await;
+    assert_eq!(request["kind"], "permissions");
+    assert_eq!(request["request_id"], "8");
+    assert_eq!(request["params"]["reason"], "fetch crates");
+    next_of_type(&mut process, "turn_started").await;
+    assert!(!logged(&log).iter().any(|line| line["id"] == 8));
+
+    process
+        .answer("8".into(), json!({"decision":"acceptForSession"}))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(reply) = logged(&log).into_iter().find(|line| line["id"] == 8) {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("permission request was answered");
+    assert_eq!(
+        reply["result"],
+        json!({"permissions":{"network":{"enabled":true}},"scope":"session"})
+    );
     process.shutdown().await.unwrap();
 }

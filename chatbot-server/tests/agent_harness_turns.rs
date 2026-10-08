@@ -159,6 +159,12 @@ while IFS= read -r line; do
     *'"id":8'*)
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"fileChange","id":"p1","status":"completed","changes":[{"path":"README.md","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]}}}'
       echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
+    *'turn/start'*wider*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"id":9,"method":"item/permissions/requestApproval","params":{"threadId":"cx-thread","turnId":"cx-turn","itemId":"n1","environmentId":null,"startedAtMs":1,"cwd":"/work","reason":"fetch crates","permissions":{"network":{"enabled":true},"fileSystem":null}}}' ;;
+    *'"id":9'*)
+      echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
     *'turn/start'*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
@@ -560,6 +566,49 @@ async fn codex_approvals_wait_for_the_user_decision() {
         &event.body,
         EventBody::HarnessSession { session, .. } if session == "cx-thread"
     )));
+}
+
+#[tokio::test]
+async fn codex_permission_requests_wait_for_the_user_decision() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "needs wider access").await;
+
+    let request = next_request(&mut events).await;
+    match &request.kind {
+        ApprovalKind::McpTool { server, tool, args } => {
+            assert_eq!((server.as_str(), tool.as_str()), ("codex", "permissions"));
+            assert_eq!(
+                args,
+                &json!({"reason":"fetch crates","permissions":{"network":{"enabled":true},"fileSystem":null}})
+            );
+        }
+        other => panic!("expected permissions approval, got {other:?}"),
+    }
+    assert!(!setup.codex_calls().iter().any(|line| line["id"] == 9));
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/approvals/{}", request.id),
+            json!({"decision":"approved_for_session"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen = turn_events(&mut events).await;
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
+    let reply = setup
+        .codex_calls()
+        .into_iter()
+        .find(|line| line["id"] == 9)
+        .expect("permission request answered");
+    assert_eq!(
+        reply["result"],
+        json!({"permissions":{"network":{"enabled":true}},"scope":"session"})
+    );
 }
 
 #[tokio::test]
