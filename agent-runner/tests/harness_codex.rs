@@ -271,3 +271,40 @@ async fn empty_thread_id_starts_a_new_thread() {
     assert!(!methods.contains(&json!("thread/resume")));
     process.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_approval_waits_for_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.jsonl");
+    let script = format!(
+        "LOG='{}'\n{}",
+        log.display(),
+        FAKE_SERVER.replace(
+            r#"'{"id":"srv-1","method":"weird/request","params":{}}'"#,
+            r#"'{"id":7,"method":"item/commandExecution/requestApproval","params":{"command":"cargo test","cwd":"/tmp","reason":"needs network"}}'"#,
+        )
+    );
+    let mut process = CodexProcess::spawn("/bin/sh", vec!["-c".into(), script], turn())
+        .await
+        .unwrap();
+    let request = next_of_type(&mut process, "approval_requested").await;
+    assert_eq!(request["kind"], "exec");
+    assert_eq!(request["request_id"], "7");
+    assert_eq!(request["params"]["command"], "cargo test");
+    next_of_type(&mut process, "turn_started").await;
+    assert!(!logged(&log).iter().any(|line| line["id"] == 7));
+
+    process.answer("7".into(), json!({"decision":"accept"})).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(reply) = logged(&log).into_iter().find(|line| line["id"] == 7) {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("approval was answered");
+    assert_eq!(reply["result"]["decision"], "accept");
+    process.shutdown().await.unwrap();
+}

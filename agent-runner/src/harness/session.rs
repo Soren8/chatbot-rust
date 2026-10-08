@@ -39,7 +39,16 @@ impl Default for HarnessPrograms {
 }
 
 type Sink = mpsc::Sender<Outbound>;
-type SessionMap = Arc<Mutex<HashMap<HarnessSessionId, mpsc::Sender<()>>>>;
+type SessionMap = Arc<Mutex<HashMap<HarnessSessionId, mpsc::Sender<SessionControl>>>>;
+
+enum SessionControl {
+    Stop,
+    Answer {
+        request_id: String,
+        answer: Value,
+        reply_to: FrameId,
+    },
+}
 
 #[derive(Clone, Default)]
 pub struct HarnessSessions {
@@ -136,7 +145,7 @@ impl HarnessSessions {
         sink: Sink,
         reply_to: FrameId,
     ) {
-        let (control_tx, control_rx) = mpsc::channel(1);
+        let (control_tx, control_rx) = mpsc::channel(8);
         {
             let mut sessions = self.sessions.lock().await;
             if sessions.contains_key(&id) {
@@ -265,23 +274,44 @@ impl HarnessSessions {
             .await;
     }
 
+    /// Forwards an approval decision to a harness that holds its request
+    /// open. Only Codex exec and patch approvals wait for one.
     pub(crate) async fn answer(
         &self,
         id: &HarnessSessionId,
-        _request_id: String,
-        _answer: Value,
+        request_id: String,
+        answer: Value,
         sink: &Sink,
         reply_to: FrameId,
     ) {
-        self.unsupported(id, sink, reply_to, "harness_answer_unsupported")
-            .await;
+        let sender = self.sessions.lock().await.get(id).cloned();
+        match sender {
+            Some(sender)
+                if sender
+                    .send(SessionControl::Answer {
+                        request_id,
+                        answer,
+                        reply_to,
+                    })
+                    .await
+                    .is_ok() => {}
+            _ => {
+                error(
+                    sink,
+                    Some(reply_to),
+                    "harness_not_found",
+                    "harness session not found",
+                )
+                .await;
+            }
+        }
     }
 
     pub(crate) async fn stop(&self, id: &HarnessSessionId, sink: &Sink, reply_to: FrameId) {
         let sender = self.sessions.lock().await.remove(id);
         match sender {
             Some(sender) => {
-                let _ = sender.send(()).await;
+                let _ = sender.send(SessionControl::Stop).await;
             }
             None => {
                 error(
@@ -304,7 +334,7 @@ impl HarnessSessions {
                 .collect::<Vec<_>>()
         };
         for sender in senders {
-            let _ = sender.send(()).await;
+            let _ = sender.send(SessionControl::Stop).await;
         }
     }
 
@@ -337,7 +367,7 @@ async fn run_opencode_start(
     id: HarnessSessionId,
     payload: OpenCodePayload,
     program: String,
-    control: mpsc::Receiver<()>,
+    control: mpsc::Receiver<SessionControl>,
     sessions: SessionMap,
     sink: Sink,
     reply_to: FrameId,
@@ -579,7 +609,7 @@ async fn send_start_error(
 async fn run_session(
     id: HarnessSessionId,
     mut process: Process,
-    mut control: mpsc::Receiver<()>,
+    mut control: mpsc::Receiver<SessionControl>,
     sessions: SessionMap,
     sink: Sink,
     reply_to: FrameId,
@@ -611,12 +641,26 @@ async fn run_session(
                 }
                 None => break,
             },
-            command = control.recv() => {
-                if command.is_some() {
+            command = control.recv() => match command {
+                Some(SessionControl::Answer { request_id, answer, reply_to }) => {
+                    if let Process::Codex(process) = &process {
+                        let _ = process.answer(request_id, answer).await;
+                    } else {
+                        error(
+                            &sink,
+                            Some(reply_to),
+                            "harness_answer_unsupported",
+                            "harness operation is unsupported",
+                        )
+                        .await;
+                    }
+                }
+                Some(SessionControl::Stop) => {
                     interrupt(&mut process).await;
                     shutdown(&mut process).await;
+                    break;
                 }
-                break;
+                None => break,
             }
         }
     }
@@ -631,6 +675,18 @@ async fn run_session(
     )
     .await;
     sessions.lock().await.remove(&id);
+    control.close();
+    while let Some(command) = control.recv().await {
+        if let SessionControl::Answer { reply_to, .. } = command {
+            error(
+                &sink,
+                Some(reply_to),
+                "harness_not_found",
+                "harness session not found",
+            )
+            .await;
+        }
+    }
 }
 
 async fn recv(process: &mut Process) -> Option<super::NormalizedEvent> {

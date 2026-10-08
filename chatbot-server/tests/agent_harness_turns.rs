@@ -19,7 +19,7 @@ use axum::{
 use chatbot_core::{
     account_service::AccountService,
     agent_log::{AgentLog, ThreadId},
-    agent_thread::{EventBody, ThreadEvent, ThreadItem, TurnStatus},
+    agent_thread::{ApprovalKind, EventBody, ReviewDecision, ThreadEvent, ThreadItem, TurnStatus},
     enc_key::EncryptionKey,
     session::{ChatService, ChatSessionStore},
     session_identity::HttpSessionStore,
@@ -49,21 +49,17 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 struct DuplexConnector {
-    claude: String,
+    programs: HarnessPrograms,
 }
 
 impl RunnerConnector for DuplexConnector {
     fn connect(&self) -> ConnectFuture {
-        let claude = self.claude.clone();
+        let programs = self.programs.clone();
         Box::pin(async move {
             let (client_stream, server_stream) = duplex(256 * 1024);
             let config = RunnerConfig {
                 heartbeat: Duration::from_millis(200),
-                harnesses: HarnessPrograms {
-                    claude,
-                    codex: "codex-not-installed".into(),
-                    opencode: "opencode-not-installed".into(),
-                },
+                harnesses: programs,
                 ..RunnerConfig::new("secret")
             };
             tokio::spawn(async move {
@@ -109,6 +105,24 @@ printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"t
 printf '%s\n' '{"type":"result","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
 "#;
 
+/// Speaks the Codex app-server protocol: every turn asks to run a command
+/// and completes once the approval is answered.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$(dirname "$0")/codex.log"
+  case "$line" in
+    *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
+    *'thread/start'*) echo '{"id":2,"result":{"thread":{"id":"cx-thread"}}}' ;;
+    *'turn/start'*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"cx-thread","turnId":"cx-turn","itemId":"i1","command":"cargo test","cwd":"/work","reason":"run tests"}}' ;;
+    *'"id":7'*)
+      echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
+  esac
+done
+"#;
+
 impl Setup {
     fn new(with_runner: bool) -> Self {
         std::env::set_var("SECRET_KEY", "agent-harness-integration-test-secret");
@@ -147,9 +161,17 @@ external_connections:
             AgentLog::open(workspace.path()).unwrap(),
         )));
         let runner_dir = tempfile::tempdir().unwrap();
-        let claude = runner_dir.path().join("fake-claude");
-        std::fs::write(&claude, FAKE_CLAUDE).unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = runner_dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let programs = HarnessPrograms {
+            claude: script("fake-claude", FAKE_CLAUDE),
+            codex: script("fake-codex", FAKE_CODEX),
+            opencode: "opencode-not-installed".into(),
+        };
         let mut services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
             identity.clone(),
             true,
@@ -159,9 +181,7 @@ external_connections:
         .with_thread_hub(hub.clone());
         if with_runner {
             services = services.with_runner_registry(Arc::new(RunnerRegistry::new(
-                Arc::new(DuplexConnector {
-                    claude: claude.to_string_lossy().into_owned(),
-                }),
+                Arc::new(DuplexConnector { programs }),
                 runner_dir.path().join("workspaces"),
                 vec![ALICE.to_owned()],
             )));
@@ -244,6 +264,14 @@ external_connections:
             .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         body["turn_id"].as_str().unwrap().to_owned()
+    }
+
+    fn codex_calls(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.runner_dir.path().join("codex.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
     }
 
     fn calls(&self) -> String {
@@ -420,4 +448,70 @@ async fn harness_turns_require_a_runner_and_a_non_private_thread() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "unsupported_runtime");
+}
+
+#[tokio::test]
+async fn codex_approvals_wait_for_the_user_decision() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "run the tests").await;
+
+    let mut before = Vec::new();
+    let request = timeout(Duration::from_secs(15), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            before.push(event.clone());
+            if let EventBody::ApprovalRequested { request } = &event.body {
+                return request.clone();
+            }
+        }
+    })
+    .await
+    .expect("approval was requested");
+    match &request.kind {
+        ApprovalKind::Exec {
+            argv, cwd, reason, ..
+        } => {
+            assert_eq!(argv, &vec!["cargo test".to_owned()]);
+            assert_eq!(cwd, "/work");
+            assert_eq!(reason.as_deref(), Some("run tests"));
+        }
+        other => panic!("expected exec approval, got {other:?}"),
+    }
+    assert!(!setup.codex_calls().iter().any(|line| line["id"] == 7));
+    let start = setup
+        .codex_calls()
+        .into_iter()
+        .find(|line| line["method"] == "thread/start")
+        .unwrap();
+    assert_eq!(start["params"]["approvalPolicy"], "on-request");
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/approvals/{}", request.id),
+            json!({"decision":"approved"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen = turn_events(&mut events).await;
+    assert!(seen.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ApprovalResolved { request_id, decision: ReviewDecision::Approved }
+            if *request_id == request.id
+    )));
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
+    let reply = setup
+        .codex_calls()
+        .into_iter()
+        .find(|line| line["id"] == 7)
+        .expect("approval answered");
+    assert_eq!(reply["result"]["decision"], "accept");
+    assert!(before.iter().any(|event| matches!(
+        &event.body,
+        EventBody::HarnessSession { session, .. } if session == "cx-thread"
+    )));
 }

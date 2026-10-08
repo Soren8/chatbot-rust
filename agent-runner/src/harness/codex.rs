@@ -246,6 +246,7 @@ impl CodexMapper {
 
 enum Control {
     Interrupt,
+    Answer { request_id: String, answer: Value },
 }
 
 pub struct CodexProcess {
@@ -294,6 +295,14 @@ impl CodexProcess {
     pub async fn interrupt(&self) -> io::Result<()> {
         self.control
             .send(Control::Interrupt)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Codex protocol ended"))
+    }
+    /// Replies to a pending `approval_requested` event. `answer` is
+    /// `{"decision": "accept" | "acceptForSession" | "decline" | "cancel"}`.
+    pub async fn answer(&self, request_id: String, answer: Value) -> io::Result<()> {
+        self.control
+            .send(Control::Answer { request_id, answer })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Codex protocol ended"))
     }
@@ -346,6 +355,7 @@ async fn run_protocol(
     let mut thread_id = String::new();
     let mut codex_turn_id = String::new();
     let mut next_request = 4u64;
+    let mut awaiting: HashMap<String, (Value, String)> = HashMap::new();
     let mut stdout = stdout;
     'read: loop {
         let n = tokio::select! {
@@ -353,11 +363,22 @@ async fn run_protocol(
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             },
-            Some(Control::Interrupt) = control.recv() => {
-                if !codex_turn_id.is_empty() {
-                    let request = json!({"id":next_request,"method":"turn/interrupt","params":{"threadId":thread_id,"turnId":codex_turn_id}});
-                    next_request += 1;
-                    let _ = write_message(&mut input, &request).await;
+            Some(command) = control.recv() => {
+                match command {
+                    Control::Interrupt => {
+                        if !codex_turn_id.is_empty() {
+                            let request = json!({"id":next_request,"method":"turn/interrupt","params":{"threadId":thread_id,"turnId":codex_turn_id}});
+                            next_request += 1;
+                            let _ = write_message(&mut input, &request).await;
+                        }
+                    }
+                    Control::Answer { request_id, answer } => {
+                        if let Some((id, method)) = awaiting.remove(&request_id) {
+                            let decision = answer.get("decision").and_then(Value::as_str).unwrap_or("decline");
+                            let reply = json!({"id":id,"result":approval_response(&method, decision)});
+                            let _ = write_message(&mut input, &reply).await;
+                        }
+                    }
                 }
                 continue;
             }
@@ -450,12 +471,19 @@ async fn run_protocol(
                     "item/tool/requestUserInput" => "user_input",
                     _ => "other",
                 };
+                let request_id = id
+                    .as_str()
+                    .map_or_else(|| id.to_string(), str::to_owned);
                 let ev = NormalizedEvent::new(
-                    json!({"type":if kind=="user_input" {"user_input_requested"} else {"approval_requested"},"kind":kind,"request_id":id,"method":method,"params":value["params"]}),
+                    json!({"type":if kind=="user_input" {"user_input_requested"} else {"approval_requested"},"kind":kind,"request_id":request_id,"method":method,"params":value["params"]}),
                     json!({"request":id}),
                     Some(value.clone()),
                 );
                 let _ = tx.send(ev).await;
+                if matches!(kind, "exec" | "patch") {
+                    awaiting.insert(request_id, (id, method.to_owned()));
+                    continue;
+                }
                 let response = approval_response(method, "decline");
                 let reply = match response.get("error") {
                     Some(error) => json!({"id":id,"error":error}),

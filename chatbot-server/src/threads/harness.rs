@@ -1,14 +1,16 @@
 use std::{path::PathBuf, sync::Arc};
 
 use agent_runner_client::RunnerClient;
+use chatbot_agent::requests::ApprovalBroker;
 use chatbot_core::{
-    agent_log::{AgentLog, RuntimeKind, TurnId},
+    agent_log::{AgentLog, RequestId, RuntimeKind, TurnId},
     agent_thread::{
-        EventBody, EventOrigin, ItemId, ThreadItem, TokenUsage, TurnError, TurnStatus, TurnSummary,
-        UserInput, UserMessageKind,
+        ApprovalKind, ApprovalRequest, EventBody, EventOrigin, ItemId, ReviewDecision, ThreadItem,
+        TokenUsage, TurnError, TurnStatus, TurnSummary, UserInput, UserMessageKind,
     },
 };
 use serde_json::{json, Value};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{hub::LoadedThread, provider::ResolvedProvider};
@@ -61,7 +63,7 @@ impl HarnessTarget {
                 "thread_id": session.unwrap_or(""),
                 "cwd": cwd,
                 "text": text,
-                "approval_policy": "never",
+                "approval_policy": "on-request",
                 "sandbox": "workspace-write",
             }),
             _ => json!({
@@ -145,18 +147,27 @@ pub async fn run_harness_turn(
     let harness_id = format!("{}:{turn_id}", thread.id);
     let payload = target.payload(&thread, turn_id, session.as_deref(), text);
     let mut completed = false;
+    let mut approvals = JoinSet::new();
+    let approvals_done = CancellationToken::new();
     if let Ok(mut stream) = target
         .client
         .harness_start(harness_id.clone(), target.harness, payload)
         .await
     {
         let mut stop_sent = false;
+        // Codex keeps its app-server running after the turn; Claude exits.
+        let linger = tokio::time::sleep(std::time::Duration::from_secs(2));
+        tokio::pin!(linger);
         loop {
             let envelope = tokio::select! {
                 _ = cancel.cancelled(), if !stop_sent => {
                     stop_sent = true;
                     let _ = target.client.harness_stop(harness_id.clone()).await;
                     continue;
+                }
+                _ = &mut linger, if completed => {
+                    let _ = target.client.harness_stop(harness_id.clone()).await;
+                    break;
                 }
                 envelope = stream.recv() => envelope,
             };
@@ -177,7 +188,29 @@ pub async fn run_harness_turn(
                         .await;
                     }
                 }
+                Some("approval_requested") => {
+                    if let Some(request) = approval_request(&thread, turn_id, &target, &body) {
+                        let runner_request =
+                            body["request_id"].as_str().unwrap_or_default().to_owned();
+                        emit(vec![EventBody::ApprovalRequested {
+                            request: request.clone(),
+                        }])
+                        .await;
+                        approvals.spawn(bridge_approval(
+                            log.clone(),
+                            thread.clone(),
+                            target.client.clone(),
+                            harness_id.clone(),
+                            runner_request,
+                            request,
+                            approvals_done.clone(),
+                        ));
+                    }
+                }
                 Some("turn_completed") => {
+                    approvals_done.cancel();
+                    while approvals.join_next().await.is_some() {}
+
                     let turn = &mut body["turn"];
                     turn["id"] = json!(turn_id);
                     turn["ordinal"] = json!(ordinal);
@@ -190,6 +223,9 @@ pub async fn run_harness_turn(
                             turn.status = TurnStatus::Interrupted;
                         }
                         completed = true;
+                        linger
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
                         emit(vec![EventBody::TurnCompleted { turn }]).await;
                     }
                 }
@@ -203,6 +239,8 @@ pub async fn run_harness_turn(
             }
         }
     }
+    approvals_done.cancel();
+    while approvals.join_next().await.is_some() {}
     if !completed {
         let status = if cancel.is_cancelled() {
             TurnStatus::Interrupted
@@ -215,6 +253,92 @@ pub async fn run_harness_turn(
         .await;
     }
     session
+}
+
+/// Builds the thread's approval request for a harness `approval_requested`
+/// event. Only Codex exec and patch approvals wait for a decision; the runner
+/// answers every other server request itself.
+fn approval_request(
+    thread: &LoadedThread,
+    turn_id: TurnId,
+    target: &HarnessTarget,
+    body: &Value,
+) -> Option<ApprovalRequest> {
+    let params = &body["params"];
+    let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+    let cwd = text("cwd").unwrap_or_else(|| target.cwd.to_string_lossy().into_owned());
+    let kind = match body.get("kind").and_then(Value::as_str)? {
+        "exec" => ApprovalKind::Exec {
+            argv: text("command").into_iter().collect(),
+            cwd: cwd.clone(),
+            reason: text("reason"),
+            proposed_prefix: None,
+        },
+        "patch" => ApprovalKind::Patch {
+            changes: Vec::new(),
+            grant_root: text("grantRoot"),
+        },
+        _ => return None,
+    };
+    body.get("request_id").and_then(Value::as_str)?;
+    Some(ApprovalRequest {
+        id: RequestId::new(),
+        thread_id: thread.id,
+        turn_id,
+        agent_path: None,
+        kind,
+        policy_version: 0,
+        sandbox_profile: target.harness.to_owned(),
+        cwd,
+        created_at_ms: now_ms(),
+        expires_at_ms: None,
+    })
+}
+
+/// Waits for the user's decision, records it and answers the harness. When
+/// the turn ends first the request is aborted.
+async fn bridge_approval(
+    log: Arc<AgentLog>,
+    thread: Arc<LoadedThread>,
+    client: RunnerClient,
+    harness_id: String,
+    runner_request: String,
+    request: ApprovalRequest,
+    done: CancellationToken,
+) {
+    let request_id = request.id;
+    let turn_id = request.turn_id;
+    let decision = tokio::select! {
+        _ = done.cancelled() => ReviewDecision::Abort,
+        result = thread.requests.request_approval(request) => match result {
+            Ok(decision) => decision,
+            Err(chatbot_agent::requests::RequestError::TimedOut) => ReviewDecision::TimedOut,
+            Err(_) => ReviewDecision::Abort,
+        },
+    };
+    let answer = match &decision {
+        ReviewDecision::Approved
+        | ReviewDecision::ApprovedExecpolicyAmendment { .. }
+        | ReviewDecision::NetworkPolicyAmendment { .. } => "accept",
+        ReviewDecision::ApprovedForSession => "acceptForSession",
+        ReviewDecision::Denied { .. } | ReviewDecision::TimedOut => "decline",
+        ReviewDecision::Abort => "cancel",
+    };
+    let _ = thread
+        .emit_many(
+            log,
+            Some(turn_id),
+            EventOrigin::Native,
+            vec![EventBody::ApprovalResolved {
+                request_id,
+                decision,
+            }],
+            now_ms(),
+        )
+        .await;
+    let _ = client
+        .harness_answer(harness_id, &runner_request, json!({"decision": answer}))
+        .await;
 }
 
 /// Harness events that describe turn content; thread lifecycle and storage
