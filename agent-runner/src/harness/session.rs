@@ -54,7 +54,12 @@ enum SessionControl {
 #[derive(Clone, Default)]
 pub struct HarnessSessions {
     sessions: SessionMap,
+    /// Approve-for-session grants by Claude session id, kept for the
+    /// runner's lifetime so resumed turns inherit them.
+    claude_grants: Arc<StdMutex<HashMap<String, Grants>>>,
 }
+
+type Grants = Arc<StdMutex<HashSet<String>>>;
 
 #[derive(Deserialize)]
 struct ClaudePayload {
@@ -293,7 +298,16 @@ impl HarnessSessions {
         let approvals = approvals.map(|server| ClaudeApprovals {
             server,
             pending: HashMap::new(),
-            granted: HashSet::new(),
+            granted: match &process {
+                Process::Claude(_, session_id) => self
+                    .claude_grants
+                    .lock()
+                    .unwrap()
+                    .entry(session_id.clone())
+                    .or_default()
+                    .clone(),
+                _ => Grants::default(),
+            },
             next: 0,
         });
         tokio::spawn(run_session(
@@ -716,7 +730,7 @@ async fn run_session(
                         match approvals.pending.remove(&request_id) {
                             Some((grant, input, reply)) => {
                                 if answer["decision"] == "acceptForSession" {
-                                    approvals.granted.insert(grant);
+                                    approvals.granted.lock().unwrap().insert(grant);
                                 }
                                 let _ = reply.send(permission_result(&answer, input));
                             }
@@ -781,7 +795,7 @@ struct ClaudeApprovals {
     pending: HashMap<String, (String, Value, oneshot::Sender<Value>)>,
     /// Grants approved for the session; matching prompts are allowed
     /// without asking.
-    granted: HashSet<String>,
+    granted: Grants,
     next: u64,
 }
 
@@ -796,7 +810,7 @@ async fn next_permission(approvals: &mut Option<ClaudeApprovals>) -> Value {
             return std::future::pending().await;
         };
         let grant = session_grant(&request.tool_name, &request.input);
-        if approvals.granted.contains(&grant) {
+        if approvals.granted.lock().unwrap().contains(&grant) {
             let _ = request
                 .reply
                 .send(json!({"behavior":"allow","updatedInput":request.input}));

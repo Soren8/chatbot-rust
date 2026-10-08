@@ -193,6 +193,9 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   `acceptForSession` also grants later prompts of the same Claude process
   without asking: a Bash grant covers that exact command, any other grant
   covers every call of that tool. Grants end with the turn's process.
+  The runner also keeps them by Claude session id while it runs, so later
+  turns that resume the session start with its grants; a runner restart
+  clears them.
 - Runner-spawned OpenCode servers start with `OPENCODE_CONFIG_CONTENT`
   `{"permission":{"bash":"ask"}}`. OpenCode `permission.asked` (or the older
   `permission.updated`) `bash` and `edit` requests become exec and patch

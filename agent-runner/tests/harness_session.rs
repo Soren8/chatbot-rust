@@ -649,11 +649,66 @@ async fn claude_permission_prompts_are_answered_through_the_runner() {
     assert_eq!(approval["kind"], "exec");
 
     std::fs::write(dir.path().join("release"), "").unwrap();
+    wait_exited(&mut client, &mut decoder).await;
+
+    std::fs::remove_file(dir.path().join("release")).unwrap();
+    std::fs::remove_file(&args_path).unwrap();
+    let mut resumed = claude_payload();
+    resumed.as_object_mut().unwrap().remove("mcp_config");
+    resumed["approvals"] = json!(true);
+    resumed["first_turn"] = json!(false);
+    resumed["cwd"] = json!(dir.path().to_string_lossy());
+    write_frame(
+        &mut client,
+        RunnerFrame {
+            id: FrameId(11),
+            reply_to: None,
+            body: RunnerBody::HarnessStart {
+                harness_session_id: HarnessSessionId("perm-2".into()),
+                harness: "claude".into(),
+                payload: resumed,
+            },
+        },
+    )
+    .await;
+    let args = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(args) = std::fs::read_to_string(&args_path) {
+                return args;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let args = args.lines().collect::<Vec<_>>();
+    let config_at = args.iter().position(|arg| *arg == "--mcp-config").unwrap() + 1;
+    let config: Value = serde_json::from_str(args[config_at]).unwrap();
+    let server = &config["mcpServers"]["chatbot"];
+    let request = http
+        .post(server["url"].as_str().unwrap())
+        .header("Authorization", server["headers"]["Authorization"].as_str().unwrap())
+        .json(&json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"approve","arguments":{"tool_name":"mcp__docs__fetch","input":other}}}))
+        .send();
+    let response: Value = timeout(Duration::from_secs(5), async {
+        request.await.unwrap().json().await.unwrap()
+    })
+    .await
+    .expect("the resumed session kept the grant");
+    let decision: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(decision, json!({"behavior":"allow","updatedInput":other}));
+
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    wait_exited(&mut client, &mut decoder).await;
+}
+
+async fn wait_exited(client: &mut tokio::io::DuplexStream, decoder: &mut FrameDecoder) {
     loop {
-        let frame = read_frame(&mut client, &mut decoder).await;
+        let frame = read_frame(client, decoder).await;
         if let RunnerBody::HarnessEvent { envelope, .. } = frame.body {
             if envelope.get("exited").is_some() {
-                break;
+                return;
             }
         }
     }
