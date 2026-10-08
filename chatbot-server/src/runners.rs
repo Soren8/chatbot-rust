@@ -53,4 +53,8 @@ impl RunnerRegistry {
     pub fn workspace(&self, user: &str, thread: ThreadId) -> PathBuf {
         self.workspace_root.join(user).join(thread.to_string())
     }
+
+    pub fn workspace_dir(&self, user: &str, id: uuid::Uuid) -> PathBuf {
+        self.workspace_root.join(user).join("workspaces").join(id.to_string())
+    }
 }

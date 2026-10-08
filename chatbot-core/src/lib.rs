@@ -13,6 +13,7 @@ pub mod enc_key;
 mod fernet_crypto;
 pub mod github;
 pub mod github_connections;
+pub mod workspaces;
 pub mod history;
 /// Permanent pre-redb `sets.json` migration surface — do not remove casually.
 pub mod legacy_sets_json;

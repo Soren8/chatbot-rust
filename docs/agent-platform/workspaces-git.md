@@ -60,6 +60,15 @@ Per user: workspace count (default 3), disk per workspace (default 20 GiB),
 concurrent running runners (default 2). Quotas are enforced by the workspace
 manager; the control plane checks them first for good error messages.
 
+### 1.3 Workspace routes
+
+| Route | Body | Result / errors |
+|---|---|---|
+| `GET /workspaces` | — | `200 {workspaces: [...]}`; `503 workspaces_unavailable` |
+| `POST /workspaces` | `{name, privacy}` | `201 {workspace}`; `400 invalid_workspace`; `409 workspace_limit`; `503 workspaces_unavailable` |
+| `GET /workspaces/{id}` | — | `200 {workspace}`; `404 workspace_not_found`; `503 workspaces_unavailable` |
+| `DELETE /workspaces/{id}` | `{expected_revision, confirm_name}` | `204`; `400 confirmation_mismatch`; `409 revision_conflict` (with `current_revision`); `404 workspace_not_found`; `503 workspaces_unavailable` |
+
 ## 2. Repositories
 
 ```rust

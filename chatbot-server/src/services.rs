@@ -44,6 +44,7 @@ use chatbot_core::account_service::AccountService;
 use chatbot_core::agent_connections::ConnectionService;
 use chatbot_core::config_source::ConfigSource;
 use chatbot_core::github_connections::GithubConnectionService;
+use chatbot_core::workspaces::WorkspaceService;
 use chatbot_core::rate_limit::{self, RateLimitExceeded, RateLimiter};
 use chatbot_core::session::ChatService;
 
@@ -78,6 +79,7 @@ pub struct AppServices {
     accounts: AccountService,
     connections: Option<ConnectionService>,
     github_connections: Option<GithubConnectionService>,
+    workspaces: Option<WorkspaceService>,
     github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
     github_api_base: String,
     github_git_base: String,
@@ -108,6 +110,7 @@ impl AppServices {
             accounts: AccountService::global(),
             connections: None,
             github_connections: None,
+            workspaces: None,
             github_http: None,
             github_api_base: "https://api.github.com".into(),
             github_git_base: "https://github.com".into(),
@@ -143,6 +146,7 @@ impl AppServices {
             accounts: AccountService::global(),
             connections: None,
             github_connections: None,
+            workspaces: None,
             github_http: None,
             github_api_base: "https://api.github.com".into(),
             github_git_base: "https://github.com".into(),
@@ -183,6 +187,7 @@ impl AppServices {
             accounts: AccountService::global(),
             connections: None,
             github_connections: None,
+            workspaces: None,
             github_http: None,
             github_api_base: "https://api.github.com".into(),
             github_git_base: "https://github.com".into(),
@@ -288,6 +293,15 @@ impl AppServices {
 
     pub(crate) fn github_connections(&self) -> Option<&GithubConnectionService> {
         self.github_connections.as_ref()
+    }
+
+    pub fn with_workspace_service(mut self, workspaces: WorkspaceService) -> Self {
+        self.workspaces = Some(workspaces);
+        self
+    }
+
+    pub(crate) fn workspaces(&self) -> Option<&WorkspaceService> {
+        self.workspaces.as_ref()
     }
 
     pub fn with_github_http(

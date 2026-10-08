@@ -17,6 +17,7 @@ mod agent_connections;
 pub mod agent_search;
 mod background;
 mod github_connections;
+mod workspaces;
 pub mod threads;
 pub use background::{
     spawn_session_purge_task_with_identity, spawn_session_purge_task_with_services,
@@ -120,6 +121,13 @@ pub fn compose_services(
                 accounts.clone(),
             )
             .map_err(|err| anyhow::anyhow!("Unable to open GitHub connection storage: {err}"))?,
+        )
+        .with_workspace_service(
+            chatbot_core::workspaces::WorkspaceService::open(
+                &app_config.host_data_dir,
+                accounts.clone(),
+            )
+            .map_err(|err| anyhow::anyhow!("Unable to open workspace storage: {err}"))?,
         )
         .with_thread_hub(Arc::new(threads::hub::ThreadHub::new(Arc::new(
             chatbot_core::agent_log::AgentLog::open(&app_config.host_data_dir)
@@ -467,6 +475,11 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
         .route(
             "/github_connections/{id}/check",
             post(github_connections::check),
+        )
+        .route("/workspaces", get(workspaces::list).post(workspaces::create))
+        .route(
+            "/workspaces/{id}",
+            get(workspaces::get).delete(workspaces::delete),
         )
         .route(
             "/threads",
