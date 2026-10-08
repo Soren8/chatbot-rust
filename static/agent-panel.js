@@ -1,0 +1,110 @@
+(function (root, factory) {
+  if (typeof module !== 'undefined' && module.exports) module.exports = factory(typeof globalThis !== 'undefined' ? globalThis : this);
+  else root.ChatAgentPanel = factory(root);
+}(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
+  'use strict';
+
+  function createAgentPanel(deps) {
+    deps = deps || {};
+    var doc = deps.document || document;
+    var win = deps.window || (typeof window !== 'undefined' ? window : null);
+    var fetcher = deps.fetch || (typeof fetch === 'function' ? fetch : null);
+    var storage = deps.storage || (win && win.localStorage);
+    var toggle = doc.getElementById('agents-toggle');
+    var panel = doc.getElementById('agent-area');
+    var chat = doc.getElementById('chat-area');
+    var view = null;
+    var opened = false;
+
+    function persist(value) {
+      try { if (storage) storage.setItem('agentPanelOpen', value ? 'true' : 'false'); } catch (_) {}
+    }
+    function restore() {
+      try { return storage && storage.getItem('agentPanelOpen') === 'true'; } catch (_) { return false; }
+    }
+    function idempotencyKey() {
+      if (win && win.crypto && typeof win.crypto.randomUUID === 'function') return win.crypto.randomUUID();
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+        var r = Math.random() * 16 | 0;
+        return (c === 'x' ? r : (r & 3 | 8)).toString(16);
+      });
+    }
+    function buildView() {
+      if (view) return view;
+      var modelSelect = doc.getElementById('agent-model');
+      var sourceModels = doc.getElementById('modelSelect');
+      if (modelSelect && sourceModels && sourceModels.options) {
+        for (var i = 0; i < sourceModels.options.length; i++) {
+          var option = doc.createElement('option');
+          option.value = sourceModels.options[i].value;
+          option.textContent = sourceModels.options[i].textContent;
+          modelSelect.appendChild(option);
+        }
+      }
+      var state = root.ChatThreadState;
+      var syncFactory = root.ChatThreadSync;
+      var rendererFactory = root.ChatThreadRenderer;
+      var approvalsFactory = root.ChatApprovals;
+      var renderer = rendererFactory && rendererFactory.createThreadRenderer({
+        document: doc,
+        diffView: root.ChatDiffView,
+        renderMarkdown: function (value) {
+          var node = doc.createElement('span');
+          node.textContent = value;
+          return node;
+        }
+      });
+      var approvals = approvalsFactory && approvalsFactory.createApprovals({ document: doc, fetch: fetcher, idempotencyKey: idempotencyKey });
+      var csrf = doc.querySelector && doc.querySelector('meta[name="csrf-token"]');
+      var reducer = state && function (current, event) { return state.reduce(current, event); };
+      view = root.ChatThreadView.createThreadView({
+        document: doc,
+        window: win,
+        fetch: fetcher,
+        idempotencyKey: idempotencyKey,
+        csrfToken: csrf && csrf.getAttribute('content'),
+        threadList: doc.getElementById('agent-thread-list'),
+        timeline: doc.getElementById('agent-timeline'),
+        approvalBanner: doc.getElementById('agent-approvals'),
+        metadata: doc.getElementById('agent-metadata'),
+        status: doc.getElementById('agent-status'),
+        composer: doc.getElementById('agent-message'),
+        sendButton: doc.getElementById('agent-send'),
+        stopButton: doc.getElementById('agent-stop'),
+        newThreadButton: doc.getElementById('agent-new-thread'),
+        newThreadForm: doc.getElementById('agent-new-thread-form'),
+        renderer: renderer,
+        approvals: approvals,
+        confirm: win && win.confirm ? win.confirm.bind(win) : undefined,
+        createSync: syncFactory && reducer ? function (callbacks) {
+          return syncFactory.createThreadSync({ fetch: fetcher, reducer: reducer, onState: callbacks.onState, onError: callbacks.onError });
+        } : undefined
+      });
+      return view;
+    }
+    function setOpen(value, save) {
+      opened = !!value;
+      if (panel) panel.hidden = !opened;
+      if (chat) chat.hidden = opened;
+      if (toggle) toggle.setAttribute('aria-expanded', opened ? 'true' : 'false');
+      if (save) persist(opened);
+      if (opened) buildView();
+      else if (view) view.close();
+    }
+    if (toggle) toggle.addEventListener('click', function () { setOpen(!opened, true); });
+    setOpen(restore(), false);
+    return { open: function () { setOpen(true, true); }, close: function () { setOpen(false, true); }, state: function () { return opened; } };
+  }
+
+  function ready() {
+    if (typeof document === 'undefined' || !document.getElementById('agents-toggle')) return;
+    var start = function () {
+      if (!root.ChatThreadView) return;
+      createAgentPanel({ document: document, window: root, fetch: root.fetch, storage: root.localStorage });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+    else start();
+  }
+  ready();
+  return { createAgentPanel: createAgentPanel };
+}));
