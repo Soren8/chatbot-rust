@@ -880,3 +880,71 @@ async fn workspaces_with_a_running_thread_cannot_be_deleted() {
     let (status, body) = setup.delete(&alice, &target, confirm).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
+
+#[tokio::test]
+async fn permission_profiles_set_the_sandbox_and_approval_policy() {
+    let _guard = serial();
+    let patch = json!({"input":"*** Begin Patch\n*** Add File: patched.txt\n+hi\n*** End Patch\n"});
+    let (port, requests) = model_server(vec![
+        tool_call("apply_patch", patch.clone()),
+        tool_call("exec_command", json!({"cmd":"echo read-only"})),
+        message("read only"),
+        tool_call("apply_patch", patch),
+        tool_call("exec_command", json!({"cmd":"rm -rf ../keep"})),
+        message("full auto"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    std::fs::create_dir_all(setup.workspace(id).join("../keep")).unwrap();
+    let turn = |profile: &str| {
+        json!({
+            "input":[{"type":"text","text":profile}],
+            "settings":{"model":"local","permission_profile":profile}
+        })
+    };
+    let no_approvals = |kind: &ApprovalKind| -> Value { panic!("unexpected approval {kind:?}") };
+
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/turns"), turn("everything"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "unsupported_permission_profile");
+
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/turns"), turn("read-only"))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let seen = run_turn(&setup, &alice, &path, &mut events, no_approvals).await;
+    assert!(!setup.workspace(id).join("patched.txt").exists());
+    let sandboxes: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemCompleted {
+                item: ThreadItem::CommandExecution { sandbox, .. },
+            } => Some(sandbox.profile.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sandboxes, vec!["read_only".to_owned()]);
+    assert!(tool_outputs(&requests.lock().unwrap()[1])
+        .iter()
+        .any(|output| output.contains("read-only")));
+
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/turns"), turn("full-auto"))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    run_turn(&setup, &alice, &path, &mut events, no_approvals).await;
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace(id).join("patched.txt")).unwrap(),
+        "hi\n"
+    );
+    assert!(setup.workspace(id).join("../keep").exists());
+    let requests = requests.lock().unwrap().clone();
+    assert!(tool_outputs(&requests[5])
+        .iter()
+        .any(|output| output.contains("exec denied")));
+}

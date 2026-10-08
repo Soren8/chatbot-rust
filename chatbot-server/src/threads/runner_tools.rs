@@ -36,11 +36,45 @@ pub struct RunnerWorkspace {
     pub client: RunnerClient,
     pub cwd: PathBuf,
     pub thread_id: ThreadId,
+    pub profile: PermissionProfile,
+}
+
+/// The UI's access preset (agent-loop.md §11.2), stored as
+/// `ThreadSettings::permission_profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionProfile {
+    ReadOnly,
+    Auto,
+    FullAuto,
+}
+
+impl PermissionProfile {
+    pub fn parse(value: Option<&str>) -> Option<Self> {
+        match value {
+            None | Some("auto") => Some(Self::Auto),
+            Some("read-only") => Some(Self::ReadOnly),
+            Some("full-auto") => Some(Self::FullAuto),
+            Some(_) => None,
+        }
+    }
+
+    fn sandbox(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Auto | Self::FullAuto => "workspace_write",
+        }
+    }
+
+    fn approval(self) -> AskForApproval {
+        match self {
+            Self::FullAuto => AskForApproval::Never,
+            Self::ReadOnly | Self::Auto => AskForApproval::OnRequest,
+        }
+    }
 }
 
 const PROJECT_DOC_MAX_BYTES: u32 = 32 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const SANDBOX_PROFILE: &str = "workspace_write";
 
 /// The skills catalog (developer message) and project docs (user
 /// instructions message) for the workspace cwd (agent-loop.md §6.1–§6.3).
@@ -103,6 +137,7 @@ pub fn handlers(
         .map(|name| {
             let tool: Arc<dyn ToolHandler> = Arc::new(RunnerTool::new(workspace.clone(), name));
             let cwd = workspace.cwd.to_string_lossy().into_owned();
+            let sandbox = workspace.profile.sandbox();
             match *name {
                 "exec_command" => {
                     let describe_cwd = cwd.clone();
@@ -117,16 +152,19 @@ pub fn handlers(
                             proposed_prefix: None,
                         },
                         workspace.thread_id,
-                        SANDBOX_PROFILE,
+                        sandbox,
                         cwd.clone(),
                     );
                     Arc::new(PolicyGate {
                         direct: tool,
                         gated: Arc::new(gate),
                         policy: Policy::default(),
+                        approval: workspace.profile.approval(),
                         cwd: workspace.cwd.clone(),
                     }) as Arc<dyn ToolHandler>
                 }
+                // Read-only runs reject patches in the runner; full-auto never asks.
+                "apply_patch" if workspace.profile != PermissionProfile::Auto => tool,
                 "apply_patch" => Arc::new(ApprovalGate::new(
                     tool,
                     broker.clone(),
@@ -136,7 +174,7 @@ pub fn handlers(
                         grant_root: None,
                     },
                     workspace.thread_id,
-                    SANDBOX_PROFILE,
+                    sandbox,
                     cwd,
                 )),
                 _ => tool,
@@ -219,6 +257,7 @@ struct PolicyGate {
     direct: Arc<dyn ToolHandler>,
     gated: Arc<dyn ToolHandler>,
     policy: Policy,
+    approval: AskForApproval,
     cwd: PathBuf,
 }
 
@@ -239,7 +278,7 @@ impl ToolHandler for PolicyGate {
     ) -> ToolFuture {
         let argv = shell_argv(&arguments(&call));
         let evaluation = self.policy.evaluate(&argv, &self.cwd, &self.cwd);
-        match exec_approval(&evaluation, &AskForApproval::OnRequest, false) {
+        match exec_approval(&evaluation, &self.approval, false) {
             ExecApproval::RunSandboxed => self.direct.handle(call, sink, cancel),
             ExecApproval::Ask => self.gated.handle(call, sink, cancel),
             ExecApproval::Deny { reason } => {
@@ -340,6 +379,7 @@ impl ToolHandler for RunnerTool {
                     String::new(),
                     None,
                     None,
+                    workspace.profile.sandbox(),
                 );
                 if let Err(error) = sink
                     .emit(call.turn_id, vec![EventBody::ItemStarted { item }])
@@ -363,7 +403,7 @@ impl ToolHandler for RunnerTool {
             let call_id = CallId(format!("{}:{}", call.turn_id, call.call_id.0));
             let env = EnvironmentSpec {
                 cwd: cwd.clone(),
-                sandbox_profile: SANDBOX_PROFILE.into(),
+                sandbox_profile: workspace.profile.sandbox().into(),
                 network_policy: json!({}),
                 env: BTreeMap::new(),
                 granted_overrides: json!([]),
@@ -422,6 +462,7 @@ impl ToolHandler for RunnerTool {
                     text.clone(),
                     exit_code,
                     duration_ms.or_else(|| Some(started.elapsed().as_millis() as u64)),
+                    workspace.profile.sandbox(),
                 );
                 let _ = sink
                     .emit(call.turn_id, vec![EventBody::ItemCompleted { item }])
@@ -460,6 +501,7 @@ fn command_item(
     output: String,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
+    sandbox: &str,
 ) -> ThreadItem {
     ThreadItem::CommandExecution {
         id,
@@ -473,7 +515,7 @@ fn command_item(
         exit_code,
         duration_ms,
         sandbox: SandboxSummary {
-            profile: SANDBOX_PROFILE.into(),
+            profile: sandbox.into(),
             network: false,
         },
     }

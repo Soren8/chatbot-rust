@@ -169,6 +169,7 @@ fn view(
         model: String::new(),
         reasoning_effort: None,
         collaboration_mode: None,
+        permission_profile: None,
     });
     Ok(json!({
         "thread": summary(&index, settings),
@@ -823,6 +824,7 @@ async fn thread_settings(
             model: String::new(),
             reasoning_effort: None,
             collaboration_mode: None,
+            permission_profile: None,
         };
         for record in records {
             let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
@@ -911,6 +913,9 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     if let Some(next) = requested_settings.clone() {
         settings = next;
     }
+    let profile =
+        super::runner_tools::PermissionProfile::parse(settings.permission_profile.as_deref())
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unsupported_permission_profile"))?;
     let backend = match thread_runtime(&hub, verified.username(), id).await? {
         RuntimeKind::Native => {
             let provider_config = services
@@ -945,6 +950,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     client,
                     cwd,
                     thread_id: id,
+                    profile,
                 })
             } else {
                 None
@@ -1082,6 +1088,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         client,
         cwd,
         thread_id: id,
+        profile: super::runner_tools::PermissionProfile::Auto,
     };
     match actor.undo(turn_id, workspace, input.expected_paths).await {
         UndoOutcome::Busy => Err(api_error(StatusCode::CONFLICT, "thread_busy")),
@@ -1142,6 +1149,7 @@ pub async fn fork(request: Request<Body>) -> Result<Response<Body>, HttpError> {
                 model: String::new(),
                 reasoning_effort: None,
                 collaboration_mode: None,
+                permission_profile: None,
             },
             history: Vec::new(),
             workspace_id: None,

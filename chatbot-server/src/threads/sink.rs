@@ -4,7 +4,7 @@ use chatbot_agent::{
 };
 use chatbot_core::{
     agent_log::{AgentLog, TurnId},
-    agent_thread::{self, EventBody, EventOrigin, HistoryRecord, ReplaceReason},
+    agent_thread::{EventBody, EventOrigin, HistoryRecord, ReplaceReason},
 };
 use std::sync::Arc;
 

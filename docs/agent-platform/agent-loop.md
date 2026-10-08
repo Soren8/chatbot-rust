@@ -638,6 +638,13 @@ access, raise budgets or lower privacy.
   (workspace-write, approvals never, network allowlist), `danger` (operator-only).
 - **Model profiles**: named model + effort + compaction settings.
 
+`ThreadSettings.permission_profile` selects `read-only`, `auto` (the default
+when absent) or `full-auto` for native runner tools; any other value is
+`400 unsupported_permission_profile`. `read-only` runs commands in the
+`read_only` sandbox and the runner rejects patches without asking; `full-auto`
+applies patches without approval and denies commands the exec policy would
+prompt for. Network stays off in every profile until the egress proxy exists.
+
 ### 11.3 Trust
 
 A workspace repository is `Untrusted` until the user marks it trusted. Untrusted
