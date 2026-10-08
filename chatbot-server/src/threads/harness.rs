@@ -55,6 +55,7 @@ impl HarnessTarget {
                 "session_id": session.map_or_else(|| thread.id.to_string(), str::to_owned),
                 "first_turn": session.is_none(),
                 "permission_mode": "acceptEdits",
+                "approvals": true,
                 "cwd": cwd,
                 "text": text,
             }),
@@ -257,7 +258,7 @@ pub async fn run_harness_turn(
 }
 
 /// Builds the thread's approval request for a harness `approval_requested`
-/// event. Only exec and patch approvals wait for a decision; the runner
+/// event. Exec, patch and tool approvals wait for a decision; the runner
 /// answers every other harness request itself.
 fn approval_request(
     thread: &LoadedThread,
@@ -278,6 +279,11 @@ fn approval_request(
         "patch" => ApprovalKind::Patch {
             changes: serde_json::from_value(body["changes"].clone()).unwrap_or_default(),
             grant_root: text("grantRoot"),
+        },
+        "tool" => ApprovalKind::McpTool {
+            server: text("server")?,
+            tool: text("tool")?,
+            args: params["input"].clone(),
         },
         _ => return None,
     };

@@ -99,12 +99,20 @@ struct Setup {
 
 /// Records its arguments and working directory, then answers like
 /// `claude -p --output-format stream-json`. Prompts containing "slow" hang;
-/// prompts containing "crash" exit before the session starts.
+/// prompts containing "crash" exit before the session starts; prompts
+/// containing "permission" wait for a `release` file before answering.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
-printf 'argv %s\n' "$*" >> "$(dirname "$0")/calls.log"
-printf 'cwd %s\n' "$(pwd)" >> "$(dirname "$0")/calls.log"
+d=$(dirname "$0")
+printf 'argv %s\n' "$*" >> "$d/calls.log"
+printf 'cwd %s\n' "$(pwd)" >> "$d/calls.log"
+for a in "$@"; do printf '%s\n' "$a"; done > "$d/claude-args.tmp"
+mv "$d/claude-args.tmp" "$d/claude-args"
 read -r line
-case "$line" in *slow*) exec sleep 30;; *crash*) exit 1;; esac
+case "$line" in
+  *slow*) exec sleep 30;;
+  *crash*) exit 1;;
+  *permission*) while [ ! -f "$d/release" ]; do sleep 0.05; done;;
+esac
 printf '%s\n' '{"type":"system","subtype":"init","model":"claude-test"}'
 printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"hello from claude"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
@@ -763,4 +771,102 @@ async fn claude_sessions_that_never_started_are_not_resumed() {
         .collect::<Vec<_>>();
     assert_eq!(argv.len(), 2, "{calls}");
     assert!(argv[1].contains(&format!("--session-id {id}")), "{calls}");
+}
+
+#[tokio::test]
+async fn claude_permission_prompts_wait_for_the_user_decision() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "claude", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "needs permission").await;
+
+    let args_path = setup.runner_dir.path().join("claude-args");
+    let args = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(args) = std::fs::read_to_string(&args_path) {
+                return args;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("claude started");
+    let args = args.lines().collect::<Vec<_>>();
+    let flag = |name: &str| args[args.iter().position(|arg| *arg == name).unwrap() + 1];
+    assert_eq!(flag("--permission-prompt-tool"), "mcp__chatbot__approve");
+    let config: Value = serde_json::from_str(flag("--mcp-config")).unwrap();
+    let server = config["mcpServers"]["chatbot"].clone();
+
+    // Plays Claude's side of the permission prompt tool.
+    let call = |tool: &str, input: Value| {
+        let request = reqwest::Client::new()
+            .post(server["url"].as_str().unwrap())
+            .header("Authorization", server["headers"]["Authorization"].as_str().unwrap())
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"approve","arguments":{"tool_name":tool,"input":input}}}))
+            .send();
+        tokio::spawn(async move {
+            let response: Value = request.await.unwrap().json().await.unwrap();
+            serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        })
+    };
+    let bash = call("Bash", json!({"command":"cargo test","description":"Run tests"}));
+    let request = next_request(&mut events).await;
+    match &request.kind {
+        ApprovalKind::Exec { argv, reason, .. } => {
+            assert_eq!(argv, &vec!["cargo test".to_owned()]);
+            assert_eq!(reason.as_deref(), Some("Run tests"));
+        }
+        other => panic!("expected exec approval, got {other:?}"),
+    }
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/approvals/{}", request.id), json!({"decision":"approved"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        timeout(Duration::from_secs(15), bash).await.unwrap().unwrap(),
+        json!({"behavior":"allow","updatedInput":{"command":"cargo test","description":"Run tests"}})
+    );
+
+    let fetch = call("mcp__docs__fetch", json!({"url":"https://example.com"}));
+    let request = next_request(&mut events).await;
+    assert_eq!(
+        request.kind,
+        ApprovalKind::McpTool {
+            server: "docs".into(),
+            tool: "fetch".into(),
+            args: json!({"url":"https://example.com"}),
+        }
+    );
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/approvals/{}", request.id),
+            json!({"decision":{"denied":{"reason":null}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        timeout(Duration::from_secs(15), fetch).await.unwrap().unwrap()["behavior"],
+        "deny"
+    );
+
+    std::fs::write(setup.runner_dir.path().join("release"), "").unwrap();
+    assert_eq!(completed(&turn_events(&mut events).await).status, TurnStatus::Completed);
+}
+
+async fn next_request(
+    events: &mut broadcast::Receiver<Arc<ThreadEvent>>,
+) -> chatbot_core::agent_thread::ApprovalRequest {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if let EventBody::ApprovalRequested { request } = &events.recv().await.unwrap().body {
+                return request.clone();
+            }
+        }
+    })
+    .await
+    .expect("approval was requested")
 }

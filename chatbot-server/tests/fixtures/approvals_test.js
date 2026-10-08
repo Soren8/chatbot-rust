@@ -29,6 +29,14 @@ run('renders safe approval details and supported actions', () => {
   assert.equal(all(root, item => item.tagName === 'button').length, 4);
   assert.equal(all(root, item => typeof item.innerHTML === 'string').length, 0);
 });
+run('renders tool approvals with their arguments and actions', () => {
+  const root = makeNode('main');
+  const ui = Approvals.createApprovals({ document: doc, fetch: () => Promise.resolve({ ok: true }), idempotencyKey: () => 'key' });
+  ui.renderBanner(root, 'thread-1', { pending: { a: { id: 'a', kind: { type: 'mcp_tool', server: 'docs', tool: 'fetch', args: { url: 'https://example.com' } } } } });
+  assert(txt(root).includes('docs · fetch'));
+  assert(txt(root).includes('https://example.com'));
+  assert.deepEqual(all(root, item => item.tagName === 'button').map(txt), ['Approve', 'Approve for session', 'Deny']);
+});
 run('renders inbox oldest first and displays per-thread pending counts', () => {
   const root = makeNode('main');
   const ui = Approvals.createApprovals({ document: doc });

@@ -169,8 +169,20 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   `acceptForSession`, denied or timed out → `decline`, abort or turn end →
   `cancel`. Patch approvals carry the changes of the in-progress `fileChange`
   item they name. The runner declines every
-  other Codex server request itself. Claude permission prompts are not
-  bridged.
+  other Codex server request itself.
+- Claude turns send `"approvals": true`. The runner then binds a loopback
+  MCP server (streamable HTTP, JSON responses, bearer token) for that turn and
+  passes it inline as `--mcp-config` with `--permission-prompt-tool
+  mcp__chatbot__approve`. Each `approve` call is held open as an
+  `approval_requested` with runner request id `permission-N`: `Bash` → exec
+  (`command`, `description` as reason); `Edit`, `MultiEdit`, `Write`,
+  `NotebookEdit` → patch with a `-`/`+` line diff (`Write` to a missing file
+  is `add`); any other tool → `kind: "tool"` with `server` (the
+  `mcp__<server>__<tool>` prefix, else `claude`), `tool` and `input`, which
+  the server records as `McpTool`. `accept` and `acceptForSession` answer
+  `{"behavior":"allow","updatedInput":input}`; `cancel` answers a deny with
+  `interrupt: true`; anything else denies. Prompts still open when the turn
+  ends are denied. `approvals` cannot be combined with `mcp_config`.
 - Runner-spawned OpenCode servers start with `OPENCODE_CONFIG_CONTENT`
   `{"permission":{"bash":"ask"}}`. OpenCode `permission.asked` (or the older
   `permission.updated`) `bash` and `edit` requests become exec and patch

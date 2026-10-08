@@ -15,8 +15,9 @@ use super::opencode::{OpenCodeClient, OpenCodeSession};
 use agent_runner_protocol::{FrameId, HarnessSessionId, RunnerBody};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
+use super::approval_mcp::ApprovalServer;
 use super::claude::{ClaudeProcess, ClaudeTurn};
 use super::codex::{CodexProcess, CodexTurn};
 use crate::server::{send, Outbound};
@@ -64,6 +65,10 @@ struct ClaudePayload {
     model: Option<String>,
     append_system_prompt: Option<String>,
     mcp_config: Option<String>,
+    /// Route permission prompts to the thread through the runner's
+    /// approval MCP server.
+    #[serde(default)]
+    approvals: bool,
     cwd: Option<String>,
     text: String,
 }
@@ -184,27 +189,44 @@ impl HarnessSessions {
             return;
         }
 
+        let mut approvals = None;
         let process = match harness.as_str() {
             "claude" => match serde_json::from_value::<ClaudePayload>(payload) {
                 Ok(payload) => {
-                    let session_id = payload.session_id.clone();
-                    ClaudeProcess::spawn(
-                        &programs.claude,
-                        ClaudeTurn {
-                            turn_id: payload.turn_id,
-                            session_id: session_id.clone(),
-                            first_turn: payload.first_turn,
-                            permission_mode: payload.permission_mode,
-                            model: payload.model,
-                            append_system_prompt: payload.append_system_prompt,
-                            mcp_config: payload.mcp_config,
-                            cwd: payload.cwd,
-                        },
-                        &payload.text,
-                    )
+                    async {
+                        let session_id = payload.session_id.clone();
+                        if payload.approvals {
+                            if payload.mcp_config.is_some() {
+                                return Err(PayloadError::Invalid(
+                                    "mcp_config cannot be combined with approvals".into(),
+                                ));
+                            }
+                            approvals =
+                                Some(ApprovalServer::start().await.map_err(PayloadError::Spawn)?);
+                        }
+                        let mcp_config = approvals
+                            .as_ref()
+                            .map(|server| server.mcp_config().to_owned())
+                            .or(payload.mcp_config);
+                        ClaudeProcess::spawn(
+                            &programs.claude,
+                            ClaudeTurn {
+                                turn_id: payload.turn_id,
+                                session_id: session_id.clone(),
+                                first_turn: payload.first_turn,
+                                permission_mode: payload.permission_mode,
+                                model: payload.model,
+                                append_system_prompt: payload.append_system_prompt,
+                                mcp_config,
+                                cwd: payload.cwd,
+                            },
+                            &payload.text,
+                        )
+                        .await
+                        .map(|process| Process::Claude(process, session_id))
+                        .map_err(PayloadError::Spawn)
+                    }
                     .await
-                    .map(|process| Process::Claude(process, session_id))
-                    .map_err(PayloadError::Spawn)
                 }
                 Err(err) => Err(PayloadError::Invalid(err.to_string())),
             },
@@ -260,8 +282,13 @@ impl HarnessSessions {
             }
         };
         let sessions = self.sessions.clone();
+        let approvals = approvals.map(|server| ClaudeApprovals {
+            server,
+            pending: HashMap::new(),
+            next: 0,
+        });
         tokio::spawn(run_session(
-            id, process, control_rx, sessions, sink, reply_to,
+            id, process, approvals, control_rx, sessions, sink, reply_to,
         ));
     }
 
@@ -277,7 +304,8 @@ impl HarnessSessions {
     }
 
     /// Forwards an approval decision to a harness that holds its request
-    /// open. Only Codex exec and patch approvals wait for one.
+    /// open: Codex server requests, OpenCode permissions and Claude
+    /// permission prompts.
     pub(crate) async fn answer(
         &self,
         id: &HarnessSessionId,
@@ -587,7 +615,7 @@ async fn run_opencode_start(
         harness_session_id: id.clone(),
         envelope: serde_json::json!({"body":first.body,"provider_ids":first.provider_ids,"raw":first.raw}),
     }).await;
-    run_session(id, process, control, sessions, sink, reply_to).await;
+    run_session(id, process, None, control, sessions, sink, reply_to).await;
 }
 
 async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<StdMutex<Vec<u8>>>) {
@@ -622,6 +650,7 @@ async fn send_start_error(
 async fn run_session(
     id: HarnessSessionId,
     mut process: Process,
+    mut approvals: Option<ClaudeApprovals>,
     mut control: mpsc::Receiver<SessionControl>,
     sessions: SessionMap,
     sink: Sink,
@@ -660,12 +689,34 @@ async fn run_session(
                 }
                 None => break,
             },
+            body = next_permission(&mut approvals) => {
+                let envelope = serde_json::json!({"body":body,"provider_ids":{},"raw":null});
+                if send(&sink, Some(reply_to), RunnerBody::HarnessEvent { harness_session_id: id.clone(), envelope }).await.is_err() {
+                    shutdown(&mut process).await;
+                    break;
+                }
+            }
             command = control.recv() => match command {
                 Some(SessionControl::Answer { request_id, answer, reply_to }) => {
                     if let Process::Codex(process) = &process {
                         let _ = process.answer(request_id, answer).await;
                     } else if let Process::OpenCode { session, .. } = &process {
                         let _ = session.answer(&request_id, &answer).await;
+                    } else if let Some(approvals) = &mut approvals {
+                        match approvals.pending.remove(&request_id) {
+                            Some((input, reply)) => {
+                                let _ = reply.send(permission_result(&answer, input));
+                            }
+                            None => {
+                                error(
+                                    &sink,
+                                    Some(reply_to),
+                                    "harness_request_not_found",
+                                    "approval request not found",
+                                )
+                                .await;
+                            }
+                        }
                     } else {
                         error(
                             &sink,
@@ -707,6 +758,116 @@ async fn run_session(
             )
             .await;
         }
+    }
+}
+
+/// Permission prompts of a Claude session waiting for the user's answer.
+struct ClaudeApprovals {
+    server: ApprovalServer,
+    pending: HashMap<String, (Value, oneshot::Sender<Value>)>,
+    next: u64,
+}
+
+/// Waits for Claude's next permission prompt, holds it until answered and
+/// returns its `approval_requested` body.
+async fn next_permission(approvals: &mut Option<ClaudeApprovals>) -> Value {
+    let Some(approvals) = approvals else {
+        return std::future::pending().await;
+    };
+    let Some(request) = approvals.server.next().await else {
+        return std::future::pending().await;
+    };
+    approvals.next += 1;
+    let request_id = format!("permission-{}", approvals.next);
+    let body = permission_approval(&request_id, &request.tool_name, &request.input);
+    approvals
+        .pending
+        .insert(request_id, (request.input, request.reply));
+    body
+}
+
+/// Bash prompts become exec approvals and file edits patch approvals; any
+/// other tool is a `tool` approval naming its MCP server, or `claude` for
+/// built-in tools.
+fn permission_approval(request_id: &str, tool: &str, input: &Value) -> Value {
+    let text = |key: &str| input[key].as_str().unwrap_or_default();
+    let lines = |prefix: &str, text: &str| {
+        text.lines()
+            .map(|line| format!("{prefix}{line}\n"))
+            .collect::<String>()
+    };
+    let change = |path: &str, kind: &str, diff: String| json!({"path":path,"kind":{"type":kind},"unified_diff":diff});
+    let changes = match tool {
+        "Bash" => {
+            return json!({
+                "type":"approval_requested",
+                "kind":"exec",
+                "request_id":request_id,
+                "params":{"command":text("command"),"reason":input.get("description")},
+            });
+        }
+        "Edit" => vec![change(
+            text("file_path"),
+            "update",
+            lines("-", text("old_string")) + &lines("+", text("new_string")),
+        )],
+        "MultiEdit" => vec![change(
+            text("file_path"),
+            "update",
+            input["edits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|edit| {
+                    lines("-", edit["old_string"].as_str().unwrap_or_default())
+                        + &lines("+", edit["new_string"].as_str().unwrap_or_default())
+                })
+                .collect(),
+        )],
+        "Write" => {
+            let path = text("file_path");
+            let kind = if std::path::Path::new(path).exists() {
+                "update"
+            } else {
+                "add"
+            };
+            vec![change(path, kind, lines("+", text("content")))]
+        }
+        "NotebookEdit" => vec![change(
+            text("notebook_path"),
+            "update",
+            lines("+", text("new_source")),
+        )],
+        _ => {
+            let (server, name) = tool
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__"))
+                .unwrap_or(("claude", tool));
+            return json!({
+                "type":"approval_requested",
+                "kind":"tool",
+                "request_id":request_id,
+                "params":{"server":server,"tool":name,"input":input},
+            });
+        }
+    };
+    json!({
+        "type":"approval_requested",
+        "kind":"patch",
+        "request_id":request_id,
+        "params":{},
+        "changes":changes,
+    })
+}
+
+/// Claude's permission result for the user's decision.
+fn permission_result(answer: &Value, input: Value) -> Value {
+    match answer["decision"].as_str() {
+        Some("accept" | "acceptForSession") => json!({"behavior":"allow","updatedInput":input}),
+        Some("cancel") => {
+            json!({"behavior":"deny","message":"The user stopped the turn","interrupt":true})
+        }
+        _ => json!({"behavior":"deny","message":"The user denied this tool call"}),
     }
 }
 

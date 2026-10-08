@@ -101,6 +101,12 @@
           decisionButton(banner, 'Approve', threadId, request, 'approved');
           decisionButton(banner, 'Approve for session', threadId, request, 'approved_for_session');
           decisionButton(banner, 'Deny', threadId, request, { denied: { reason: null } });
+        } else if (type === 'mcp_tool') {
+          addText(banner, (kind.server || '') + ' · ' + (kind.tool || ''));
+          var args = node('pre'); addText(args, JSON.stringify(kind.args || {}, null, 2)); banner.appendChild(args);
+          decisionButton(banner, 'Approve', threadId, request, 'approved');
+          decisionButton(banner, 'Approve for session', threadId, request, 'approved_for_session');
+          decisionButton(banner, 'Deny', threadId, request, { denied: { reason: null } });
         } else if (type === 'network') {
           addText(banner, kind.host || '');
           decisionButton(banner, 'Allow once', threadId, request, 'approved');
