@@ -770,8 +770,10 @@ async fn approval_decisions_are_validated_and_delivered() {
 
     for invalid in [
         json!({}),
-        json!({"network_amendment":{"host":"example.com","scope":"forever"}}),
-        json!("maybe"),
+        json!({"decision":{}}),
+        json!({"decision":{"network_amendment":{"host":"example.com","scope":"forever"}}}),
+        json!({"decision":"maybe"}),
+        json!("approved"),
     ] {
         let (status, error) = setup
             .call(Some(&alice), Method::POST, &url, invalid.clone())
@@ -780,7 +782,7 @@ async fn approval_decisions_are_validated_and_delivered() {
     }
 
     let (status, result) = setup
-        .call(Some(&alice), Method::POST, &url, json!({"denied":{}}))
+        .call(Some(&alice), Method::POST, &url, json!({"decision":{"denied":{"reason":null}}}))
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let decision = timeout(Duration::from_secs(3), future)
@@ -790,7 +792,7 @@ async fn approval_decisions_are_validated_and_delivered() {
     assert_eq!(decision, ReviewDecision::Denied { reason: None });
 
     let (status, error) = setup
-        .call(Some(&alice), Method::POST, &url, json!("approved"))
+        .call(Some(&alice), Method::POST, &url, json!({"decision":"approved"}))
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert_eq!(error["error"], "approval_stale");

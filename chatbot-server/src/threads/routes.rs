@@ -204,8 +204,8 @@ pub async fn decide_approval(request: Request<Body>) -> Result<Response<Body>, H
     let hub = hub(&services)?;
     let data = mutation_context(&services, &parts.headers)?;
     let verified = authorized(&services, &data)?;
-    let decision: ApprovalDecision = parse(body).await?;
-    let decision = ReviewDecision::try_from(decision)?;
+    let body: ApprovalDecisionRequest = parse(body).await?;
+    let decision = ReviewDecision::try_from(body.decision)?;
     let thread_id = parse_id(&parts.uri)?;
     let request_id = parse_request_id(&parts.uri)?;
     let loaded = hub
@@ -216,6 +216,12 @@ pub async fn decide_approval(request: Request<Body>) -> Result<Response<Body>, H
         true => json_response(StatusCode::OK, json!({"accepted":true})),
         false => Err(api_error_json(StatusCode::CONFLICT, json!({"error":"approval_stale"}))),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalDecisionRequest {
+    decision: ApprovalDecision,
 }
 
 #[derive(Deserialize)]
