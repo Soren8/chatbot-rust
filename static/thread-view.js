@@ -81,8 +81,8 @@
     function open(id, initialState) {
       currentId = String(id);
       if (view.status) { clear(view.status); text(view.status, 'Loading thread…'); }
-      if (sync) {
-        sync.close();
+      if (sync || deps.createSync) {
+        if (sync) sync.close();
         sync = deps.createSync ? deps.createSync({ onState: state, onError: showError }) : sync;
         if (sync) state(sync.open(currentId, initialState));
       } else if (initialState) state(initialState);

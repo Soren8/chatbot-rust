@@ -60,6 +60,23 @@ async function main() {
   errorComposer.value = 'rejected message';
   await failing.send('StartOrSteer');
   assert.equal(errorStatus.textContent, 'denied');
-  console.error('thread view: send, steer, queue, stop, compact, confirmation, and error scenarios passed');
+  const syncCalls = [];
+  let syncCallbacks = null;
+  const syncStatus = makeNode('p');
+  const synced = View.createThreadView({ document: doc, status: syncStatus, idempotencyKey: () => 'key',
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve([]) }),
+    createSync(callbacks) {
+      syncCallbacks = callbacks;
+      return { open(id, initial) { syncCalls.push('open ' + id); return initial || { status: 'idle' }; }, close() { syncCalls.push('close'); } };
+    } });
+  synced.open('live');
+  assert.deepEqual(syncCalls, ['open live'], 'createSync alone streams the opened thread');
+  syncCallbacks.onState({ status: 'running', turns: [], items: {}, pending: {} });
+  assert.equal(syncStatus.textContent, 'running');
+  synced.open('next');
+  assert.deepEqual(syncCalls, ['open live', 'close', 'open next']);
+  synced.close();
+  assert.equal(syncCalls[syncCalls.length - 1], 'close');
+  console.error('thread view: send, steer, queue, stop, compact, confirmation, sync, and error scenarios passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
