@@ -12,6 +12,7 @@ reqwest = { version = "0.12.23", default-features = false, features = ["json", "
 tokio = { version = "1.47.1", features = ["time", "macros", "rt-multi-thread", "net", "io-util"] }
 futures-util = "0.3.31"
 async-stream = "0.3.6"
+tokio-util = "0.7.16"
 
 [dev-dependencies]
 tokio = { version = "1.47.1", features = ["time", "macros", "rt-multi-thread", "net", "io-util"] }
