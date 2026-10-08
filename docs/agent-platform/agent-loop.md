@@ -637,12 +637,15 @@ Hooks have a 60 s default timeout and are events in the log (`HookStarted`,
 `HookCompleted`).
 
 The first native-turn slice reads `[[hooks]]` from `.agents/config.toml` in a
-trusted repository. Each entry has `event` (`PreToolUse` or `PostToolUse`), an
-optional exact `matcher` tool name (`*` or absent matches all), `command`, and
-optional `timeout_ms`. Pre hooks can block a tool with a JSON `decision: "block"`
+trusted repository. Each entry has `event`, an optional exact `matcher` tool
+name (`*` or absent matches all), `command`, and optional `timeout_ms`.
+`SessionStart` runs once when a thread begins and can add model context;
+`UserPromptSubmit` runs for each turn and can block the turn before sampling or
+add model context. Pre hooks can block a tool with a JSON `decision: "block"`
 and reason; Post hooks can append `additional_context` or set `mark_failure`.
 Hook execution is recorded as `ThreadItem::Hook` items. Review turns and
-untrusted workspaces do not run repository hooks.
+untrusted workspaces do not run repository hooks. `Stop` continuation handling
+is pending for native turns.
 
 ## 11. Configuration
 

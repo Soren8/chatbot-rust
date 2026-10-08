@@ -225,6 +225,49 @@ impl PermissionProfile {
 const PROJECT_DOC_MAX_BYTES: u32 = 32 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+pub fn context_message(text: String, role: Role) -> ResponseItem {
+    ResponseItem::Message {
+        id: None,
+        role,
+        content: vec![ContentItem::InputText(text)],
+        phase: None,
+    }
+}
+
+/// Runs turn-level hooks and returns their model context, or a blocking reason.
+pub async fn turn_hooks(
+    workspace: &RunnerWorkspace,
+    event: &str,
+    input: &[UserInput],
+    turn_id: chatbot_core::agent_log::TurnId,
+    sink: &Arc<dyn EventSink>,
+    cancel: &CancellationToken,
+) -> Result<Vec<ResponseItem>, String> {
+    if !workspace.trusted {
+        return Ok(Vec::new());
+    }
+    let call = ToolInvocation {
+        turn_id,
+        call_id: chatbot_agent::model::CallId(format!("{}:{event}", turn_id)),
+        name: event.into(),
+        payload: ToolPayload::Function { arguments: json!({"input": input}).to_string() },
+    };
+    let mut context = Vec::new();
+    for (index, hook) in workspace.hooks.iter().enumerate().filter(|(_, hook)| hook.event == event) {
+        let payload = json!({"event":event,"input":input,"thread_id":workspace.thread_id.to_string(),"turn_id":turn_id.to_string()});
+        let (_, output) = run_hook(workspace, &call, sink, hook, index, &payload, cancel).await;
+        if let Ok(value) = hook_json(&output) {
+            if value["decision"] == "block" {
+                return Err(value["reason"].as_str().unwrap_or("blocked by hook").to_owned());
+            }
+            if let Some(additional) = value["additional_context"].as_str() {
+                context.push(context_message(format!("[hook context]\n{additional}"), Role::Developer));
+            }
+        }
+    }
+    Ok(context)
+}
+
 /// The skills catalog (developer message), project docs (user instructions
 /// message) and the body of each skill the input mentions as `$name`, for the
 /// workspace cwd (agent-loop.md §6.1–§6.3).

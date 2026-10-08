@@ -1456,6 +1456,86 @@ command = "echo '{\"decision\":\"block\",\"reason\":\"no patches\"}'"
 }
 
 #[tokio::test]
+async fn user_prompt_submit_hook_can_block_without_calling_the_model() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![message("unexpected")]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "UserPromptSubmit"
+command = "echo '{\"decision\":\"block\",\"reason\":\"prompt rejected\"}'"
+"#).unwrap();
+
+    setup.start(&alice, &path, "do not run").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(seen.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCompleted { item: ThreadItem::Notice { text, .. } }
+            if text.contains("prompt rejected")
+    )));
+}
+
+#[tokio::test]
+async fn user_prompt_submit_hook_adds_context_to_the_model_request() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![message("done")]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "UserPromptSubmit"
+command = "echo '{\"additional_context\":\"prompt context X\"}'"
+"#).unwrap();
+
+    setup.start(&alice, &path, "hello").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+
+    let request = requests.lock().unwrap()[0].to_string();
+    assert!(request.contains("prompt context X"), "{request}");
+}
+
+#[tokio::test]
+async fn session_start_hook_runs_only_on_the_first_turn() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![message("first"), message("second")]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "SessionStart"
+command = "echo '{\"additional_context\":\"session context Y\"}'; echo ran >> .session-start-count"
+"#).unwrap();
+
+    setup.start(&alice, &path, "first").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+    setup.start(&alice, &path, "second").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].to_string().contains("session context Y"));
+    assert_eq!(std::fs::read_to_string(workspace.join(".session-start-count")).unwrap().lines().count(), 1);
+}
+
+#[tokio::test]
 async fn post_tool_hook_adds_context() {
     let _guard = serial();
     let (port, requests) = model_server(vec![

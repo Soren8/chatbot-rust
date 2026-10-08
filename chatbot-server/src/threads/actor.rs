@@ -260,7 +260,7 @@ fn start_run(
     let mut deps = chatbot_agent::turn::TurnDeps {
         client: provider.client.clone(),
         tools: Arc::new(tools),
-        sink,
+        sink: sink.clone(),
         now_ms: Arc::new(now_ms),
     };
     let mut cfg = chatbot_agent::turn::TurnConfig::new(
@@ -278,11 +278,69 @@ fn start_run(
     let input_queue = chatbot_agent::turn::TurnInputQueue::default();
     let actor_queue = input_queue.clone();
     let cancel_run = cancel.clone();
+    let hook_sink = sink.clone();
+    let hook_cancel = cancel.clone();
     let (done_tx, done_rx) = oneshot::channel();
     let mut history = std::mem::take(history);
     tokio::spawn(async move {
         if let Some(workspace) = &context_workspace {
             cfg.context = super::runner_tools::context_items(workspace, &input).await;
+            let already_started = history.entries().iter().any(|entry| {
+                matches!(
+                    &entry.item,
+                    chatbot_agent::model::ResponseItem::Message { content, .. }
+                        if content.iter().any(|item| matches!(item, chatbot_agent::model::ContentItem::InputText(text) if text == "[session start hook completed]"))
+                )
+            });
+            if !review && !already_started {
+                if let Ok(items) = super::runner_tools::turn_hooks(workspace, "SessionStart", &input, turn_id, &hook_sink, &hook_cancel).await {
+                    cfg.context.extend(items);
+                    cfg.context.push(super::runner_tools::context_message("[session start hook completed]".into(), chatbot_agent::model::Role::Developer));
+                }
+            }
+            if !review {
+                match super::runner_tools::turn_hooks(workspace, "UserPromptSubmit", &input, turn_id, &hook_sink, &hook_cancel).await {
+                    Ok(items) => cfg.context.extend(items),
+                    Err(reason) => {
+                        let now = now_ms();
+                        let summary = chatbot_core::agent_thread::TurnSummary {
+                            id: turn_id,
+                            ordinal,
+                            status: chatbot_core::agent_thread::TurnStatus::Completed,
+                            started_at_ms: now,
+                            completed_at_ms: Some(now),
+                            usage: Default::default(),
+                            model: provider.wire.model.clone(),
+                        };
+                        let _ = hook_sink.emit(turn_id, vec![
+                            EventBody::TurnStarted { turn: chatbot_core::agent_thread::TurnSummary {
+                                status: chatbot_core::agent_thread::TurnStatus::InProgress,
+                                completed_at_ms: None,
+                                ..summary.clone()
+                            }},
+                            EventBody::ItemCompleted { item: chatbot_core::agent_thread::ThreadItem::UserMessage {
+                                id: chatbot_core::agent_thread::ItemId(format!("{turn_id}:prompt-hook-block")),
+                                content: input.clone(),
+                                kind: chatbot_core::agent_thread::UserMessageKind::Initial,
+                            }},
+                            EventBody::ItemCompleted {
+                                item: chatbot_core::agent_thread::ThreadItem::Notice {
+                                    id: chatbot_core::agent_thread::ItemId(format!("{turn_id}:prompt-hook-reason")),
+                                    level: chatbot_core::agent_thread::NoticeLevel::Warning,
+                                    text: reason,
+                                },
+                            },
+                            EventBody::TurnCompleted { turn: summary },
+                        ]).await;
+                        let _ = done_tx.send((history, chatbot_agent::turn::TurnOutcome {
+                            status: chatbot_core::agent_thread::TurnStatus::Completed,
+                            usage: Default::default(),
+                            last_agent_message: None,
+                        }));
+                        return;
+                    }
+                }
+            }
             let start = if review {
                 None
             } else {
