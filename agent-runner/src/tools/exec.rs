@@ -1,6 +1,7 @@
 use super::ToolOutcome;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -9,6 +10,17 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::{Duration, timeout};
+use crate::sandbox::{self, NetworkMode, SandboxMode, SandboxProfile};
+
+#[derive(Debug, Clone)]
+pub struct ExecContext {
+    pub sandbox: SandboxMode,
+    pub profile: SandboxProfile,
+    pub network: NetworkMode,
+    pub env: BTreeMap<String, String>,
+    pub hidden: Vec<std::path::PathBuf>,
+    pub probe_error: Option<String>,
+}
 
 const MAX_SESSIONS: usize = 64;
 const BUFFER_LIMIT: usize = 1024 * 1024;
@@ -49,6 +61,11 @@ impl ExecSessions {
     }
 
     pub async fn exec_command(&self, input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
+        self.exec_command_with_context(input, root, default_cwd, &ExecContext { sandbox: SandboxMode::Disabled, profile: SandboxProfile::DangerFullAccess, network: NetworkMode::Full, env: std::env::vars().collect(), hidden: Vec::new(), probe_error: None }).await
+    }
+
+    pub async fn exec_command_with_context(&self, input: Value, root: &Path, default_cwd: &Path, context: &ExecContext) -> ToolOutcome {
+        let ExecContext { sandbox: sandbox_mode, profile, network, env, hidden, probe_error } = context;
         let parsed = match parse_exec(&input) {
             Ok(value) => value,
             Err(error) => return ToolOutcome::new(error, false),
@@ -65,10 +82,31 @@ impl ExecSessions {
             Ok(path) => path,
             Err(error) => return ToolOutcome::new(error, false),
         };
-        let mut cmd = Command::new("bash");
-        cmd.arg(if parsed.login { "-lc" } else { "-c" })
-            .arg(parsed.cmd)
+        if *profile != SandboxProfile::DangerFullAccess && matches!(sandbox_mode, SandboxMode::Bwrap { .. }) {
+            if let Some(reason) = probe_error {
+                return ToolOutcome::new(format!("sandbox_unavailable: {reason}"), false);
+            }
+        }
+        let (program, args): (OsString, Vec<OsString>) = match sandbox_mode {
+            SandboxMode::Bwrap { program } if *profile != SandboxProfile::DangerFullAccess => {
+                let roots = if *profile == SandboxProfile::WorkspaceWrite { vec![cwd.clone()] } else { Vec::new() };
+                let mut args = sandbox::bwrap_args(*profile, *network, &cwd, &roots, hidden);
+                args.extend(["--".into(), "bash".into(), if parsed.login { "-lc".into() } else { "-c".into() }, parsed.cmd.into()]);
+                (program.as_os_str().into(), args)
+            }
+            _ => (
+                "bash".into(),
+                vec![
+                    if parsed.login { "-lc".into() } else { "-c".into() },
+                    parsed.cmd.into(),
+                ],
+            ),
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(cwd)
+            .env_clear()
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

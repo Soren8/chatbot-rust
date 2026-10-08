@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use agent_runner::{server::{serve, RunnerConfig}, PtyLimits, PtyManager};
+use agent_runner::{sandbox::SandboxMode, server::{serve, RunnerConfig}, PtyLimits, PtyManager};
 use agent_runner_protocol::{encode_frame, CallId, EnvironmentSpec, FrameDecoder, FrameId, RunnerBody, RunnerFrame, ThreadId, TurnId, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
@@ -16,6 +16,7 @@ impl Harness {
         let (mut client, server) = duplex(256 * 1024);
         let config = RunnerConfig {
             heartbeat: Duration::from_secs(30),
+            sandbox: SandboxMode::Disabled,
             ..RunnerConfig::new("secret")
         };
         tokio::spawn(async move {
@@ -65,7 +66,7 @@ impl Harness {
             input,
             env: EnvironmentSpec {
                 cwd: cwd.to_string_lossy().into_owned(),
-                sandbox_profile: String::new(),
+                sandbox_profile: "workspace_write".into(),
                 network_policy: Value::Null,
                 env: Default::default(),
                 granted_overrides: Value::Null,
@@ -126,7 +127,7 @@ async fn cancellation_and_unknown_tool_return_failures() {
         input: json!({"cmd":"sleep 30", "yield_time_ms":30000}),
         env: EnvironmentSpec {
             cwd: dir.path().to_string_lossy().into_owned(),
-            sandbox_profile: String::new(),
+            sandbox_profile: "workspace_write".into(),
             network_policy: Value::Null,
             env: Default::default(),
             granted_overrides: Value::Null,

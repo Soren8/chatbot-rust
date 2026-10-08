@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+use agent_runner::sandbox::SandboxMode;
 use agent_runner::server::{serve, RunnerConfig};
 use agent_runner::{PtyLimits, PtyManager};
 use tokio::net::UnixListener;
@@ -12,6 +13,16 @@ async fn main() -> ExitCode {
     let Ok(credential) = env::var("AGENT_RUNNER_CREDENTIAL") else {
         eprintln!("AGENT_RUNNER_CREDENTIAL is required");
         return ExitCode::from(2);
+    };
+    let sandbox = match env::var("AGENT_RUNNER_SANDBOX").as_deref() {
+        Ok("bwrap") | Err(_) => SandboxMode::Bwrap {
+            program: env::var_os("AGENT_RUNNER_BWRAP").map(Into::into).unwrap_or_else(|| "bwrap".into()),
+        },
+        Ok("disabled") => SandboxMode::Disabled,
+        Ok(value) => {
+            eprintln!("invalid AGENT_RUNNER_SANDBOX value: {value}");
+            return ExitCode::from(2);
+        }
     };
     let socket = env::var("AGENT_RUNNER_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_owned());
     let _ = std::fs::remove_file(&socket);
@@ -31,7 +42,8 @@ async fn main() -> ExitCode {
                 continue;
             }
         };
-        let config = RunnerConfig::new(credential.clone());
+        let mut config = RunnerConfig::new(credential.clone());
+        config.sandbox = sandbox.clone();
         let ptys = ptys.clone();
         tokio::spawn(async move {
             if let Err(error) = serve(stream, config, ptys).await {

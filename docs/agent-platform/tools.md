@@ -512,7 +512,9 @@ Matching Codex `linux-sandbox`:
 
 If bwrap is missing or user namespaces are unavailable the runner refuses
 sandboxed execution and reports `sandbox_unavailable` at `Hello` time; the
-control plane marks the workspace degraded and disables exec tools.
+control plane marks the workspace degraded and disables exec tools. The runner
+probes bwrap at connection start and reports `bwrap` only when available; seccomp,
+resource limits, and proxy networking are not implemented.
 
 ### 7.3 Network egress
 
@@ -554,7 +556,9 @@ struct ShellEnvironmentPolicy {
 Codex defaults `inherit` to `All`; here `Core` is the default because the runner
 environment is service configuration, not a user's shell. Filtering is hygiene,
 not a secret boundary: the runner never places user credentials in its own
-environment (workspaces-git.md §4).
+environment (workspaces-git.md §4). The runner implements Core/All/None inheritance,
+name filtering, set values, and the three always-on markers; user-specific policy
+overrides beyond `EnvironmentSpec.env` are not wired yet.
 
 ## 8. Exec policy
 
@@ -604,15 +608,15 @@ The strictest decision across layers wins, so a repository cannot allow what
 the operator forbids. Each `TurnContext` records the `PolicyVersion` (hash of
 effective rules).
 
+The agent crate implements this Starlark subset, layered strictest-wins evaluation,
+command safety checks, network host rules, and the §6.2 exec approval decision table.
+
 ## 9. MCP
 
 ### 9.1 Configuration
 
 ```rust
 struct McpServerConfig {
-The agent crate implements this Starlark subset, layered strictest-wins evaluation,
-command safety checks, network host rules, and the §6.2 exec approval decision table.
-
     name: String,
     transport: McpTransport,              // Stdio { command, args, env, cwd } (runs in the runner)
                                           // | StreamableHttp { url, headers, bearer_token_ref }

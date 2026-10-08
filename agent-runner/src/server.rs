@@ -20,9 +20,9 @@ use tokio::time;
 use zeroize::Zeroizing;
 
 use crate::harness::session::{HarnessPrograms, HarnessSessions};
+use crate::tools::exec::{ExecContext, ExecSessions};
 use crate::tools::{self, ToolOutcome};
-use crate::tools::exec::ExecSessions;
-use crate::{git, PtyEvent, PtyManager, PtySpawn};
+use crate::{git, sandbox::{self, SandboxMode, SandboxProfile, NetworkMode, ShellEnvironmentPolicy}, PtyEvent, PtyManager, PtySpawn};
 
 struct ToolCalls {
     sessions: tokio::sync::Mutex<HashMap<String, Arc<ExecSessions>>>,
@@ -44,6 +44,8 @@ pub struct RunnerConfig {
     pub shell: String,
     pub heartbeat: Duration,
     pub harnesses: HarnessPrograms,
+    pub sandbox: SandboxMode,
+    pub hidden_paths: Vec<PathBuf>,
 }
 
 impl RunnerConfig {
@@ -53,6 +55,8 @@ impl RunnerConfig {
             shell: "/bin/sh".to_owned(),
             heartbeat: Duration::from_secs(5),
             harnesses: HarnessPrograms::default(),
+            sandbox: SandboxMode::Bwrap { program: "bwrap".into() },
+            hidden_paths: Vec::new(),
         }
     }
 }
@@ -131,6 +135,20 @@ where
         return Err(ServeError::HandshakeFailed);
     }
 
+    let sandbox_probe = match &config.sandbox {
+        SandboxMode::Bwrap { program } => {
+            let program = program.clone();
+            tokio::task::spawn_blocking(move || sandbox::probe(&program))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+        }
+        SandboxMode::Disabled => Ok(()),
+    };
+    let sandboxes = match &config.sandbox {
+        SandboxMode::Disabled => json!(["disabled"]),
+        SandboxMode::Bwrap { .. } if sandbox_probe.is_ok() => json!(["bwrap"]),
+        SandboxMode::Bwrap { .. } => json!([]),
+    };
     send(
         &tx,
         Some(hello_id),
@@ -139,7 +157,7 @@ where
             capabilities: json!({"pty": true}),
             tools: json!([]),
             os: std::env::consts::OS.to_owned(),
-            sandboxes: json!([]),
+            sandboxes,
             harnesses: json!(["claude", "codex", "opencode"]),
             orphaned_calls: Vec::new(),
         },
@@ -150,11 +168,12 @@ where
     let harnesses = HarnessSessions::default();
     let tool_calls = ToolCalls::default();
     heartbeat.tick().await;
+    let sandbox_probe = sandbox_probe.err();
     let result = loop {
         tokio::select! {
             frame = read_frame(&mut reader, &mut decoder) => {
                 match frame {
-                    Ok(frame) => handle_frame(frame, &config, &ptys, &harnesses, &tool_calls, &tx).await,
+                    Ok(frame) => handle_frame(frame, &config, sandbox_probe.as_deref(), &ptys, &harnesses, &tool_calls, &tx).await,
                     Err(ServeError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
                         break Ok(());
                     }
@@ -186,6 +205,7 @@ where
 async fn handle_frame(
     frame: RunnerFrame,
     config: &RunnerConfig,
+    sandbox_error: Option<&str>,
     ptys: &PtyManager,
     harnesses: &HarnessSessions,
     tool_calls: &ToolCalls,
@@ -194,6 +214,10 @@ async fn handle_frame(
     let reply_to = Some(frame.id);
     match frame.body {
         RunnerBody::ToolCall { thread_id, call_id, tool, input, env, .. } => {
+            let sandbox_mode = config.sandbox.clone();
+            let hidden_paths = config.hidden_paths.clone();
+            let sandbox_error = sandbox_error.map(str::to_owned);
+            let thread = thread_id.0.clone();
             let sessions = {
                 let mut sessions = tool_calls.sessions.lock().await;
                 sessions
@@ -212,7 +236,20 @@ async fn handle_frame(
                     _ = cancel_rx.changed() => ToolOutcome::new("cancelled", false),
                     outcome = async {
                         match tool.as_str() {
-                            "exec_command" => sessions.exec_command(input, &root, &root).await,
+                            "exec_command" => {
+                                let profile = match SandboxProfile::parse(&env.sandbox_profile) {
+                                    Ok(profile) => profile,
+                                    Err(error) => return ToolOutcome::new(format!("sandbox_unavailable: {error}"), false),
+                                };
+                                let network = match NetworkMode::parse(&env.network_policy) {
+                                    Ok(network) => network,
+                                    Err(error) => return ToolOutcome::new(format!("sandbox_unavailable: {error}"), false),
+                                };
+                                let policy = ShellEnvironmentPolicy { set: env.env.clone(), ..ShellEnvironmentPolicy::default() };
+                                let shell_env = sandbox::build_env(&policy, std::env::vars(), &env.sandbox_profile, &thread);
+                                let context = ExecContext { sandbox: sandbox_mode.clone(), profile, network, env: shell_env, hidden: hidden_paths.clone(), probe_error: sandbox_error.clone() };
+                                sessions.exec_command_with_context(input, &root, &root, &context).await
+                            },
                             "write_stdin" => sessions.write_stdin(input, &root, &root).await,
                             "read_file" => tools::files::read_file(input, &root, &root).await,
                             "list_dir" => tools::files::list_dir(input, &root, &root).await,
