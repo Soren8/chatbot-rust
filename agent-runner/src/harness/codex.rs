@@ -205,10 +205,10 @@ impl CodexMapper {
                 json!({"type":"reasoning","id":id,"summary":item["summary"],"content":item["content"]})
             }
             "commandExecution" => {
-                json!({"type":"command_execution","id":id,"command":item["command"],"cwd":item["cwd"],"source":"agent","tty":false,"status":item["status"],"output":{"type":"inline","text":item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or("")},"exit_code":item.get("exitCode"),"sandbox":{"profile":"default","network":false}})
+                json!({"type":"command_execution","id":id,"command":item["command"],"cwd":item["cwd"],"source":"agent","tty":false,"status":status(&item["status"]),"output":{"type":"inline","text":item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or("")},"exit_code":item.get("exitCode"),"sandbox":{"profile":"default","network":false}})
             }
             "fileChange" => {
-                json!({"type":"file_change","id":id,"changes":item["changes"],"status":item["status"]})
+                json!({"type":"file_change","id":id,"changes":file_changes(&item["changes"]),"status":status(&item["status"])})
             }
             "plan" => json!({"type":"plan","id":id,"steps":item["text"]}),
             "mcpToolCall" => {
@@ -229,6 +229,16 @@ impl CodexMapper {
             }
             _ => json!({"type":"unknown","id":id,"payload":item}),
         }
+    }
+
+    /// Normalized changes of an in-progress `fileChange` item, which a patch
+    /// approval refers to by the provider item id.
+    pub fn pending_changes(&self, provider_item: &str) -> Value {
+        self.started_items
+            .get(provider_item)
+            .and_then(|item| item.get("changes"))
+            .cloned()
+            .unwrap_or_else(|| json!([]))
     }
 
     pub fn finish_without_result(&mut self, exit_code: Option<i32>) -> Vec<NormalizedEvent> {
@@ -474,8 +484,13 @@ async fn run_protocol(
                 let request_id = id
                     .as_str()
                     .map_or_else(|| id.to_string(), str::to_owned);
+                let mut body = json!({"type":if kind=="user_input" {"user_input_requested"} else {"approval_requested"},"kind":kind,"request_id":request_id,"method":method,"params":value["params"]});
+                if kind == "patch" {
+                    body["changes"] = mapper
+                        .pending_changes(value.pointer("/params/itemId").and_then(Value::as_str).unwrap_or(""));
+                }
                 let ev = NormalizedEvent::new(
-                    json!({"type":if kind=="user_input" {"user_input_requested"} else {"approval_requested"},"kind":kind,"request_id":request_id,"method":method,"params":value["params"]}),
+                    body,
                     json!({"request":id}),
                     Some(value.clone()),
                 );
@@ -522,4 +537,25 @@ async fn read_stderr(mut stderr: ChildStderr, ring: Arc<Mutex<Vec<u8>>>) {
             }
         }
     }
+}
+
+/// Codex item statuses are camelCase (`inProgress`).
+fn status(value: &Value) -> Value {
+    match value.as_str() {
+        Some("inProgress") => json!("in_progress"),
+        _ => value.clone(),
+    }
+}
+
+/// Codex `FileUpdateChange { path, kind, diff }` as a thread file change entry.
+fn file_changes(changes: &Value) -> Value {
+    changes
+        .as_array()
+        .map(|changes| {
+            changes
+                .iter()
+                .map(|change| json!({"path":change["path"],"kind":change["kind"],"unified_diff":change["diff"]}))
+                .collect::<Vec<_>>()
+        })
+        .map_or_else(|| json!([]), Value::from)
 }

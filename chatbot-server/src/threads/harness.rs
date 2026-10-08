@@ -275,7 +275,7 @@ fn approval_request(
             proposed_prefix: None,
         },
         "patch" => ApprovalKind::Patch {
-            changes: Vec::new(),
+            changes: serde_json::from_value(body["changes"].clone()).unwrap_or_default(),
             grant_root: text("grantRoot"),
         },
         _ => return None,

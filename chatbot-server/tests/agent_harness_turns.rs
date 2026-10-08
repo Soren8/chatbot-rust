@@ -19,7 +19,10 @@ use axum::{
 use chatbot_core::{
     account_service::AccountService,
     agent_log::{AgentLog, ThreadId},
-    agent_thread::{ApprovalKind, EventBody, ReviewDecision, ThreadEvent, ThreadItem, TurnStatus},
+    agent_thread::{
+        ApprovalKind, EventBody, FileChangeEntry, FileChangeKind, ItemStatus, ReviewDecision,
+        ThreadEvent, ThreadItem, TurnStatus,
+    },
     enc_key::EncryptionKey,
     session::{ChatService, ChatSessionStore},
     session_identity::HttpSessionStore,
@@ -107,14 +110,23 @@ printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"t
 printf '%s\n' '{"type":"result","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
 "#;
 
-/// Speaks the Codex app-server protocol: every turn asks to run a command
-/// and completes once the approval is answered.
+/// Speaks the Codex app-server protocol: every turn asks to run a command,
+/// or to apply a patch when the prompt contains "edit", and completes once the
+/// approval is answered.
 const FAKE_CODEX: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$(dirname "$0")/codex.log"
   case "$line" in
     *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
     *'thread/start'*) echo '{"id":2,"result":{"thread":{"id":"cx-thread"}}}' ;;
+    *'turn/start'*edit*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
+      printf '%s\n' '{"method":"item/started","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"fileChange","id":"p1","status":"inProgress","changes":[{"path":"README.md","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]}}}'
+      echo '{"id":8,"method":"item/fileChange/requestApproval","params":{"threadId":"cx-thread","turnId":"cx-turn","itemId":"p1","reason":null,"grantRoot":null}}' ;;
+    *'"id":8'*)
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"fileChange","id":"p1","status":"completed","changes":[{"path":"README.md","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
     *'turn/start'*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
@@ -516,6 +528,61 @@ async fn codex_approvals_wait_for_the_user_decision() {
         &event.body,
         EventBody::HarnessSession { session, .. } if session == "cx-thread"
     )));
+}
+
+#[tokio::test]
+async fn codex_file_changes_reach_the_thread_and_patch_approvals() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "edit the readme").await;
+
+    let mut before = Vec::new();
+    let request = timeout(Duration::from_secs(15), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            before.push(event.clone());
+            if let EventBody::ApprovalRequested { request } = &event.body {
+                return request.clone();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("approval was not requested: {before:#?}"));
+    let expected = vec![FileChangeEntry {
+        path: "README.md".into(),
+        kind: FileChangeKind::Update { move_path: None },
+        unified_diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+    }];
+    match &request.kind {
+        ApprovalKind::Patch { changes, .. } => assert_eq!(changes, &expected),
+        other => panic!("expected patch approval, got {other:?}"),
+    }
+    assert!(before.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemStarted {
+            item: ThreadItem::FileChange { changes, status: ItemStatus::InProgress, .. }
+        } if *changes == expected
+    )), "{before:#?}");
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/approvals/{}", request.id),
+            json!({"decision":"approved"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen = turn_events(&mut events).await;
+    assert!(seen.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCompleted {
+            item: ThreadItem::FileChange { changes, status: ItemStatus::Completed, .. }
+        } if *changes == expected
+    )), "{seen:#?}");
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
 }
 
 #[tokio::test]

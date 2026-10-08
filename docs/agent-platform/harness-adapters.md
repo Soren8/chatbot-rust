@@ -167,9 +167,12 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   on the thread's approval broker. Decisions map to Codex as: approved (and
   policy amendments) → `accept`, `approved_for_session` →
   `acceptForSession`, denied or timed out → `decline`, abort or turn end →
-  `cancel`. Patch approvals carry no file list. The runner declines every
+  `cancel`. Patch approvals carry the changes of the in-progress `fileChange`
+  item they name. The runner declines every
   other Codex server request itself. Claude and OpenCode permission prompts
   are not bridged.
+- The runner renames Codex `FileUpdateChange.diff` to `unified_diff` and
+  `inProgress` item statuses to `in_progress`.
 - `POST /threads/{id}/compact` returns `400 unsupported_runtime` for harness
   threads; each harness manages its own context.
 
