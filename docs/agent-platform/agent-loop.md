@@ -667,6 +667,14 @@ A workspace repository is `Untrusted` until the user marks it trusted. Untrusted
 repositories load no project docs, skills, roles, hooks or config, and default
 to the `read-only` permission profile.
 
+A thread's attached GitHub repository carries `trusted` (default `false`);
+`POST /threads/{id}/repository/trust {trusted}` changes it and re-emits
+`RepositoryAttached`. Turns in an untrusted repository get no project docs,
+skill catalog or `$name` skills, `load_skill` fails, and the profile defaults
+to `read-only` unless the thread or turn names one. Scratch and per-thread
+directories without a repository count as trusted. Repository
+`.agents/config.toml` is not read yet.
+
 ## 12. Budgets
 
 Per turn and per user per day: token budget per provider, wall-clock limit

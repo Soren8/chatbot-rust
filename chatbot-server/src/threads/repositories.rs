@@ -46,6 +46,12 @@ struct AttachInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TrustInput {
+    trusted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PushInput {
     #[serde(default)]
     force: bool,
@@ -388,6 +394,7 @@ pub async fn attach(request: Request<Body>) -> Result<Response<Body>, HttpError>
             .get("private")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        trusted: false,
     };
     context
         .emit(EventBody::RepositoryAttached {
@@ -395,6 +402,24 @@ pub async fn attach(request: Request<Body>) -> Result<Response<Body>, HttpError>
         })
         .await?;
     json_response(StatusCode::CREATED, json!({"repository":repository}))
+}
+
+/// `POST /threads/{id}/repository/trust`: marks the attached repository
+/// trusted or untrusted (agent-loop.md §11.3).
+pub async fn trust(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let context = context(&parts).await?;
+    let input: TrustInput = parse(body).await?;
+    let mut repository = context.attached().await?;
+    if repository.trusted != input.trusted {
+        repository.trusted = input.trusted;
+        context
+            .emit(EventBody::RepositoryAttached {
+                repository: repository.clone(),
+            })
+            .await?;
+    }
+    json_response(StatusCode::OK, json!({"repository":repository}))
 }
 
 /// `GET /threads/{id}/repository`: the attached repository and the

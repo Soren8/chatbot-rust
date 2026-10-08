@@ -551,6 +551,11 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
                 .layer(middleware::from_fn(threads::idempotency::receipts)),
         )
         .route(
+            "/threads/{id}/repository/trust",
+            post(threads::repositories::trust)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
+        .route(
             "/threads/{id}/push",
             post(threads::repositories::push)
                 .layer(middleware::from_fn(threads::idempotency::receipts)),

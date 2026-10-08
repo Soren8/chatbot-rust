@@ -55,6 +55,10 @@ pub struct ThreadRepository {
     pub base_branch: String,
     pub branch: String,
     pub private: bool,
+    /// Trusted repositories load project docs, skills and config
+    /// (agent-loop.md §11.3).
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

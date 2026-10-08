@@ -37,6 +37,8 @@ pub struct RunnerWorkspace {
     pub cwd: PathBuf,
     pub thread_id: ThreadId,
     pub profile: PermissionProfile,
+    /// Untrusted workspaces load no project docs or skills.
+    pub trusted: bool,
     pub grants: Arc<super::grants::ExecGrants>,
 }
 
@@ -83,6 +85,9 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// message) and the body of each skill the input mentions as `$name`, for the
 /// workspace cwd (agent-loop.md §6.1–§6.3).
 pub async fn context_items(workspace: &RunnerWorkspace, input: &[UserInput]) -> Vec<ResponseItem> {
+    if !workspace.trusted {
+        return Vec::new();
+    }
     let (_, docs, skills) = match workspace
         .client
         .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
@@ -181,6 +186,9 @@ impl ToolHandler for LoadSkillTool {
             let Some(name) = arguments(&call)["name"].as_str().map(str::to_owned) else {
                 return failure("name is required");
             };
+            if !workspace.trusted {
+                return failure("skills are not loaded from an untrusted repository");
+            }
             let skills = match workspace
                 .client
                 .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)

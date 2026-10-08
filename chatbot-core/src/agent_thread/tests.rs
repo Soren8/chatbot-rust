@@ -348,6 +348,7 @@ fn event_variants() -> Vec<EventBody> {
         },
         EventBody::RepositoryAttached {
             repository: ThreadRepository {
+                trusted: false,
                 connection_id: uuid::Uuid::nil(),
                 owner: "octo".into(),
                 name: "repo".into(),

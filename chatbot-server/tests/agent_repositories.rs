@@ -421,6 +421,17 @@ async fn attach_push_and_open_a_pull_request() {
         other => panic!("expected repository_attached, got {other:?}"),
     }
 
+    assert_eq!(attached["repository"]["trusted"], false);
+    let (status, trusted) = setup
+        .post(&alice, &format!("{path}/repository/trust"), json!({"trusted":true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{trusted}");
+    assert_eq!(trusted["repository"]["trusted"], true);
+    match &events.recv().await.unwrap().body {
+        EventBody::RepositoryAttached { repository } => assert!(repository.trusted),
+        other => panic!("expected repository_attached, got {other:?}"),
+    }
+
     let again = setup
         .post(
             &alice,

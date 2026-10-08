@@ -1155,3 +1155,92 @@ async fn session_approvals_and_amendments_cover_later_commands() {
         "read_only",
     ));
 }
+
+#[tokio::test]
+async fn untrusted_repositories_load_no_project_context_and_default_to_read_only() {
+    let _guard = serial();
+    let patch = json!({"input":"*** Begin Patch\n*** Add File: patched.txt\n+hi\n*** End Patch\n"});
+    let (port, requests) = model_server(vec![
+        tool_call("load_skill", json!({"name":"ship"})),
+        tool_call("apply_patch", patch),
+        message("untrusted"),
+        message("trusted"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents/skills/ship")).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "Use tabs.").unwrap();
+    std::fs::write(
+        workspace.join(".agents/skills/ship/SKILL.md"),
+        "---\nname: ship\ndescription: Release the crate\n---\nRun cargo publish.\n",
+    )
+    .unwrap();
+    let loaded = setup
+        .hub
+        .load(ALICE, id, &EncryptionKey::from_header_value(KEY_A).unwrap())
+        .await
+        .unwrap();
+    let attach = |trusted: bool| EventBody::RepositoryAttached {
+        repository: chatbot_core::agent_thread::ThreadRepository {
+            connection_id: uuid::Uuid::nil(),
+            owner: "octo".into(),
+            name: "repo".into(),
+            base_branch: "main".into(),
+            branch: "agent/test".into(),
+            private: true,
+            trusted,
+        },
+    };
+    loaded
+        .emit(
+            setup.hub.log(),
+            None,
+            chatbot_core::agent_thread::EventOrigin::Control,
+            attach(false),
+            1,
+        )
+        .await
+        .unwrap();
+    events.recv().await.unwrap();
+
+    setup.start(&alice, &path, "$ship hello").await;
+    run_turn(&setup, &alice, &path, &mut events, |kind| {
+        panic!("unexpected approval {kind:?}")
+    })
+    .await;
+    assert!(!workspace.join("patched.txt").exists());
+    let first = requests.lock().unwrap()[0].to_string();
+    assert!(!first.contains("Use tabs."), "{first}");
+    assert!(!first.contains("Release the crate"), "{first}");
+    assert!(!first.contains("Run cargo publish."), "{first}");
+    let outputs = tool_outputs(&requests.lock().unwrap()[2]);
+    assert!(
+        outputs.iter().any(|output| output.contains("untrusted")),
+        "{outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|output| output.contains("read-only")),
+        "{outputs:?}"
+    );
+
+    loaded
+        .emit(
+            setup.hub.log(),
+            None,
+            chatbot_core::agent_thread::EventOrigin::Control,
+            attach(true),
+            2,
+        )
+        .await
+        .unwrap();
+    events.recv().await.unwrap();
+    setup.start(&alice, &path, "again").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+    let last = requests.lock().unwrap()[3].to_string();
+    assert!(last.contains("Use tabs."), "{last}");
+    assert!(last.contains("Release the crate"), "{last}");
+}

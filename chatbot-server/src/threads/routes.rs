@@ -203,6 +203,19 @@ pub(super) async fn thread_cwd(
     id: ThreadId,
     key: &EncryptionKey,
 ) -> Result<std::path::PathBuf, HttpError> {
+    Ok(thread_location(hub, registry, owner, id, key).await?.0)
+}
+
+/// The thread's working directory and whether it is trusted: an attached
+/// repository is trusted only once the user marks it so; scratch and
+/// per-thread directories are the user's own.
+pub(super) async fn thread_location(
+    hub: &super::hub::ThreadHub,
+    registry: &crate::runners::RunnerRegistry,
+    owner: &str,
+    id: ThreadId,
+    key: &EncryptionKey,
+) -> Result<(std::path::PathBuf, bool), HttpError> {
     let log = hub.log();
     let path_owner = owner.to_owned();
     let event_owner = path_owner.clone();
@@ -224,12 +237,10 @@ pub(super) async fn thread_cwd(
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable"))?
     .map_err(map_log)?;
-    Ok(thread_dir(
-        registry,
-        &path_owner,
-        id,
-        workspace_id,
-        repository.as_ref(),
+    let trusted = repository.as_ref().is_none_or(|repository| repository.trusted);
+    Ok((
+        thread_dir(registry, &path_owner, id, workspace_id, repository.as_ref()),
+        trusted,
     ))
 }
 
@@ -913,9 +924,14 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     if let Some(next) = requested_settings.clone() {
         settings = next;
     }
-    let profile =
-        super::runner_tools::PermissionProfile::parse(settings.permission_profile.as_deref())
-            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unsupported_permission_profile"))?;
+    let requested_profile = match settings.permission_profile.as_deref() {
+        None => None,
+        value => Some(
+            super::runner_tools::PermissionProfile::parse(value).ok_or_else(|| {
+                api_error(StatusCode::BAD_REQUEST, "unsupported_permission_profile")
+            })?,
+        ),
+    };
     let backend = match thread_runtime(&hub, verified.username(), id).await? {
         RuntimeKind::Native => {
             let provider_config = services
@@ -938,7 +954,13 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                 .cloned()
                 .filter(|registry| registry.allows(verified.username()))
             {
-                let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
+                let (cwd, trusted) =
+                    thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
+                let profile = requested_profile.unwrap_or(if trusted {
+                    super::runner_tools::PermissionProfile::Auto
+                } else {
+                    super::runner_tools::PermissionProfile::ReadOnly
+                });
                 tokio::fs::create_dir_all(&cwd)
                     .await
                     .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
@@ -951,6 +973,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     cwd,
                     thread_id: id,
                     profile,
+                    trusted,
                     grants: loaded.grants.clone(),
                 })
             } else {
@@ -1062,7 +1085,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         .cloned()
         .filter(|registry| registry.allows(verified.username()))
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
-    let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
+    let (cwd, trusted) = thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
     let client = registry
         .client()
         .await
@@ -1072,6 +1095,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         cwd,
         thread_id: id,
         profile: super::runner_tools::PermissionProfile::Review,
+        trusted,
         grants: loaded.grants.clone(),
     };
     let text = super::review::prompt(&input.target);
@@ -1156,7 +1180,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         .cloned()
         .filter(|registry| registry.allows(verified.username()))
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
-    let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
+    let (cwd, trusted) = thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
     let client = registry
         .client()
         .await
@@ -1171,6 +1195,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         cwd,
         thread_id: id,
         profile: super::runner_tools::PermissionProfile::Auto,
+        trusted,
         grants: loaded.grants.clone(),
     };
     match actor.undo(turn_id, workspace, input.expected_paths).await {
