@@ -1,6 +1,16 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use serde_json::json;
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::process::{Child, ChildStderr, Command};
+use tokio::time::Instant;
+
+use super::opencode::{OpenCodeClient, OpenCodeSession};
 
 use agent_runner_protocol::{FrameId, HarnessSessionId, RunnerBody};
 use serde::Deserialize;
@@ -15,6 +25,7 @@ use crate::server::{send, Outbound};
 pub struct HarnessPrograms {
     pub claude: String,
     pub codex: String,
+    pub opencode: String,
 }
 
 impl Default for HarnessPrograms {
@@ -22,6 +33,7 @@ impl Default for HarnessPrograms {
         Self {
             claude: "claude".to_owned(),
             codex: "codex".to_owned(),
+            opencode: "opencode".to_owned(),
         }
     }
 }
@@ -57,9 +69,55 @@ struct CodexPayload {
     sandbox: Value,
 }
 
+#[derive(Deserialize)]
+struct OpenCodePayload {
+    turn_id: String,
+    cwd: String,
+    text: String,
+    session_id: Option<String>,
+    model: Option<Value>,
+    base_url: Option<String>,
+    password: Option<String>,
+}
+
 enum Process {
     Claude(ClaudeProcess),
     Codex(CodexProcess),
+    OpenCode {
+        server: Option<OpenCodeServer>,
+        session: OpenCodeSession,
+        completed: bool,
+    },
+}
+
+struct OpenCodeServer {
+    child: Child,
+    stderr: Arc<StdMutex<Vec<u8>>>,
+}
+
+impl OpenCodeServer {
+    fn stderr_tail(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(pid) = self.child.id() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .await;
+        }
+        if tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+        }
+    }
+
+    async fn wait(&mut self) -> io::Result<Option<i32>> {
+        self.child.wait().await.map(|status| status.code())
+    }
 }
 
 enum PayloadError {
@@ -91,6 +149,27 @@ impl HarnessSessions {
                 return;
             }
             sessions.insert(id.clone(), control_tx);
+        }
+
+        if harness == "opencode" {
+            let payload = match serde_json::from_value::<OpenCodePayload>(payload) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    self.remove(&id).await;
+                    error(&sink, Some(reply_to), "invalid_payload", &err.to_string()).await;
+                    return;
+                }
+            };
+            tokio::spawn(run_opencode_start(
+                id,
+                payload,
+                programs.opencode.clone(),
+                control_rx,
+                self.sessions.clone(),
+                sink,
+                reply_to,
+            ));
+            return;
         }
 
         let process = match harness.as_str() {
@@ -249,6 +328,249 @@ impl HarnessSessions {
     }
 }
 
+async fn run_opencode_start(
+    id: HarnessSessionId,
+    payload: OpenCodePayload,
+    program: String,
+    control: mpsc::Receiver<()>,
+    sessions: SessionMap,
+    sink: Sink,
+    reply_to: FrameId,
+) {
+    let (client, mut server) = if let Some(base) = payload.base_url.clone() {
+        (OpenCodeClient::new(base, payload.password.clone()), None)
+    } else {
+        let port = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener.local_addr().map(|addr| addr.port()).unwrap_or(0),
+            Err(err) => {
+                send_start_error(
+                    &id,
+                    &sessions,
+                    &sink,
+                    reply_to,
+                    "harness_unavailable",
+                    &err.to_string(),
+                )
+                .await;
+                return;
+            }
+        };
+        let mut random = [0u8; 32];
+        let password_result = std::fs::File::open("/dev/urandom").and_then(|mut file| {
+            use std::io::Read;
+            file.read_exact(&mut random)
+        });
+        if let Err(err) = password_result {
+            send_start_error(
+                &id,
+                &sessions,
+                &sink,
+                reply_to,
+                "harness_unavailable",
+                &err.to_string(),
+            )
+            .await;
+            return;
+        }
+        let password = random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut child = match Command::new(&program)
+            .args([
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ])
+            .env("OPENCODE_SERVER_PASSWORD", &password)
+            .current_dir(&payload.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                send_start_error(
+                    &id,
+                    &sessions,
+                    &sink,
+                    reply_to,
+                    "harness_unavailable",
+                    &err.to_string(),
+                )
+                .await;
+                return;
+            }
+        };
+        let stderr = Arc::new(StdMutex::new(Vec::new()));
+        if let Some(stream) = child.stderr.take() {
+            tokio::spawn(drain_stderr(stream, stderr.clone()));
+        }
+        // stdout must be drained as well, otherwise the server can block on a full pipe.
+        if let Some(mut stream) = child.stdout.take() {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 8192];
+                while stream.read(&mut buffer).await.unwrap_or(0) != 0 {}
+            });
+        }
+        let mut server = OpenCodeServer { child, stderr };
+        let base = format!("http://127.0.0.1:{port}");
+        let client = OpenCodeClient::new(base.clone(), Some(password));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = server.child.try_wait().ok().flatten() {
+                let message = format!(
+                    "OpenCode server exited with {}: {}",
+                    status,
+                    server.stderr_tail()
+                );
+                send_start_error(
+                    &id,
+                    &sessions,
+                    &sink,
+                    reply_to,
+                    "harness_unavailable",
+                    &message,
+                )
+                .await;
+                return;
+            }
+            if client.health().await.is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let message = format!(
+                    "OpenCode server did not become healthy: {}",
+                    server.stderr_tail()
+                );
+                send_start_error(
+                    &id,
+                    &sessions,
+                    &sink,
+                    reply_to,
+                    "harness_unavailable",
+                    &message,
+                )
+                .await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (client, Some(server))
+    };
+
+    let session_id = match payload.session_id {
+        Some(session_id) => session_id,
+        None => match client.create_session(&payload.turn_id).await {
+            Ok(session_id) if !session_id.is_empty() => session_id,
+            Ok(_) => {
+                if let Some(server) = &mut server {
+                    server.shutdown().await;
+                }
+                send_start_error(
+                    &id,
+                    &sessions,
+                    &sink,
+                    reply_to,
+                    "harness_unavailable",
+                    "OpenCode returned an empty session id",
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                if let Some(server) = &mut server {
+                    server.shutdown().await;
+                }
+                send_start_error(
+                    &id,
+                    &sessions,
+                    &sink,
+                    reply_to,
+                    "harness_unavailable",
+                    &err.to_string(),
+                )
+                .await;
+                return;
+            }
+        },
+    };
+    let session = match OpenCodeSession::start(
+        client,
+        &session_id,
+        &payload.turn_id,
+        &payload.text,
+        payload.model,
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(err) => {
+            if let Some(server) = &mut server {
+                server.shutdown().await;
+            }
+            send_start_error(
+                &id,
+                &sessions,
+                &sink,
+                reply_to,
+                "harness_unavailable",
+                &err.to_string(),
+            )
+            .await;
+            return;
+        }
+    };
+    let first = super::NormalizedEvent::new(
+        json!({"type":"harness_session","opencode_session":session_id}),
+        json!({"opencode_session":session_id}),
+        None,
+    );
+    let process = Process::OpenCode {
+        server,
+        session,
+        completed: false,
+    };
+    let _ = send(&sink, Some(reply_to), RunnerBody::HarnessEvent {
+        harness_session_id: id.clone(),
+        envelope: serde_json::json!({"body":first.body,"provider_ids":first.provider_ids,"raw":first.raw}),
+    }).await;
+    run_session(id, process, control, sessions, sink, reply_to).await;
+}
+
+async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<StdMutex<Vec<u8>>>) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let mut tail = tail.lock().unwrap();
+                tail.extend_from_slice(&buffer[..count]);
+                if tail.len() > 256 * 1024 {
+                    let excess = tail.len() - 256 * 1024;
+                    tail.drain(..excess);
+                }
+            }
+        }
+    }
+}
+
+async fn send_start_error(
+    id: &HarnessSessionId,
+    sessions: &SessionMap,
+    sink: &Sink,
+    reply_to: FrameId,
+    code: &str,
+    message: &str,
+) {
+    error(sink, Some(reply_to), code, message).await;
+    sessions.lock().await.remove(id);
+}
+
 async fn run_session(
     id: HarnessSessionId,
     mut process: Process,
@@ -261,8 +583,13 @@ async fn run_session(
         tokio::select! {
             event = recv(&mut process) => match event {
                 Some(event) => {
+                    let completed = event.body["type"] == "turn_completed";
                     let envelope = serde_json::json!({"body":event.body,"provider_ids":event.provider_ids,"raw":event.raw});
                     if send(&sink, Some(reply_to), RunnerBody::HarnessEvent { harness_session_id: id.clone(), envelope }).await.is_err() {
+                        shutdown(&mut process).await;
+                        break;
+                    }
+                    if completed && matches!(process, Process::OpenCode { .. }) {
                         shutdown(&mut process).await;
                         break;
                     }
@@ -295,6 +622,7 @@ async fn recv(process: &mut Process) -> Option<super::NormalizedEvent> {
     match process {
         Process::Claude(process) => process.recv().await,
         Process::Codex(process) => process.recv().await,
+        Process::OpenCode { session, .. } => session.recv().await,
     }
 }
 
@@ -305,6 +633,9 @@ async fn interrupt(process: &mut Process) {
         }
         Process::Codex(process) => {
             let _ = process.interrupt().await;
+        }
+        Process::OpenCode { session, .. } => {
+            let _ = session.interrupt().await;
         }
     }
 }
@@ -317,6 +648,14 @@ async fn shutdown(process: &mut Process) {
         Process::Codex(process) => {
             let _ = process.shutdown().await;
         }
+        Process::OpenCode {
+            server, completed, ..
+        } => {
+            *completed = true;
+            if let Some(server) = server {
+                server.shutdown().await;
+            }
+        }
     }
 }
 
@@ -324,6 +663,11 @@ async fn wait(process: &mut Process) -> Option<i32> {
     match process {
         Process::Claude(process) => process.wait().await.ok().flatten(),
         Process::Codex(process) => process.wait().await.ok().flatten(),
+        Process::OpenCode {
+            server: Some(server),
+            ..
+        } => server.wait().await.ok().flatten(),
+        Process::OpenCode { server: None, .. } => None,
     }
 }
 

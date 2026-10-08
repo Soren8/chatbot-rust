@@ -122,7 +122,7 @@ where
             tools: json!([]),
             os: std::env::consts::OS.to_owned(),
             sandboxes: json!([]),
-            harnesses: json!(["claude", "codex"]),
+            harnesses: json!(["claude", "codex", "opencode"]),
             orphaned_calls: Vec::new(),
         },
     )

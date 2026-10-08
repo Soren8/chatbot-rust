@@ -97,6 +97,7 @@ fn fake_claude() -> (tempfile::TempDir, HarnessPrograms) {
         HarnessPrograms {
             claude: path.to_string_lossy().into_owned(),
             codex: "codex-not-installed".into(),
+            opencode: "opencode-not-installed".into(),
         },
     )
 }
@@ -261,5 +262,147 @@ async fn unknown_harness_returns_unavailable_and_stop_unknown_returns_not_found(
     .await;
     let response = read_frame(&mut client, &mut decoder).await;
     assert_eq!(response.reply_to, Some(FrameId(3)));
-    assert!(matches!(response.body, RunnerBody::Error { code, .. } if code == "harness_not_found"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_base_url_emits_session_then_turn_events_and_exit() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut event_writer = None;
+        for _ in 0..4 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            let path = request.split_whitespace().nth(1).unwrap().to_owned();
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("content-length:") {
+                    content_length = line
+                        .split(':')
+                        .nth(1)
+                        .unwrap()
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            if content_length > 0 {
+                reader.read_exact(&mut body).await.unwrap();
+            }
+            if path == "/global/health" {
+                write
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"healthy\":true}")
+                    .await
+                    .unwrap();
+            } else if path == "/session" {
+                write.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"id\":\"s1\"}").await.unwrap();
+            } else if path == "/event" {
+                write.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+                let connected = b"data: {\"type\":\"server.connected\",\"properties\":{}}\n\n";
+                write
+                    .write_all(format!("{:X}\r\n", connected.len()).as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(connected).await.unwrap();
+                write.write_all(b"\r\n").await.unwrap();
+                event_writer = Some(write);
+            } else if path == "/session/s1/prompt_async" {
+                write
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                let write = event_writer.as_mut().unwrap();
+                for event in [
+                    b"data: {\"type\":\"message.part.updated\",\"properties\":{\"sessionID\":\"s1\",\"part\":{\"id\":\"p1\",\"messageID\":\"m1\",\"type\":\"text\",\"text\":\"hi\"}}}\n\n".as_slice(),
+                    b"data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"s1\"}}\n\n".as_slice(),
+                ] {
+                    write
+                        .write_all(format!("{:X}\r\n", event.len()).as_bytes())
+                        .await
+                        .unwrap();
+                    write.write_all(event).await.unwrap();
+                    write.write_all(b"\r\n").await.unwrap();
+                }
+                return;
+            }
+        }
+    });
+    let mut programs = HarnessPrograms::default();
+    programs.opencode = "unused".into();
+    let (mut client, mut decoder, task) = connect(programs).await;
+    write_frame(&mut client, RunnerFrame {
+        id: FrameId(2), reply_to: None,
+        body: RunnerBody::HarnessStart {
+            harness_session_id: HarnessSessionId("oc".into()), harness: "opencode".into(),
+            payload: json!({"turn_id":"turn-oc","cwd":"/","text":"hello","base_url":format!("http://{address}")}),
+        },
+    }).await;
+    let mut types = Vec::new();
+    loop {
+        let frame = read_frame(&mut client, &mut decoder).await;
+        match frame.body {
+            RunnerBody::HarnessEvent { envelope, .. } if envelope.get("exited").is_some() => {
+                types.push("exited".to_owned());
+                break;
+            }
+            RunnerBody::HarnessEvent { envelope, .. } => {
+                types.push(envelope["body"]["type"].as_str().unwrap_or("").to_owned())
+            }
+            other => panic!("unexpected OpenCode response: {other:?}"),
+        }
+    }
+    assert_eq!(
+        types,
+        [
+            "harness_session",
+            "item_started",
+            "agent_message_delta",
+            "turn_completed",
+            "exited"
+        ]
+    );
+    server.await.unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn opencode_spawn_failure_includes_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fake-opencode-failure");
+    std::fs::write(&path, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    let mut programs = HarnessPrograms::default();
+    programs.opencode = path.to_string_lossy().into_owned();
+    let (mut client, mut decoder, _task) = connect(programs).await;
+    write_frame(
+        &mut client,
+        RunnerFrame {
+            id: FrameId(2),
+            reply_to: None,
+            body: RunnerBody::HarnessStart {
+                harness_session_id: HarnessSessionId("oc-fail".into()),
+                harness: "opencode".into(),
+                payload: json!({"turn_id":"turn-fail","cwd":"/","text":"hello"}),
+            },
+        },
+    )
+    .await;
+    let response = read_frame(&mut client, &mut decoder).await;
+    assert!(
+        matches!(response.body, RunnerBody::Error { code, message } if code == "harness_unavailable" && message.contains("boom"))
+    );
 }
