@@ -142,7 +142,7 @@ runtime picker labels this.
 
 ### 2.6 Harness-backed turns
 
-A thread created with `runtime` `claude`, `codex` or `opencode` runs each
+A thread created with `runtime` `claude`, `codex`, `opencode` or `acp` runs each
 `POST /threads/{id}/turns` on the agent runner instead of the native loop.
 
 - The turn requires a `non_private`-eligible thread (`403 privacy_denied`)
@@ -463,10 +463,14 @@ reconnect, refetch `/session/:id/message` and reconcile by message/part ids.
 - The prompt response's `stopReason` (`end_turn`, `cancelled`, `max_tokens`,
   `refusal`, …) → `TurnCompleted`.
 
-ACP version and capabilities are negotiated per launch and recorded on the
-thread; an agent request for an unadvertised capability returns a JSON-RPC
-error instead of hanging. In this runner slice, fs and terminal capabilities
-are not offered yet, and `chatbot-server` does not expose an ACP runtime kind.
+The ACP runtime is selectable for runner-enabled users and starts a turn with
+`{turn_id, cwd, text}`; unlike the other harness payloads, it omits model and
+image fields. Permission decisions select the first matching advertised
+`allow_once` / `allow_always` or `reject_once` / `reject_always` option for
+`accept`, `acceptForSession` and `decline` respectively, with the documented
+fallbacks; an explicit `optionId` takes precedence, and unmatched decisions
+cancel the request.
+
 
 ## 7. Terminals (PTY)
 

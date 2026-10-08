@@ -351,11 +351,30 @@ async fn run_protocol(
                     continue;
                 }
                 Some(Control::Answer { request_id, answer }) => {
-                    if let Some(id) = awaiting.remove(&request_id) {
-                        let result = permission_response(
-                            answer.get("optionId").and_then(Value::as_str),
-                        );
-                        let _ = write_msg(&mut input, &json!({"id":id,"result":result})).await;
+                    if let Some(request) = awaiting.remove(&request_id) {
+                        let option_id = answer
+                            .get("optionId")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                let decision = answer.get("decision").and_then(Value::as_str)?;
+                                let options = request.pointer("/params/options")?.as_array()?;
+                                let preferred = match decision {
+                                    "accept" => &["allow_once"][..],
+                                    "acceptForSession" => &["allow_always", "allow_once"][..],
+                                    "decline" => &["reject_once", "reject_always"][..],
+                                    _ => return None,
+                                };
+                                preferred.iter().find_map(|kind| {
+                                    options.iter().find_map(|option| {
+                                        (option.get("kind").and_then(Value::as_str) == Some(kind))
+                                            .then(|| option.get("optionId").and_then(Value::as_str))
+                                            .flatten()
+                                    })
+                                })
+                            });
+                        let request_id_value = request["id"].clone();
+                        let result = permission_response(option_id);
+                        let _ = write_msg(&mut input, &json!({"id":request_id_value,"result":result})).await;
                     }
                     continue;
                 }
@@ -372,7 +391,7 @@ async fn run_protocol(
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| id.to_string());
-            awaiting.insert(key, id);
+            awaiting.insert(key, value.clone());
         } else if value.get("method").is_some() && value.get("id").is_some() {
             let _ = write_msg(
                 &mut input,

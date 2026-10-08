@@ -129,6 +129,19 @@ echo "$OPENCODE_CONFIG_CONTENT" > "$(dirname "$0")/opencode-config.json"
 exit 1
 "#;
 
+const FAKE_ACP: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$(dirname "$0")/acp.log"
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+    *'"method":"session/new"'*) echo '{"id":2,"result":{"sessionId":"acp-session"}}' ;;
+    *'"method":"session/prompt"'*)
+      echo '{"id":3,"result":{"stopReason":"end_turn"}}'
+      exit 0 ;;
+  esac
+done
+"#;
+
 /// Speaks the Codex app-server protocol: every turn asks to run a command,
 /// or to apply a patch when the prompt contains "edit", and completes once the
 /// approval is answered. Prompts containing "items" emit one of each item
@@ -249,6 +262,7 @@ external_connections:
             claude: script("fake-claude", FAKE_CLAUDE),
             codex: script("fake-codex", FAKE_CODEX),
             opencode: script("fake-opencode", FAKE_OPENCODE),
+            acp: script("fake-acp", FAKE_ACP),
         };
         let mut services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
             identity.clone(),
@@ -526,16 +540,22 @@ async fn harness_turns_require_a_runner_and_a_non_private_thread() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "privacy_denied");
 
-    let (path, _) = setup.thread(&alice, "acp", "non_private").await;
+    let (path, id) = setup.thread(&alice, "acp", "non_private").await;
+    let mut events = setup.events(id).await;
     let (status, body) = setup
         .post(
             &alice,
             &format!("{path}/turns"),
-            json!({"input":[{"type":"text","text":"hi"}]}),
+            json!({"input":[{"type":"text","text":"hello ACP"}]}),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"], "unsupported_runtime");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let seen = turn_events(&mut events).await;
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
+    let calls = std::fs::read_to_string(setup.runner_dir.path().join("acp.log")).unwrap();
+    let started = calls.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+    let prompt = started.iter().find(|line| line["method"] == "session/prompt").unwrap();
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "hello ACP");
 }
 
 #[tokio::test]

@@ -472,6 +472,7 @@ mod tests {
         assert!(rendered.contains(r#""saveThoughts": true"#));
         assert!(rendered.contains(r#""sendThoughts": true"#));
         assert!(!rendered.contains(r#"<option value="codex">"#));
+        assert!(!rendered.contains(r#"<option value="acp">"#));
         assert!(!rendered.contains(r#"id="agent-repository""#));
 
         let rendered = render_template(
@@ -493,6 +494,7 @@ mod tests {
         .expect("render template");
 
         assert!(rendered.contains(r#"<option value="codex">"#));
+        assert!(rendered.contains(r#"<option value="acp">"#));
         assert!(rendered.contains(r#"id="agent-repository""#));
     }
 }

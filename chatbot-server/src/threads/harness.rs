@@ -37,7 +37,8 @@ impl HarnessTarget {
             RuntimeKind::Claude => Some("claude"),
             RuntimeKind::Codex => Some("codex"),
             RuntimeKind::Opencode => Some("opencode"),
-            RuntimeKind::Native | RuntimeKind::Acp | RuntimeKind::Terminal => None,
+            RuntimeKind::Acp => Some("acp"),
+            RuntimeKind::Native | RuntimeKind::Terminal => None,
         }
     }
 
@@ -71,6 +72,11 @@ impl HarnessTarget {
                 "approval_policy": "on-request",
                 "sandbox": "workspace-write",
             }),
+            "acp" => json!({
+                "turn_id": turn_id.to_string(),
+                "cwd": cwd,
+                "text": text,
+            }),
             _ => json!({
                 "turn_id": turn_id.to_string(),
                 "cwd": cwd,
@@ -79,17 +85,19 @@ impl HarnessTarget {
                 "permission": {"bash": "ask"},
             }),
         };
-        if !images.is_empty() {
+        if self.harness != "acp" && !images.is_empty() {
             payload["images"] = json!(images);
         }
-        if let Some(model) = &self.model {
-            payload["model"] = match (self.harness, model.split_once('/')) {
-                ("opencode", Some((provider, model))) => {
-                    json!({"providerID": provider, "modelID": model})
-                }
-                ("opencode", None) => return payload,
-                _ => json!(model),
-            };
+        if self.harness != "acp" {
+            if let Some(model) = &self.model {
+                payload["model"] = match (self.harness, model.split_once('/')) {
+                    ("opencode", Some((provider, model))) => {
+                        json!({"providerID": provider, "modelID": model})
+                    }
+                    ("opencode", None) => return payload,
+                    _ => json!(model),
+                };
+            }
         }
         payload
     }
@@ -321,6 +329,11 @@ fn approval_request(
         "patch" => ApprovalKind::Patch {
             changes: serde_json::from_value(body["changes"].clone()).unwrap_or_default(),
             grant_root: text("grantRoot"),
+        },
+        "tool" if target.harness == "acp" => ApprovalKind::McpTool {
+            server: "acp".to_owned(),
+            tool: "permission".to_owned(),
+            args: json!({"options": params["options"]}),
         },
         "tool" => ApprovalKind::McpTool {
             server: text("server")?,

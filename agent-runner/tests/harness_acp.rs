@@ -151,6 +151,67 @@ done
     let _ = process.wait().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_maps_server_permission_decisions_to_available_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.jsonl");
+    let script = format!(
+        "LOG='{}'\n{}",
+        log.display(),
+        r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+    *'"method":"session/new"'*) echo '{"id":2,"result":{"sessionId":"session-1"}}' ;;
+    *'"method":"session/prompt"'*)
+      echo '{"id":77,"method":"session/request_permission","params":{"options":[{"optionId":"reject","kind":"reject_once"},{"optionId":"allow","kind":"allow_once"}]}}'
+      while IFS= read -r reply; do
+        printf '%s\n' "$reply" >> "$LOG"
+        case "$reply" in
+          *'"id":77'*) echo '{"id":3,"result":{"stopReason":"cancelled"}}'; exit 0 ;;
+        esac
+      done
+      ;;
+  esac
+done
+"#
+    );
+    let program = dir.path().join("fake-acp-decision");
+    std::fs::write(&program, format!("#!/bin/sh\n{script}")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut process = AcpProcess::spawn(
+        program.to_str().unwrap(),
+        "turn-decision".into(),
+        "/tmp".into(),
+        "hello".into(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if process.recv().await.unwrap().body["type"] == "approval_requested" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("permission request timed out");
+    process
+        .answer("77".into(), json!({"decision":"accept"}))
+        .await
+        .unwrap();
+    let _ = process.wait().await.unwrap();
+    let requests: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let permission = requests.iter().find(|request| request["id"] == 77).unwrap();
+    assert_eq!(permission["result"]["outcome"]["optionId"], "allow");
+}
+
 #[test]
 fn builders_match_acp_shapes() {
     let init = initialize_request();
