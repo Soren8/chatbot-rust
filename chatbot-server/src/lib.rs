@@ -13,10 +13,11 @@ use tokio::net::TcpListener;
 use tower_http::services::ServeDir;
 use tracing::{error, info};
 
-mod background;
 mod agent_connections;
-pub mod threads;
 pub mod agent_search;
+mod background;
+mod github_connections;
+pub mod threads;
 pub use background::{
     spawn_session_purge_task_with_identity, spawn_session_purge_task_with_services,
 };
@@ -28,23 +29,23 @@ pub mod enc_key_cookies;
 pub mod generation_deps;
 pub mod generations;
 mod health;
-pub mod http_error;
-pub mod identity;
-pub mod idempotency;
-pub mod services;
-pub mod set_privacy_coordinator;
 mod home;
+pub mod http_error;
+pub mod idempotency;
+pub mod identity;
 mod login;
 mod logout;
 mod memory;
-mod preferences;
 pub mod policy;
+mod preferences;
 mod providers;
 mod rate_limit_middleware;
 mod regenerate;
 pub mod request_context;
 mod reset_chat;
 mod search;
+pub mod services;
+pub mod set_privacy_coordinator;
 mod sets;
 mod signup;
 pub mod stt;
@@ -105,10 +106,20 @@ pub fn compose_services(
     Ok(services::AppServices::with_owned_stores(identity)
         .with_chat_service(chat)
         .with_account_service(accounts.clone())
-        .with_connection_service(chatbot_core::agent_connections::ConnectionService::open(
-            &app_config.host_data_dir,
-            accounts,
-        ).map_err(|err| anyhow::anyhow!("Unable to open connection storage: {err}"))?)
+        .with_connection_service(
+            chatbot_core::agent_connections::ConnectionService::open(
+                &app_config.host_data_dir,
+                accounts.clone(),
+            )
+            .map_err(|err| anyhow::anyhow!("Unable to open connection storage: {err}"))?,
+        )
+        .with_github_connection_service(
+            chatbot_core::github_connections::GithubConnectionService::open(
+                &app_config.host_data_dir,
+                accounts.clone(),
+            )
+            .map_err(|err| anyhow::anyhow!("Unable to open GitHub connection storage: {err}"))?,
+        )
         .with_thread_hub(Arc::new(threads::hub::ThreadHub::new(Arc::new(
             chatbot_core::agent_log::AgentLog::open(&app_config.host_data_dir)
                 .map_err(|err| anyhow::anyhow!("Unable to open agent thread storage: {err}"))?,
@@ -137,10 +148,7 @@ async fn set_cross_origin_isolation_headers(
 /// built without such a log (direct Response builders, future handlers).
 /// Mounted as the outermost layer so it observes the final status of every
 /// route, including nested services.
-async fn log_server_error_responses(
-    request: axum::extract::Request<Body>,
-    next: Next,
-) -> Response {
+async fn log_server_error_responses(request: axum::extract::Request<Body>, next: Next) -> Response {
     let method = request.method().clone();
     let path = sanitize_log_path(request.uri().path());
     let response = next.run(request).await;
@@ -174,14 +182,26 @@ mod log_path_tests {
     #[test]
     fn ordinary_paths_remain_unchanged() {
         assert_eq!(sanitize_log_path("/health"), "/health");
-        assert_eq!(sanitize_log_path("/history_image/abc/1/2/3"), "/history_image/abc/1/2/3");
-        assert_eq!(sanitize_log_path("/tts_streaming/visible"), "/tts_streaming/visible");
+        assert_eq!(
+            sanitize_log_path("/history_image/abc/1/2/3"),
+            "/history_image/abc/1/2/3"
+        );
+        assert_eq!(
+            sanitize_log_path("/tts_streaming/visible"),
+            "/tts_streaming/visible"
+        );
     }
 
     #[test]
     fn tts_bearer_token_is_redacted() {
-        assert_eq!(sanitize_log_path("/tts_stream/SECRET_TOKEN_4729"), "/tts_stream/[REDACTED]");
-        assert_eq!(sanitize_log_path("/tts_stream/SECRET_TOKEN_4729/extra"), "/tts_stream/[REDACTED]/extra");
+        assert_eq!(
+            sanitize_log_path("/tts_stream/SECRET_TOKEN_4729"),
+            "/tts_stream/[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_log_path("/tts_stream/SECRET_TOKEN_4729/extra"),
+            "/tts_stream/[REDACTED]/extra"
+        );
     }
 }
 
@@ -201,7 +221,9 @@ async fn set_static_cache_control_headers(
 ) -> Response {
     let is_static = request.uri().path().starts_with("/static");
     let mut response = next.run(request).await;
-    if is_static && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED) {
+    if is_static
+        && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED)
+    {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-cache, must-revalidate"),
@@ -242,7 +264,10 @@ fn is_plain_http_request(request: &axum::extract::Request<Body>) -> bool {
 
     let headers = request.headers();
 
-    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
         if proto
             .split(',')
             .next()
@@ -330,10 +355,7 @@ pub fn build_router_with_identity(
     static_root: PathBuf,
     identity: identity::RequestIdentity,
 ) -> Router {
-    build_router_with_services(
-        static_root,
-        services::AppServices::with_identity(identity),
-    )
+    build_router_with_services(static_root, services::AppServices::with_identity(identity))
 }
 
 /// Router with fully owned services: the given identity plus its TTS pending
@@ -351,10 +373,7 @@ pub fn build_router_with_identity(
 /// account service the user/remember dimension stays process-global. Live
 /// config (providers, CSRF, TTS, rate limits, cookie secure/max-age) stays
 /// global.
-pub fn build_router_with_services(
-    static_root: PathBuf,
-    services: services::AppServices,
-) -> Router {
+pub fn build_router_with_services(static_root: PathBuf, services: services::AppServices) -> Router {
     let rate_limited = Router::new()
         .route(
             "/signup",
@@ -364,14 +383,8 @@ pub fn build_router_with_services(
             "/login",
             get(login::handle_login_get).post(login::handle_login_post),
         )
-        .route(
-            "/login/remember",
-            post(login::handle_login_remember_post),
-        )
-        .route(
-            "/login/forget",
-            post(login::handle_login_forget_post),
-        )
+        .route("/login/remember", post(login::handle_login_remember_post))
+        .route("/login/forget", post(login::handle_login_forget_post))
         .route("/chat", post(chat::handle_chat))
         .route("/tts", post(tts::handle_tts))
         .route(
@@ -380,8 +393,9 @@ pub fn build_router_with_services(
         )
         .route(
             "/stt",
-            post(stt::handle_stt)
-                .layer(DefaultBodyLimit::max(stt::MAX_AUDIO_BYTES + 2 * 1024 * 1024)),
+            post(stt::handle_stt).layer(DefaultBodyLimit::max(
+                stt::MAX_AUDIO_BYTES + 2 * 1024 * 1024,
+            )),
         )
         .route("/client_logs", post(client_logs::handle_client_logs))
         .route("/regenerate", post(regenerate::handle_regenerate))
@@ -401,17 +415,52 @@ pub fn build_router_with_services(
         .route("/logout", get(logout::handle_logout))
         .route("/reset_chat", post(reset_chat::handle_reset_chat))
         .route("/get_sets", get(sets::handle_get_sets))
-        .route("/agent_connections", get(agent_connections::list).post(agent_connections::create))
-        .route("/agent_connections/{id}", axum::routing::patch(agent_connections::update).delete(agent_connections::delete))
-        .route("/agent_connections/{id}/check", post(agent_connections::check))
+        .route(
+            "/agent_connections",
+            get(agent_connections::list).post(agent_connections::create),
+        )
+        .route(
+            "/agent_connections/{id}",
+            axum::routing::patch(agent_connections::update).delete(agent_connections::delete),
+        )
+        .route(
+            "/agent_connections/{id}/check",
+            post(agent_connections::check),
+        )
+        .route(
+            "/github_connections",
+            get(github_connections::list).post(github_connections::create),
+        )
+        .route(
+            "/github_connections/{id}",
+            axum::routing::patch(github_connections::update).delete(github_connections::delete),
+        )
+        .route(
+            "/github_connections/{id}/check",
+            post(github_connections::check),
+        )
         .route("/threads", get(threads::list).post(threads::create))
         .route("/requests", get(threads::pending_requests))
-        .route("/threads/{id}", get(threads::get).patch(threads::patch).delete(threads::delete))
+        .route(
+            "/threads/{id}",
+            get(threads::get)
+                .patch(threads::patch)
+                .delete(threads::delete),
+        )
         .route("/threads/{id}/events", get(threads::events))
-        .route("/threads/{id}/user_input/{request_id}", post(threads::answer_user_input))
+        .route(
+            "/threads/{id}/user_input/{request_id}",
+            post(threads::answer_user_input),
+        )
         .route("/threads/{id}/turns", post(threads::start_turn))
-        .route("/threads/{id}/turns/{turn_id}/steer", post(threads::steer_turn))
-        .route("/threads/{id}/turns/{turn_id}/interrupt", post(threads::interrupt_turn))
+        .route(
+            "/threads/{id}/turns/{turn_id}/steer",
+            post(threads::steer_turn),
+        )
+        .route(
+            "/threads/{id}/turns/{turn_id}/interrupt",
+            post(threads::interrupt_turn),
+        )
         .route("/threads/{id}/compact", post(threads::compact_thread))
         .route("/create_set", post(sets::handle_create_set))
         .route("/fork_set", post(sets::handle_fork_set))

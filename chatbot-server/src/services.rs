@@ -38,10 +38,11 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::Extensions;
 
+use crate::threads::hub::ThreadHub;
 use chatbot_core::account_service::AccountService;
 use chatbot_core::agent_connections::ConnectionService;
-use crate::threads::hub::ThreadHub;
 use chatbot_core::config_source::ConfigSource;
+use chatbot_core::github_connections::GithubConnectionService;
 use chatbot_core::rate_limit::{self, RateLimitExceeded, RateLimiter};
 use chatbot_core::session::ChatService;
 
@@ -75,6 +76,9 @@ pub struct AppServices {
     chat: ChatService,
     accounts: AccountService,
     connections: Option<ConnectionService>,
+    github_connections: Option<GithubConnectionService>,
+    github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
+    github_api_base: String,
     thread_hub: Option<Arc<ThreadHub>>,
     connection_operations: Option<Arc<crate::agent_connections::ConnectionOperations>>,
     generation: GenerationDeps,
@@ -98,6 +102,9 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            github_connections: None,
+            github_http: None,
+            github_api_base: "https://api.github.com".into(),
             thread_hub: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
@@ -126,6 +133,9 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            github_connections: None,
+            github_http: None,
+            github_api_base: "https://api.github.com".into(),
             thread_hub: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
@@ -159,6 +169,9 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            github_connections: None,
+            github_http: None,
+            github_api_base: "https://api.github.com".into(),
             thread_hub: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
@@ -214,23 +227,61 @@ impl AppServices {
     /// have no connection store until explicitly configured.
     pub fn with_connection_service(mut self, connections: ConnectionService) -> Self {
         self.connections = Some(connections);
-        self.connection_operations = Some(Arc::new(crate::agent_connections::ConnectionOperations::default()));
+        self.connection_operations = Some(Arc::new(
+            crate::agent_connections::ConnectionOperations::default(),
+        ));
         self
     }
 
-    pub(crate) fn connection_operations(&self) -> Option<&crate::agent_connections::ConnectionOperations> {
+    pub(crate) fn connection_operations(
+        &self,
+    ) -> Option<&crate::agent_connections::ConnectionOperations> {
         self.connection_operations.as_deref()
     }
 
-    pub fn with_connection_receipt_clock(mut self, clock: Arc<dyn chatbot_core::operation_receipt::ReceiptClock>) -> Self {
+    pub fn with_connection_receipt_clock(
+        mut self,
+        clock: Arc<dyn chatbot_core::operation_receipt::ReceiptClock>,
+    ) -> Self {
         if let Some(operations) = self.connection_operations.as_mut() {
-            Arc::get_mut(operations).expect("configure before cloning services").clock = clock;
+            Arc::get_mut(operations)
+                .expect("configure before cloning services")
+                .clock = clock;
         }
         self
     }
 
     pub(crate) fn connections(&self) -> Option<&ConnectionService> {
         self.connections.as_ref()
+    }
+
+    pub fn with_github_connection_service(mut self, connections: GithubConnectionService) -> Self {
+        self.github_connections = Some(connections);
+        self
+    }
+
+    pub(crate) fn github_connections(&self) -> Option<&GithubConnectionService> {
+        self.github_connections.as_ref()
+    }
+
+    pub fn with_github_http(
+        mut self,
+        http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
+        api_base: String,
+    ) -> Self {
+        self.github_http = http;
+        self.github_api_base = api_base;
+        self
+    }
+
+    pub(crate) fn github_http(&self) -> Arc<dyn chatbot_core::github::GithubHttp + Send + Sync> {
+        self.github_http
+            .clone()
+            .unwrap_or_else(|| Arc::new(chatbot_core::github::ReqwestGithubHttp::default()))
+    }
+
+    pub(crate) fn github_api_base(&self) -> &str {
+        &self.github_api_base
     }
 
     /// Back this router with explicit generation dependencies. Consumes and
@@ -328,7 +379,9 @@ impl AppServices {
     }
 
     pub fn with_generation_timing(mut self, timing: crate::generations::GenerationTiming) -> Self {
-        Arc::get_mut(&mut self.generations).expect("configure before cloning services").timing = timing;
+        Arc::get_mut(&mut self.generations)
+            .expect("configure before cloning services")
+            .timing = timing;
         self
     }
 
