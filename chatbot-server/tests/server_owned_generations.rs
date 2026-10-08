@@ -626,6 +626,7 @@ async fn legacy_search_fallback_rejection_does_not_persist_inline_prompt() {
         search: false,
         xai_search: false,
         xai_zdr: false,
+        agent: Default::default(),
     };
     let mut search = SearchProvidersConfig::default();
     search.brave.privacy_level = PrivacyLevel::Standard;

@@ -94,33 +94,70 @@ impl LoadedThread {
         body: EventBody,
         now_ms: u64,
     ) -> Result<ThreadEvent, LogError> {
+        self.emit_many(log, turn_id, origin, vec![body], now_ms)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(LogError::InvalidInput)
+    }
+
+    pub async fn emit_many(
+        &self,
+        log: Arc<AgentLog>,
+        turn_id: Option<TurnId>,
+        origin: EventOrigin,
+        bodies: Vec<EventBody>,
+        now_ms: u64,
+    ) -> Result<Vec<ThreadEvent>, LogError> {
+        if bodies.is_empty() {
+            return Ok(Vec::new());
+        }
         let _guard = self.append.lock().await;
-        let record =
-            agent_thread::encode(turn_id, now_ms, origin.clone(), body.clone()).map_err(|err| {
-                match err {
-                    agent_thread::CodecError::NotPersisted => LogError::InvalidInput,
-                    _ => LogError::Corrupt,
-                }
-            })?;
-        let durability = agent_thread::durability(&body);
+        let records = bodies
+            .iter()
+            .map(|body| {
+                agent_thread::encode(turn_id, now_ms, origin.clone(), body.clone()).map_err(|err| {
+                    match err {
+                        agent_thread::CodecError::NotPersisted => LogError::InvalidInput,
+                        _ => LogError::Corrupt,
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let durability = bodies
+            .iter()
+            .map(agent_thread::durability)
+            .max_by_key(|durability| match durability {
+                chatbot_core::agent_log::Durability::Deferred => 0,
+                chatbot_core::agent_log::Durability::Immediate => 1,
+            })
+            .unwrap_or(chatbot_core::agent_log::Durability::Deferred);
         let owner = self.owner.clone();
         let id = self.id;
         let key = self.run_key.clone();
-        let seq = tokio::task::spawn_blocking(move || {
-            log.append(&owner, id, &key, &[record], durability, now_ms)
+        let count = records.len() as u64;
+        let last_seq = tokio::task::spawn_blocking(move || {
+            log.append(&owner, id, &key, &records, durability, now_ms)
         })
         .await
         .map_err(|e| LogError::Storage(e.to_string()))??;
-        let event = ThreadEvent {
-            seq,
-            thread_id: self.id,
-            turn_id,
-            ts_ms: now_ms,
-            origin,
-            body,
-        };
-        let _ = self.events.send(Arc::new(event.clone()));
-        Ok(event)
+        let first_seq = last_seq + 1 - count;
+        let events = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(index, body)| ThreadEvent {
+                seq: first_seq + index as u64,
+                thread_id: self.id,
+                turn_id,
+                ts_ms: now_ms,
+                origin: origin.clone(),
+                body,
+            })
+            .collect::<Vec<_>>();
+        for event in &events {
+            let _ = self.events.send(Arc::new(event.clone()));
+        }
+        Ok(events)
     }
 }
 
@@ -131,6 +168,41 @@ mod tests {
         agent_log::{NewThread, RuntimeKind},
         config::PrivacyLevel,
     };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batched_emits_are_sequenced_and_broadcast_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(AgentLog::open(dir.path()).unwrap());
+        let key = EncryptionKey::from_header_value("hub-batch-key").unwrap();
+        let (index, _) = log
+            .create_thread(
+                NewThread {
+                    owner: "alice".into(),
+                    conversation_id: None,
+                    runtime: RuntimeKind::Native,
+                    privacy: PrivacyLevel::Private,
+                    custody: chatbot_core::agent_log::CustodyMode::Attended,
+                },
+                &key,
+                1,
+            )
+            .unwrap();
+        let loaded = ThreadHub::new(log.clone()).load("alice", index.id, &key).await.unwrap();
+        let mut receiver = loaded.events.subscribe();
+        let events = loaded.emit_many(
+            log,
+            None,
+            EventOrigin::Control,
+            vec![
+                EventBody::Warning { message: "one".into() },
+                EventBody::Warning { message: "two".into() },
+            ],
+            2,
+        ).await.unwrap();
+        assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(receiver.recv().await.unwrap().body, events[0].body);
+        assert_eq!(receiver.recv().await.unwrap().body, events[1].body);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_emits_are_sequenced_and_broadcast_in_order() {

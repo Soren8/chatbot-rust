@@ -245,6 +245,7 @@ mod tests {
             search: true,
             xai_search: false,
             xai_zdr: false,
+            agent: Default::default(),
         }
     }
 

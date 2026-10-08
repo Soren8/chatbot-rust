@@ -78,6 +78,7 @@ fn provider_with_chunks(chunks: Option<Vec<&str>>) -> ProviderConfig {
         search: false,
         xai_search: true,
         xai_zdr: false,
+        agent: Default::default(),
     }
 }
 

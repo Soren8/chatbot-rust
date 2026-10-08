@@ -462,12 +462,14 @@ pub async fn events(request: Request<Body>) -> Result<Response<Body>, HttpError>
             )
         })?;
         next = next.max(event.seq);
-        initial.push(serde_json::to_string(&event).map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "thread_storage_unavailable",
-            )
-        })?);
+        if event.body.is_client_visible() {
+            initial.push(serde_json::to_string(&event).map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "thread_storage_unavailable",
+                )
+            })?);
+        }
     }
     let log = hub.log();
     let owner = verified.username().to_owned();
@@ -483,8 +485,10 @@ pub async fn events(request: Request<Body>) -> Result<Response<Body>, HttpError>
                 event = receiver.recv() => match event {
                     Ok(event) if event.seq > next => {
                         next = event.seq;
-                        if let Ok(line) = serde_json::to_string(&*event) {
-                            yield Ok(format!("{line}\n"));
+                        if event.body.is_client_visible() {
+                            if let Ok(line) = serde_json::to_string(&*event) {
+                                yield Ok(format!("{line}\n"));
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -500,8 +504,10 @@ pub async fn events(request: Request<Body>) -> Result<Response<Body>, HttpError>
                             let Ok(event) = agent_thread::decode(id, &record) else { break };
                             if event.seq > next {
                                 next = event.seq;
-                                if let Ok(line) = serde_json::to_string(&event) {
-                                    yield Ok(format!("{line}\n"));
+                                if event.body.is_client_visible() {
+                                    if let Ok(line) = serde_json::to_string(&event) {
+                                        yield Ok(format!("{line}\n"));
+                                    }
                                 }
                             }
                         }

@@ -53,6 +53,19 @@ impl<'de> Deserialize<'de> for EventOrigin {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryRecord {
+    pub item: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceReason {
+    Compaction,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventBody {
     ThreadStarted {
@@ -146,6 +159,13 @@ pub enum EventBody {
         from_seq: u64,
         to_seq: u64,
     },
+    HistoryAppend {
+        items: Vec<HistoryRecord>,
+    },
+    HistoryReplace {
+        items: Vec<HistoryRecord>,
+        reason: ReplaceReason,
+    },
     Heartbeat,
 }
 
@@ -153,6 +173,10 @@ impl EventBody {
     pub fn is_persisted(&self) -> bool {
         !matches!(self, Self::Heartbeat)
     }
+    pub fn is_client_visible(&self) -> bool {
+        !matches!(self, Self::HistoryAppend { .. } | Self::HistoryReplace { .. })
+    }
+
     pub fn is_lifecycle(&self) -> bool {
         matches!(
             self,

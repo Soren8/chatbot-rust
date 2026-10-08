@@ -30,6 +30,7 @@ fn test_provider(context_size: Option<u32>) -> ProviderConfig {
         search: false,
         xai_search: true,
         xai_zdr: false,
+        agent: Default::default(),
     }
 }
 

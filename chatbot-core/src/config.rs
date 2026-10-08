@@ -156,6 +156,20 @@ pub struct ProviderConfig {
     /// `x-zero-data-retention` response header. Ignored for non-XAI providers.
     #[serde(default)]
     pub xai_zdr: bool,
+    #[serde(default)]
+    pub agent: AgentProviderConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AgentProviderConfig {
+    pub wire_api: Option<String>,
+    pub supports_parallel_tool_calls: bool,
+    pub supports_reasoning_items: bool,
+    pub supports_custom_tools: bool,
+    pub context_window: Option<u64>,
+    pub auto_compact_token_limit: Option<u64>,
+    pub max_output_tokens: Option<u32>,
 }
 
 /// Privacy classification of search services, independent of model selection.
@@ -936,6 +950,7 @@ pub fn fallback_provider() -> ProviderConfig {
         search: false,
         xai_search: true,
         xai_zdr: false,
+        agent: Default::default(),
     }
 }
 
@@ -1131,6 +1146,32 @@ mod tests {
         let provider_type = app_config().default_provider().provider_type.clone();
         assert_eq!(provider_type, "openai");
         reset();
+    }
+
+    #[test]
+    fn parses_provider_agent_settings_and_defaults() {
+        let _lock = test_lock();
+        let configured: ProviderConfig = serde_yaml::from_str(
+            "provider_name: p\ntype: openai\nmodel_name: m\nagent:\n  wire_api: responses\n  supports_parallel_tool_calls: true\n  supports_reasoning_items: true\n  supports_custom_tools: true\n  context_window: 120000\n  auto_compact_token_limit: 90000\n  max_output_tokens: 4096\n",
+        ).unwrap();
+        assert_eq!(configured.agent.wire_api.as_deref(), Some("responses"));
+        assert!(configured.agent.supports_parallel_tool_calls);
+        assert!(configured.agent.supports_reasoning_items);
+        assert!(configured.agent.supports_custom_tools);
+        assert_eq!(configured.agent.context_window, Some(120000));
+        assert_eq!(configured.agent.auto_compact_token_limit, Some(90000));
+        assert_eq!(configured.agent.max_output_tokens, Some(4096));
+
+        let defaults: ProviderConfig = serde_yaml::from_str(
+            "provider_name: p\ntype: openai\nmodel_name: m\n",
+        ).unwrap();
+        assert!(defaults.agent.wire_api.is_none());
+        assert!(!defaults.agent.supports_parallel_tool_calls);
+        assert!(!defaults.agent.supports_reasoning_items);
+        assert!(!defaults.agent.supports_custom_tools);
+        assert!(defaults.agent.context_window.is_none());
+        assert!(defaults.agent.auto_compact_token_limit.is_none());
+        assert!(defaults.agent.max_output_tokens.is_none());
     }
 
     #[test]

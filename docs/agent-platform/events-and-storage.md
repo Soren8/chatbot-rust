@@ -111,6 +111,11 @@ recorded in the same log as `HistoryAppend` / `HistoryReplace` records. UI
 items are not reconstructed from model history or vice versa. Harness adapters
 do not produce model history; their harness owns it.
 
+Each persisted history record stores the provider's item payload and an optional
+provider identifier. History events still consume the thread's sequence numbers
+and are omitted from client event streams; clients advance their replay cursor
+across those hidden records.
+
 ## 2. Event envelope
 
 ```rust

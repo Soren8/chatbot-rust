@@ -102,6 +102,7 @@ fn test_provider_with_chunks(name: &str, chunks: &[&str]) -> ProviderConfig {
         search: false,
         xai_search: true,
         xai_zdr: false,
+        agent: Default::default(),
     }
 }
 
@@ -327,6 +328,7 @@ fn mock_openai_provider(base_url: &str) -> ProviderConfig {
         search: false,
         xai_search: true,
         xai_zdr: false,
+        agent: Default::default(),
     }
 }
 
@@ -348,6 +350,7 @@ fn mock_xai_provider(base_url: &str) -> ProviderConfig {
         search: false,
         xai_search: true,
         xai_zdr: false,
+        agent: Default::default(),
     }
 }
 

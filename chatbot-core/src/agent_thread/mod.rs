@@ -6,7 +6,10 @@ mod items;
 mod model;
 
 pub use codec::{decode, durability, encode, CodecError, KIND_EVENT};
-pub use events::{EventBody, EventOrigin, OutputStream, RateLimitSnapshot, ThreadEvent};
+pub use events::{
+    EventBody, EventOrigin, HistoryRecord, OutputStream, RateLimitSnapshot, ReplaceReason,
+    ThreadEvent,
+};
 pub use items::*;
 pub use model::{
     ItemId, ThreadSettings, ThreadSummary, TokenUsage, TurnError, TurnStatus, TurnSummary,

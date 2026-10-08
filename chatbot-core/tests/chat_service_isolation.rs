@@ -49,6 +49,7 @@ fn test_provider() -> ProviderConfig {
         search: false,
         xai_search: true,
         xai_zdr: false,
+        agent: Default::default(),
     }
 }
 

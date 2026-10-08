@@ -3150,6 +3150,7 @@ mod tests {
             search: false,
             xai_search: true,
             xai_zdr: false,
+            agent: Default::default(),
         };
 
         let request = RegenerateRequestData {
@@ -3226,6 +3227,7 @@ mod tests {
             search: false,
             xai_search: true,
             xai_zdr: false,
+            agent: Default::default(),
         };
         let request = RegenerateRequestData {
             set_id: None,
@@ -3283,6 +3285,7 @@ mod tests {
             search: false,
             xai_search: true,
             xai_zdr: false,
+            agent: Default::default(),
         }
     }
 

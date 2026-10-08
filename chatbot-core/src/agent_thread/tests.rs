@@ -327,6 +327,19 @@ fn event_variants() -> Vec<EventBody> {
             from_seq: 1,
             to_seq: 2,
         },
+        EventBody::HistoryAppend {
+            items: vec![HistoryRecord {
+                item: json!({"role": "user", "content": "hello"}),
+                provider: Some("openai".into()),
+            }],
+        },
+        EventBody::HistoryReplace {
+            items: vec![HistoryRecord {
+                item: json!({"role": "assistant", "content": "hi"}),
+                provider: None,
+            }],
+            reason: ReplaceReason::Compaction,
+        },
         EventBody::Heartbeat,
     ]
 }

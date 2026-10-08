@@ -717,6 +717,7 @@ mod tests {
             search: false,
             xai_search: true,
             xai_zdr: false,
+            agent: Default::default(),
         })
         .expect("test provider")
     }
@@ -939,6 +940,7 @@ mod tests {
             search: false,
             xai_search: true,
             xai_zdr: false,
+            agent: Default::default(),
         })
         .expect("provider");
 
@@ -986,6 +988,7 @@ mod tests {
             search: false,
             xai_search: true,
             xai_zdr: false,
+            agent: Default::default(),
         })
         .expect("provider");
         assert_eq!(provider.rate_limit_retries, 5);
@@ -1011,6 +1014,7 @@ mod tests {
             search: false,
             xai_search: true,
             xai_zdr: false,
+            agent: Default::default(),
         })
         .expect("retry test provider")
     }

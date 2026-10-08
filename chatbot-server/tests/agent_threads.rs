@@ -46,6 +46,7 @@ struct Setup {
     _workspace: common::TestWorkspace,
     app: Router,
     identity: Arc<HttpSessionStore>,
+    hub: Arc<ThreadHub>,
 }
 
 impl Setup {
@@ -82,18 +83,20 @@ external_connections:
             accounts.clone(),
         );
         let log = Arc::new(AgentLog::open(workspace.path()).unwrap());
+        let hub = Arc::new(ThreadHub::new(log));
         let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
             identity.clone(),
             true,
         ))
         .with_chat_service(chat)
         .with_account_service(accounts)
-        .with_thread_hub(Arc::new(ThreadHub::new(log)));
+        .with_thread_hub(hub.clone());
         let app = build_router_with_services(resolve_static_root(), services);
         Self {
             _workspace: workspace,
             app,
             identity,
+            hub,
         }
     }
 
@@ -185,6 +188,66 @@ external_connections:
 
 fn thread_path(result: &Value) -> String {
     format!("/threads/{}", result["thread"]["id"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn history_events_are_filtered_but_advance_live_and_replay_cursors() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let created = setup.create(&alice, "History", "model-a").await;
+    let path = thread_path(&created);
+    let id: chatbot_core::agent_log::ThreadId =
+        serde_json::from_value(created["thread"]["id"].clone()).unwrap();
+    let loaded = setup.hub.load(ALICE, id, &chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap()).await.unwrap();
+    let mut live = loaded.events.subscribe();
+    let events = loaded.emit_many(
+        setup.hub.log(),
+        None,
+        chatbot_core::agent_thread::EventOrigin::Control,
+        vec![
+            chatbot_core::agent_thread::EventBody::HistoryAppend { items: vec![] },
+            chatbot_core::agent_thread::EventBody::Warning { message: "visible".into() },
+        ],
+        10,
+    ).await.unwrap();
+    assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(live.recv().await.unwrap().seq, 2);
+    assert_eq!(live.recv().await.unwrap().seq, 3);
+
+    let response = setup.app.clone().oneshot(
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("{path}/events?after_seq=0"))
+            .header(header::COOKIE, &alice.cookie)
+            .header("X-Enc-Key", &alice.key)
+            .body(Body::empty())
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let mut pending = Vec::new();
+    let first: Value = serde_json::from_str(&next_line(&mut stream, &mut pending).await).unwrap();
+    let second: Value = serde_json::from_str(&next_line(&mut stream, &mut pending).await).unwrap();
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["body"]["type"], "thread_started");
+    assert_eq!(second["seq"], 3);
+    assert_eq!(second["body"]["type"], "warning");
+    drop(stream);
+
+    let response = setup.app.clone().oneshot(
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("{path}/events?after_seq=2"))
+            .header(header::COOKIE, &alice.cookie)
+            .header("X-Enc-Key", &alice.key)
+            .body(Body::empty())
+            .unwrap(),
+    ).await.unwrap();
+    let mut stream = response.into_body().into_data_stream();
+    let replayed: Value = serde_json::from_str(&next_line(&mut stream, &mut Vec::new()).await).unwrap();
+    assert_eq!(replayed["seq"], 3);
+    assert_eq!(replayed["body"]["type"], "warning");
 }
 
 #[tokio::test]

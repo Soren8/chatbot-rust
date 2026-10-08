@@ -397,6 +397,7 @@ mod tests {
                 search: false,
                 xai_search: true,
                 xai_zdr: false,
+            agent: Default::default(),
             },
             test_chunks: None,
             send_thoughts: false,

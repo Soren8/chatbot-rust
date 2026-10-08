@@ -60,7 +60,7 @@ async fn fixture(kind: &'static str) -> Fixture {
         provider_type: kind.into(), tier: None, model_name: "vision".into(), context_size: Some(32768),
         base_url: base, api_key: None, allowed_providers: Vec::new(), request_timeout: Some(5.0),
         rate_limit_retries: Some(0), rate_limit_max_wait_secs: None, test_chunks: None,
-        search: false, xai_search: false, xai_zdr: false,
+        search: false, xai_search: false, xai_zdr: false, agent: Default::default(),
     };
     let config = ConfigSource::new(true, 3600, "system".into(), "http://127.0.0.1:1".into())
         .with_destination_policy(DestinationPolicy::from_providers(
