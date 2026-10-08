@@ -100,6 +100,7 @@ struct Setup {
 /// Records its arguments and working directory, then answers like
 /// `claude -p --output-format stream-json`. Prompts containing "slow" hang;
 /// prompts containing "crash" exit before the session starts; prompts
+/// containing "killed" die mid-turn after the session started; prompts
 /// containing "permission" wait for a `release` file before answering.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 d=$(dirname "$0")
@@ -111,6 +112,10 @@ read -r line
 case "$line" in
   *slow*) exec sleep 30;;
   *crash*) exit 1;;
+  *killed*)
+    printf '%s\n' '{"type":"system","subtype":"init","model":"claude-test"}'
+    printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"working"}]}}'
+    kill -9 $$;;
   *permission*) while [ ! -f "$d/release" ]; do sleep 0.05; done;;
 esac
 printf '%s\n' '{"type":"system","subtype":"init","model":"claude-test"}'
@@ -134,6 +139,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
     *'thread/start'*) echo '{"id":2,"result":{"thread":{"id":"cx-thread"}}}' ;;
+    *'thread/resume'*) echo '{"id":2,"result":{"thread":{"id":"cx-thread"}}}' ;;
     *'turn/start'*items*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
@@ -159,6 +165,10 @@ while IFS= read -r line; do
     *'"id":8'*)
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"fileChange","id":"p1","status":"completed","changes":[{"path":"README.md","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]}}}'
       echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
+    *'turn/start'*killed*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
+      kill -9 $$ ;;
     *'turn/start'*describe*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
@@ -855,6 +865,62 @@ async fn claude_sessions_that_never_started_are_not_resumed() {
         .collect::<Vec<_>>();
     assert_eq!(argv.len(), 2, "{calls}");
     assert!(argv[1].contains(&format!("--session-id {id}")), "{calls}");
+}
+
+#[tokio::test]
+async fn a_harness_killed_mid_turn_fails_the_turn_and_is_resumed_next() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "claude", "non_private").await;
+    let mut events = setup.events(id).await;
+
+    setup.start(&alice, &path, "killed").await;
+    let seen = turn_events(&mut events).await;
+    assert_eq!(
+        completed(&seen).status,
+        TurnStatus::Failed(chatbot_core::agent_thread::TurnError::RunnerUnavailable)
+    );
+    assert!(seen
+        .iter()
+        .any(|event| matches!(event.body, EventBody::HarnessSession { .. })));
+
+    setup.start(&alice, &path, "again").await;
+    let turn = completed(&turn_events(&mut events).await);
+    assert_eq!(turn.status, TurnStatus::Completed);
+    let calls = setup.calls();
+    let argv = calls
+        .lines()
+        .filter(|line| line.starts_with("argv "))
+        .collect::<Vec<_>>();
+    assert_eq!(argv.len(), 2, "{calls}");
+    assert!(argv[1].contains(&format!("--resume {id}")), "{calls}");
+}
+
+#[tokio::test]
+async fn a_codex_app_server_killed_mid_turn_is_resumed_next() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+
+    setup.start(&alice, &path, "killed").await;
+    let seen = turn_events(&mut events).await;
+    assert_eq!(
+        completed(&seen).status,
+        TurnStatus::Failed(chatbot_core::agent_thread::TurnError::RunnerUnavailable)
+    );
+
+    setup.start(&alice, &path, "describe").await;
+    let turn = completed(&turn_events(&mut events).await);
+    assert_eq!(turn.status, TurnStatus::Completed);
+    let resume = setup
+        .codex_calls()
+        .into_iter()
+        .find(|line| line["method"] == "thread/resume")
+        .expect("second turn resumes the Codex thread");
+    assert_eq!(resume["params"]["threadId"], "cx-thread");
 }
 
 #[tokio::test]
