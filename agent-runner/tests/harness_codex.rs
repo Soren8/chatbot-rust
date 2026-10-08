@@ -212,10 +212,16 @@ async fn unsupported_server_request_gets_jsonrpc_error() {
         .await
         .unwrap();
     next_of_type(&mut process, "turn_started").await;
-    let reply = logged(&log)
-        .into_iter()
-        .find(|line| line["id"] == "srv-1")
-        .expect("server request was answered");
+    // The reply is written concurrently with the events that follow it.
+    let mut reply = None;
+    for _ in 0..100 {
+        reply = logged(&log).into_iter().find(|line| line["id"] == "srv-1");
+        if reply.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let reply = reply.expect("server request was answered");
     assert_eq!(reply["error"]["code"], -32601);
     assert!(reply.get("result").is_none());
     process.shutdown().await.unwrap();
