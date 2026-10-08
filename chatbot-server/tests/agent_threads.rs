@@ -733,3 +733,65 @@ async fn user_input_requests_are_listed_and_answered_by_owner_only() {
         .await;
     assert!(listed["requests"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn approval_decisions_are_validated_and_delivered() {
+    use chatbot_agent::requests::ApprovalBroker;
+    use chatbot_core::agent_log::{RequestId, ThreadId, TurnId};
+    use chatbot_core::agent_thread::{ApprovalKind, ApprovalRequest, ReviewDecision};
+
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let created = setup.create(&alice, "Approvals", "model-a").await;
+    let path = thread_path(&created);
+    let thread_id: ThreadId =
+        serde_json::from_value(created["thread"]["id"].clone()).unwrap();
+    let key = chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap();
+    let loaded = setup.hub.load(ALICE, thread_id, &key).await.unwrap();
+    let request_id = RequestId::new();
+    let future = loaded.requests.request_approval(ApprovalRequest {
+        id: request_id,
+        thread_id,
+        turn_id: TurnId::new(),
+        agent_path: None,
+        kind: ApprovalKind::McpTool {
+            server: "srv".into(),
+            tool: "tool".into(),
+            args: json!({}),
+        },
+        policy_version: 1,
+        sandbox_profile: "default".into(),
+        cwd: "/".into(),
+        created_at_ms: 1,
+        expires_at_ms: None,
+    });
+    let url = format!("{path}/approvals/{request_id}");
+
+    for invalid in [
+        json!({}),
+        json!({"network_amendment":{"host":"example.com","scope":"forever"}}),
+        json!("maybe"),
+    ] {
+        let (status, error) = setup
+            .call(Some(&alice), Method::POST, &url, invalid.clone())
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {error}");
+    }
+
+    let (status, result) = setup
+        .call(Some(&alice), Method::POST, &url, json!({"denied":{}}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let decision = timeout(Duration::from_secs(3), future)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision, ReviewDecision::Denied { reason: None });
+
+    let (status, error) = setup
+        .call(Some(&alice), Method::POST, &url, json!("approved"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "approval_stale");
+}

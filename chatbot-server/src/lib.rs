@@ -449,6 +449,10 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
         )
         .route("/threads/{id}/events", get(threads::events))
         .route(
+            "/threads/{id}/approvals/{request_id}",
+            post(threads::decide_approval),
+        )
+        .route(
             "/threads/{id}/user_input/{request_id}",
             post(threads::answer_user_input),
         )

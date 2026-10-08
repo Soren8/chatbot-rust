@@ -6,6 +6,6 @@ mod routes;
 pub mod sink;
 
 pub use routes::{
-    compact_thread, create, delete, events, get, interrupt_turn, list, patch, pending_requests,
+    compact_thread, create, decide_approval, delete, events, get, interrupt_turn, list, patch, pending_requests,
     answer_user_input, start_turn, steer_turn,
 };

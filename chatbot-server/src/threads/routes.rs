@@ -6,7 +6,7 @@ use chatbot_core::{
     agent_log::{
         CustodyMode, LogError, NewThread, RuntimeKind, ThreadId, ThreadIndex, ThreadStatus,
     },
-    agent_thread::{self, Answer, EventBody, EventOrigin, ThreadSettings, ThreadSummary},
+    agent_thread::{self, AmendScope, Answer, EventBody, EventOrigin, ReviewDecision, ThreadSettings, ThreadSummary},
     config::PrivacyLevel,
     enc_key::EncryptionKey,
 };
@@ -196,6 +196,102 @@ async fn view_blocking(
 #[serde(deny_unknown_fields)]
 struct UserInputAnswer {
     answers: Vec<Answer>,
+}
+
+pub async fn decide_approval(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let decision: ApprovalDecision = parse(body).await?;
+    let decision = ReviewDecision::try_from(decision)?;
+    let thread_id = parse_id(&parts.uri)?;
+    let request_id = parse_request_id(&parts.uri)?;
+    let loaded = hub
+        .load(verified.username(), thread_id, verified.key())
+        .await
+        .map_err(map_log)?;
+    match loaded.requests.decide(request_id, decision).map_err(map_log)? {
+        true => json_response(StatusCode::OK, json!({"accepted":true})),
+        false => Err(api_error_json(StatusCode::CONFLICT, json!({"error":"approval_stale"}))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ApprovalDecision {
+    Simple(ApprovalSimple),
+    Structured(ApprovalDecisionBody),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalSimple {
+    Approved,
+    ApprovedForSession,
+    Abort,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalDecisionBody {
+    approved_amendment: Option<ExecAmendment>,
+    network_amendment: Option<NetworkAmendment>,
+    denied: Option<DeniedDecision>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecAmendment { prefix: Vec<String> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkAmendment { host: String, scope: String }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeniedDecision {
+    reason: Option<String>,
+}
+
+impl TryFrom<ApprovalDecision> for ReviewDecision {
+    type Error = HttpError;
+
+    fn try_from(value: ApprovalDecision) -> Result<Self, HttpError> {
+        let invalid = || api_error(StatusCode::BAD_REQUEST, "invalid_decision");
+        match value {
+            ApprovalDecision::Simple(value) => Ok(match value {
+                ApprovalSimple::Approved => Self::Approved,
+                ApprovalSimple::ApprovedForSession => Self::ApprovedForSession,
+                ApprovalSimple::Abort => Self::Abort,
+            }),
+            ApprovalDecision::Structured(body) => match (
+                body.approved_amendment,
+                body.network_amendment,
+                body.denied,
+            ) {
+                (Some(value), None, None) => Ok(Self::ApprovedExecpolicyAmendment {
+                    prefix: value.prefix,
+                }),
+                (None, Some(value), None) => {
+                    let scope = match value.scope.as_str() {
+                        "session" => AmendScope::Session,
+                        "always" => AmendScope::Always,
+                        _ => return Err(invalid()),
+                    };
+                    Ok(Self::NetworkPolicyAmendment {
+                        host: value.host,
+                        scope,
+                    })
+                }
+                (None, None, Some(value)) => Ok(Self::Denied {
+                    reason: value.reason,
+                }),
+                _ => Err(invalid()),
+            },
+        }
+    }
 }
 
 pub async fn answer_user_input(request: Request<Body>) -> Result<Response<Body>, HttpError> {
