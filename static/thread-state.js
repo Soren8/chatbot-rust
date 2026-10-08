@@ -19,7 +19,8 @@
 
   function initialState(thread) {
     return { thread: thread || null, last_seq: 0, turns: [], items: {}, pending: {}, diff: null, usage: null,
-      rate_limits: null, status: thread && thread.status ? thread.status : null, lost_ranges: [], stream_error: null };
+      rate_limits: null, status: thread && thread.status ? thread.status : null, lost_ranges: [], stream_error: null,
+      repository: null, pull_requests: [] };
   }
 
   function fromSnapshot(snapshot) {
@@ -34,6 +35,8 @@
     state.rate_limits = copy(source.rate_limits == null ? null : source.rate_limits);
     state.status = source.status || (source.thread && source.thread.status) || null;
     state.lost_ranges = copy(source.lost_ranges || []);
+    state.repository = copy(source.repository == null ? null : source.repository);
+    state.pull_requests = copy(source.pull_requests || []);
     return state;
   }
 
@@ -231,6 +234,12 @@
       case 'events_lost':
         ensureLostRanges();
         state.lost_ranges.push({ from_seq: body.from_seq, to_seq: body.to_seq });
+        break;
+      case 'repository_attached':
+        state.repository = copy(body.repository);
+        break;
+      case 'pull_request_created':
+        state.pull_requests = (state.pull_requests || []).concat([{ number: body.number, url: body.url, head: body.head, base: body.base }]);
         break;
       case 'stream_error':
         state.stream_error = { message: body.message, retrying_in_ms: body.retrying_in_ms, attempt: body.attempt };

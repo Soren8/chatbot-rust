@@ -14,6 +14,7 @@
     var panel = doc.getElementById('agent-area');
     var chat = doc.getElementById('chat-area');
     var view = null;
+    var repositoryPanel = null;
     var terminalView = null;
     var selectedThreadId = null;
     var opened = false;
@@ -68,6 +69,34 @@
           });
         });
       }
+      var runtimeSelect = doc.getElementById('agent-runtime');
+      if (runtimeSelect && modelSelect) {
+        runtimeSelect.addEventListener('change', function () {
+          var harnessDefault = null;
+          for (var j = 0; j < modelSelect.children.length; j++) if (modelSelect.children[j].value === '') harnessDefault = modelSelect.children[j];
+          if (runtimeSelect.value === 'native') {
+            if (harnessDefault) modelSelect.removeChild(harnessDefault);
+            if (modelSelect.children.length) modelSelect.value = modelSelect.children[0].value;
+          } else {
+            if (!harnessDefault) {
+              harnessDefault = doc.createElement('option');
+              harnessDefault.value = '';
+              harnessDefault.textContent = 'Harness default';
+              modelSelect.insertBefore ? modelSelect.insertBefore(harnessDefault, modelSelect.firstChild) : modelSelect.appendChild(harnessDefault);
+            }
+            modelSelect.value = '';
+          }
+        });
+      }
+      var repositoryContainer = doc.getElementById('agent-repository');
+      repositoryPanel = root.ChatRepositoryPanel && repositoryContainer && root.ChatRepositoryPanel.createRepositoryPanel({
+        document: doc,
+        fetch: fetcher,
+        container: repositoryContainer,
+        idempotencyKey: idempotencyKey,
+        csrfToken: function () { return csrf && csrf.getAttribute('content') || ''; },
+        encKey: function () { return win && win.EncKey && win.EncKey.getKeyForRequestSync() || ''; }
+      });
       var renderer = rendererFactory && rendererFactory.createThreadRenderer({
         document: doc,
         diffView: root.ChatDiffView,
@@ -107,7 +136,11 @@
         approvals: approvals,
         confirm: win && win.confirm ? win.confirm.bind(win) : undefined,
         createSync: syncFactory && reducer ? function (callbacks) {
-          return syncFactory.createThreadSync({ fetch: fetcher, reducer: reducer, onState: callbacks.onState, onError: callbacks.onError });
+          var onState = repositoryPanel ? function (next) {
+            callbacks.onState(next);
+            repositoryPanel.render(selectedThreadId, next);
+          } : callbacks.onState;
+          return syncFactory.createThreadSync({ fetch: fetcher, reducer: reducer, onState: onState, onError: callbacks.onError });
         } : undefined
       });
       var originalOpen = view.open;
@@ -124,7 +157,10 @@
       if (toggle) toggle.setAttribute('aria-expanded', opened ? 'true' : 'false');
       if (save) persist(opened);
       if (opened) buildView();
-      else if (view) view.close();
+      else if (view) {
+        view.close();
+        if (repositoryPanel) repositoryPanel.render(null, null);
+      }
     }
     if (toggle) toggle.addEventListener('click', function () { setOpen(!opened, true); });
     setOpen(restore(), false);

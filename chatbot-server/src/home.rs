@@ -188,6 +188,11 @@ pub async fn handle_home(request: Request<Body>) -> Result<Response<Body>, HttpE
         policy.enabled && policy.allowed_users.iter().any(|user| user == username)
             && accounts.users().and_then(|users| users.has_key_verifier(username)).unwrap_or(false)
     });
+    let agent_runner_enabled = bootstrap.username.as_deref().is_some_and(|username| {
+        services
+            .runner_registry()
+            .is_some_and(|registry| registry.allows(username))
+    });
     let html = render_template(
         logged_in,
         &user_details,
@@ -198,6 +203,7 @@ pub async fn handle_home(request: Request<Body>) -> Result<Response<Body>, HttpE
         send_thoughts,
         &voice_capabilities,
         agent_connections_enabled,
+        agent_runner_enabled,
     )
     .map_err(|err| {
         log_and_api_error(
@@ -313,12 +319,14 @@ fn render_template(
     send_thoughts: bool,
     voice_capabilities: &VoiceCapabilities,
     agent_connections_enabled: bool,
+    agent_runner_enabled: bool,
 ) -> Result<String, minijinja::Error> {
     let env = template_env();
     let template = env.get_template("chat.html")?;
     let rendered = template.render(context! {
         logged_in => logged_in,
         agent_connections_enabled => agent_connections_enabled,
+        agent_runner_enabled => agent_runner_enabled,
         username => user_details.username,
         user_tier => user_details.tier,
         last_set => user_details.last_set,
@@ -457,10 +465,34 @@ mod tests {
                 tts_access: "anyone",
             },
             false,
+            false,
         )
         .expect("render template");
 
         assert!(rendered.contains(r#""saveThoughts": true"#));
         assert!(rendered.contains(r#""sendThoughts": true"#));
+        assert!(!rendered.contains(r#"<option value="codex">"#));
+        assert!(!rendered.contains(r#"id="agent-repository""#));
+
+        let rendered = render_template(
+            logged_in,
+            &user_details,
+            &available_models,
+            default_prompt,
+            csrf_token,
+            save_thoughts,
+            send_thoughts,
+            &VoiceCapabilities {
+                stt: VoiceCapability { privacy_level: PrivacyLevel::Private },
+                tts: VoiceCapability { privacy_level: PrivacyLevel::NonPrivate },
+                tts_access: "anyone",
+            },
+            false,
+            true,
+        )
+        .expect("render template");
+
+        assert!(rendered.contains(r#"<option value="codex">"#));
+        assert!(rendered.contains(r#"id="agent-repository""#));
     }
 }

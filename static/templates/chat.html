@@ -245,11 +245,21 @@
                 <div id="agent-approvals" class="mb-2"></div>
                 <div id="agent-timeline" class="card flex-grow-1 mb-3 overflow-auto"></div>
                 <div id="agent-terminal" class="agent-terminal mb-3"></div>
+                {% if agent_runner_enabled %}
+                <div id="agent-repository" class="mb-2" aria-label="Thread repository" hidden></div>
+                {% endif %}
                 <form id="agent-new-thread-form" hidden>
                     <label for="agent-title" class="form-label">Title</label>
                     <input id="agent-title" name="title" class="form-control mb-2" maxlength="256">
                     <label for="agent-runtime" class="form-label">Runtime</label>
-                    <select id="agent-runtime" name="runtime" class="form-select mb-2"><option value="native">Native</option></select>
+                    <select id="agent-runtime" name="runtime" class="form-select mb-2">
+                        <option value="native">Native</option>
+                        {% if agent_runner_enabled %}
+                        <option value="claude">Claude Code</option>
+                        <option value="codex">Codex</option>
+                        <option value="opencode">OpenCode</option>
+                        {% endif %}
+                    </select>
                     <label for="agent-preset" class="form-label">Access</label>
                     <select id="agent-preset" name="preset" class="form-select mb-2">
                         <option>Read only</option><option>Full access</option>
@@ -348,6 +358,7 @@
     <script src="/static/deps/xterm/addon-fit.js"></script>
     <script src="/static/deps/xterm/addon-web-links.js"></script>
     <script src="/static/terminal-view.js"></script>
+    <script src="/static/repository-panel.js"></script>
     <script src="/static/agent-panel.js"></script>
     <script src="/static/tts-playback.js"></script>
     <script src="/static/voice-capture.js"></script>

@@ -115,6 +115,19 @@ function testImmutability() {
   assert.equal(after.thread.settings.model, 'new');
 }
 
+function testRepositoryAndPullRequests() {
+  const repository = { connection_id: 'c', owner: 'octo', name: 'repo', base_branch: 'main', branch: 'agent/abc', private: true };
+  let state = apply(reducer.initialState(), 1, 'repository_attached', { repository });
+  const before = state;
+  state = apply(state, 2, 'pull_request_created', { number: 7, url: 'https://github.com/octo/repo/pull/7', head: 'agent/abc', base: 'main' });
+  assert.deepEqual(state.repository, repository);
+  assert.deepEqual(state.pull_requests, [{ number: 7, url: 'https://github.com/octo/repo/pull/7', head: 'agent/abc', base: 'main' }]);
+  assert.deepEqual(before.pull_requests, []);
+  const snapshot = reducer.fromSnapshot({ last_seq: 2, repository, pull_requests: state.pull_requests });
+  assert.equal(snapshot.repository.branch, 'agent/abc');
+  assert.equal(snapshot.pull_requests.length, 1);
+}
+
 const cases = [
   ['duplicate and sequence jump', testDuplicateAndSequenceJump],
   ['thread turn and item lifecycle', testThreadTurnAndItems],
@@ -124,7 +137,8 @@ const cases = [
   ['progress clears stream error', testProgressClearsStreamError],
   ['pending requests', testPendingRequests],
   ['snapshot and other event families', testSnapshotsAndOtherFamilies],
-  ['input state immutability', testImmutability]
+  ['input state immutability', testImmutability],
+  ['repository and pull requests', testRepositoryAndPullRequests]
 ];
 const failures = [];
 for (const [name, fn] of cases) {

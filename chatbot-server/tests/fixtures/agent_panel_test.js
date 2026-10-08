@@ -9,14 +9,17 @@ function node(tag) {
     get firstChild() { return this.children[0] || null; },
     appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
     removeChild(child) { this.children.splice(this.children.indexOf(child), 1); child.parentNode = null; },
+    insertBefore(child, before) { const i = before ? this.children.indexOf(before) : -1; child.parentNode = this; this.children.splice(i < 0 ? this.children.length : i, 0, child); return child; },
+    dispatch(name) { (this.listeners[name] || []).forEach(fn => fn({})); },
     addEventListener(name, fn) { (this.listeners[name] || (this.listeners[name] = [])).push(fn); },
     click() { (this.listeners.click || []).forEach(fn => fn({})); },
     setAttribute(name, value) { this.attributes[name] = String(value); },
     getAttribute(name) { return this.attributes[name] || null; }
   };
 }
-const ids = ['agents-toggle', 'agent-area', 'chat-area', 'agent-thread-list', 'agent-timeline', 'agent-approvals', 'agent-metadata', 'agent-status', 'agent-message', 'agent-send', 'agent-stop', 'agent-new-thread', 'agent-new-thread-form', 'agent-model', 'agent-terminal-button', 'agent-terminal'];
+const ids = ['agents-toggle', 'agent-area', 'chat-area', 'agent-thread-list', 'agent-timeline', 'agent-approvals', 'agent-metadata', 'agent-status', 'agent-message', 'agent-send', 'agent-stop', 'agent-new-thread', 'agent-new-thread-form', 'agent-model', 'agent-terminal-button', 'agent-terminal', 'agent-runtime', 'agent-repository'];
 const elements = Object.fromEntries(ids.map(id => [id, node('div')]));
+elements.modelSelect = { options: [{ value: 'gpt', textContent: 'GPT' }] };
 const doc = {
   readyState: 'complete',
   getElementById(id) { return elements[id] || null; },
@@ -31,7 +34,13 @@ let gets = 0, builds = 0;
 const storageData = {};
 const storage = { getItem(key) { return storageData[key] || null; }, setItem(key, value) { storageData[key] = value; } };
 global.ChatThreadState = { reduce: state => state };
-global.ChatThreadSync = { createThreadSync() { builds++; return { close() {}, open() { return {}; } }; } };
+let syncOptions = null;
+global.ChatThreadSync = { createThreadSync(options) { syncOptions = options; return { close() {}, open() { return {}; } }; } };
+const repositoryRenders = [];
+global.ChatRepositoryPanel = { createRepositoryPanel(options) {
+  assert.equal(options.container, elements['agent-repository']);
+  return { render(id, state) { repositoryRenders.push([id, state]); } };
+} };
 global.ChatThreadRenderer = { createThreadRenderer() { return { render() {} }; } };
 global.ChatApprovals = { createApprovals() { return { renderBanner() {} }; } };
 global.ChatThreadView = { createThreadView(options) {
@@ -56,8 +65,23 @@ async function main() {
   elements['agent-terminal-button'].click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(terminalCreates, 1, 'terminal button creates a terminal for the selected thread');
+  const streamed = { repository: { owner: 'octo' }, pull_requests: [] };
+  syncOptions.onState(streamed);
+  assert.deepEqual(repositoryRenders[repositoryRenders.length - 1], ['thread-7', streamed], 'thread state renders the repository panel');
+  const model = elements['agent-model'];
+  assert.equal(model.value, '');
+  model.value = 'gpt';
+  elements['agent-runtime'].value = 'claude';
+  elements['agent-runtime'].dispatch('change');
+  assert.equal(model.children[0].value, '', 'harness runtimes offer the harness default model');
+  assert.equal(model.value, '');
+  elements['agent-runtime'].value = 'native';
+  elements['agent-runtime'].dispatch('change');
+  assert.deepEqual(model.children.map(option => option.value), ['gpt']);
+  assert.equal(model.value, 'gpt');
   const built = builds;
   elements['agents-toggle'].click();
+  assert.deepEqual(repositoryRenders[repositoryRenders.length - 1], [null, null], 'closing clears the repository panel');
   elements['agents-toggle'].click();
   assert.equal(builds, built, 'reopening does not rebuild view');
   assert.equal(storageData.agentPanelOpen, 'true');
