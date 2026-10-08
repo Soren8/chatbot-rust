@@ -1,6 +1,9 @@
 use serde_json::Value;
+use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -49,6 +52,78 @@ impl NetworkMode {
             _ => Err("network policy must be an object".into()),
         }
     }
+}
+
+pub fn seccomp_program() -> Result<BpfProgram, String> {
+    let target_arch = TargetArch::try_from(std::env::consts::ARCH)
+        .map_err(|error| error.to_string())?;
+    let denied_syscalls = [
+        libc::SYS_ptrace,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_pivot_root,
+        libc::SYS_bpf,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_kexec_load,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_keyctl,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_perf_event_open,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+    ];
+    let rules = denied_syscalls
+        .into_iter()
+        .map(|syscall| (syscall as i64, Vec::new()))
+        .collect();
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        target_arch,
+    )
+    .map_err(|error| error.to_string())?;
+    BpfProgram::try_from(filter).map_err(|error| error.to_string())
+}
+
+pub fn seccomp_fd() -> Result<OwnedFd, String> {
+    let program = seccomp_program()
+        .map_err(|error| format!("sandbox_unavailable: seccomp: {error}"))?;
+    let mut bytes = Vec::with_capacity(program.len() * 8);
+    for instruction in program {
+        bytes.extend_from_slice(&instruction.code.to_ne_bytes());
+        bytes.push(instruction.jt);
+        bytes.push(instruction.jf);
+        bytes.extend_from_slice(&instruction.k.to_ne_bytes());
+    }
+    let name = std::ffi::CString::new("agent-runner-seccomp").unwrap();
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+    if fd < 0 {
+        return Err(format!("sandbox_unavailable: seccomp: {}", std::io::Error::last_os_error()));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(&bytes)
+        .map_err(|error| format!("sandbox_unavailable: seccomp: {error}"))?;
+    if unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(format!("sandbox_unavailable: seccomp: {}", std::io::Error::last_os_error()));
+    }
+    let fd_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    if fd_flags < 0
+        || unsafe {
+            libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_SETFD,
+                fd_flags & !libc::FD_CLOEXEC,
+            )
+        } < 0
+    {
+        return Err(format!("sandbox_unavailable: seccomp: {}", std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) })
 }
 
 pub fn bwrap_args(

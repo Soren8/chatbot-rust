@@ -532,8 +532,9 @@ Matching Codex `linux-sandbox`:
 If bwrap is missing or user namespaces are unavailable the runner refuses
 sandboxed execution and reports `sandbox_unavailable` at `Hello` time; the
 control plane marks the workspace degraded and disables exec tools. The runner
-probes bwrap at connection start and reports `bwrap` only when available; seccomp,
-resource limits, and proxy networking are not implemented.
+probes bwrap at connection start and reports `bwrap` only when available; a seccomp
+filter denies ptrace, namespace, mount, kernel module, keyring, BPF, perf-event,
+and cross-process memory syscalls; resource limits and proxy networking are not implemented.
 
 ### 7.3 Network egress
 

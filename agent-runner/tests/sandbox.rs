@@ -180,6 +180,40 @@ async fn disabled_mode_uses_only_supplied_environment() {
     assert!(outcome.model.contains("read_only|unset"));
 }
 
+#[test]
+fn seccomp_program_compiles_for_current_architecture() {
+    let program = sandbox::seccomp_program().unwrap();
+    assert!(!program.is_empty());
+}
+
+#[tokio::test]
+async fn bwrap_seccomp_denies_unshare_but_allows_true() {
+    let program = PathBuf::from("bwrap");
+    if let Err(reason) = sandbox::probe(&program) {
+        eprintln!("skipping bwrap seccomp test: {reason}");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let context = ExecContext {
+        sandbox: SandboxMode::Bwrap { program },
+        profile: SandboxProfile::ReadOnly,
+        network: NetworkMode::None,
+        env: std::env::vars().collect(),
+        hidden: Vec::new(),
+        probe_error: None,
+    };
+    let allowed = ExecSessions::new()
+        .exec_command_with_context(json!({"cmd":"true"}), dir.path(), dir.path(), &context)
+        .await;
+    assert!(allowed.success, "{}", allowed.model);
+
+    let denied = ExecSessions::new()
+        .exec_command_with_context(json!({"cmd":"unshare -U true"}), dir.path(), dir.path(), &context)
+        .await;
+    assert!(!denied.success, "{}", denied.model);
+    assert!(denied.model.contains("Operation not permitted"), "{}", denied.model);
+}
+
 #[tokio::test]
 async fn bwrap_execution_when_probe_available() {
     let program = PathBuf::from("bwrap");

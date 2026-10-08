@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -116,7 +117,7 @@ impl ExecSessions {
                 return ToolOutcome::new(format!("sandbox_unavailable: {reason}"), false);
             }
         }
-        let (program, args): (OsString, Vec<OsString>) = match sandbox_mode {
+        let (program, mut args): (OsString, Vec<OsString>) = match sandbox_mode {
             SandboxMode::Bwrap { program } if *profile != SandboxProfile::DangerFullAccess => {
                 let roots = if *profile == SandboxProfile::WorkspaceWrite { vec![cwd.clone()] } else { Vec::new() };
                 let mut args = sandbox::bwrap_args(*profile, *network, &cwd, &roots, hidden);
@@ -130,6 +131,21 @@ impl ExecSessions {
                     parsed.cmd.clone().into(),
                 ],
             ),
+        };
+        let seccomp = if matches!(sandbox_mode, SandboxMode::Bwrap { .. })
+            && *profile != SandboxProfile::DangerFullAccess
+        {
+            match sandbox::seccomp_fd() {
+                Ok(fd) => {
+                    let seccomp_args = ["--seccomp".into(), fd.as_raw_fd().to_string().into()];
+                    let separator = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+                    args.splice(separator..separator, seccomp_args);
+                    Some(fd)
+                }
+                Err(error) => return ToolOutcome::new(error, false),
+            }
+        } else {
+            None
         };
         if parsed.tty {
             let pty_system = native_pty_system();
@@ -154,6 +170,7 @@ impl ExecSessions {
                 Ok(child) => child,
                 Err(error) => return ToolOutcome::new(format!("failed to spawn command: {error}"), false),
             };
+            drop(seccomp);
             drop(pair.slave);
             let master = pair.master;
             let reader = match master.try_clone_reader() {
