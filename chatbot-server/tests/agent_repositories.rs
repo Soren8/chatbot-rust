@@ -35,7 +35,12 @@ use chatbot_server::{
     threads::hub::ThreadHub,
 };
 use serde_json::{json, Value};
-use tokio::{io::duplex, sync::broadcast};
+use tokio::{
+    io::{duplex, AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::broadcast,
+    time::timeout,
+};
 use tower::ServiceExt;
 
 mod common;
@@ -169,15 +174,37 @@ fn remote(root: &Path, name: &str) {
 
 impl Setup {
     fn new(with_runner: bool) -> Self {
+        Self::build(with_runner, None)
+    }
+
+    /// A runner-backed setup whose `local` provider is the model at `port`.
+    fn with_model(port: u16) -> Self {
+        Self::build(true, Some(port))
+    }
+
+    fn build(with_runner: bool, model_port: Option<u16>) -> Self {
         std::env::set_var("SECRET_KEY", "agent-repositories-integration-test-secret");
-        let config = format!(
-            r#"
-llms:
-  - provider_name: default
+        std::env::set_var("AGENT_REPOSITORIES_MODEL_KEY", "test");
+        let model = match model_port {
+            Some(port) => format!(
+                r#"  - provider_name: local
+    type: openai
+    model_name: gpt-test
+    base_url: http://127.0.0.1:{port}/v1
+    api_key: "${{AGENT_REPOSITORIES_MODEL_KEY}}"
+    privacy_level: private"#
+            ),
+            None => r#"  - provider_name: default
     type: openai
     model_name: gpt-test
     base_url: https://api.openai.com/v1
-    api_key: "${{OPENAI_API_KEY}}"
+    api_key: "${OPENAI_API_KEY}""#
+                .to_owned(),
+        };
+        let config = format!(
+            r#"
+llms:
+{model}
 external_connections:
   enabled: true
   allowed_users: [{ALICE}]
@@ -362,6 +389,75 @@ external_connections:
             .join(ALICE)
             .join(id.to_string())
     }
+}
+
+/// Chat-completions stream that calls one tool.
+fn tool_call(name: &str, arguments: Value) -> String {
+    let delta = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call_{name}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]},"finish_reason":null}]});
+    format!(
+        "data: {delta}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+    )
+}
+
+fn message(text: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":text},"finish_reason":null}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]})
+    )
+}
+
+/// Serves `streams` in order, one per request, recording each request body.
+async fn model_server(streams: Vec<String>) -> (u16, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    tokio::spawn(async move {
+        let mut streams = streams.into_iter();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 8192];
+            let header_end = loop {
+                let count = socket.read(&mut buffer).await.unwrap_or(0);
+                if count == 0 {
+                    break None;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break Some(index + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:")?.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() < header_end + length {
+                let count = socket.read(&mut buffer).await.unwrap_or(0);
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            recorded
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&request[header_end..]).unwrap_or(Value::Null));
+            let body = streams.next().unwrap_or_else(|| message("done"));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (port, requests)
 }
 
 fn short_id(id: ThreadId) -> String {
@@ -721,4 +817,118 @@ async fn repository_routes_check_runner_attachment_credentials_and_privacy() {
         )
         .await;
     assert_error(&result, StatusCode::FORBIDDEN, "privacy_denied");
+}
+
+#[tokio::test]
+async fn native_turns_push_and_open_pull_requests_through_approved_tools() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("git_push", json!({})),
+        tool_call(
+            "create_pull_request",
+            json!({"title":"Agent change","body":"Made by the agent"}),
+        ),
+        message("opened"),
+    ])
+    .await;
+    let setup = Setup::with_model(port);
+    let alice = setup.actor();
+    let (status, created) = setup
+        .post(
+            &alice,
+            "/threads",
+            json!({
+                "runtime":"native", "privacy":"private", "custody":"attended",
+                "title":"Repo", "settings":{"model":"local"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: ThreadId = serde_json::from_value(created["thread"]["id"].clone()).unwrap();
+    let path = format!("/threads/{id}");
+    let connection = setup.token_connection(&alice).await;
+    let (status, attached) = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":connection,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{attached}");
+    let branch = attached["repository"]["branch"].as_str().unwrap().to_owned();
+    let workspace = setup.workspace(id);
+    std::fs::write(workspace.join("CHANGE.md"), "agent work\n").unwrap();
+    git(&workspace, &["add", "CHANGE.md"]);
+    git(&workspace, &["commit", "-q", "-m", "agent change"]);
+    let head = git(&workspace, &["rev-parse", "HEAD"]);
+
+    let mut events = setup.events(id).await;
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/turns"),
+            json!({
+                "input":[{"type":"text","text":"publish"}],
+                "settings":{"model":"local","permission_profile":"auto"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let mut asked = Vec::new();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            match &event.body {
+                EventBody::ApprovalRequested { request } => {
+                    asked.push(serde_json::to_value(&request.kind).unwrap());
+                    let (status, body) = setup
+                        .post(
+                            &alice,
+                            &format!("{path}/approvals/{}", request.id),
+                            json!({"decision":"approved"}),
+                        )
+                        .await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                }
+                EventBody::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn completes");
+
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0]["tool"], "git_push", "{asked:?}");
+    assert_eq!(asked[1]["tool"], "create_pull_request", "{asked:?}");
+    let bare = setup.dir.path().join("remotes/octo/repo.git");
+    assert_eq!(
+        git(&bare, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head
+    );
+    let github = setup.github.requests.lock().unwrap().clone();
+    let (_, _, bearer, body) = github
+        .iter()
+        .find(|(method, url, _, _)| method == "POST" && url.ends_with("/repos/octo/repo/pulls"))
+        .expect("pull request created");
+    assert_eq!(bearer, TOKEN);
+    assert_eq!(body["head"], branch);
+    let outputs: Vec<String> = requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        outputs,
+        vec![
+            format!("pushed to {branch}"),
+            "opened pull request #7: https://github.com/octo/repo/pull/7".to_owned(),
+        ]
+    );
 }

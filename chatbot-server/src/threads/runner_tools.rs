@@ -40,6 +40,8 @@ pub struct RunnerWorkspace {
     /// Untrusted workspaces load no project docs or skills.
     pub trusted: bool,
     pub grants: Arc<super::grants::ExecGrants>,
+    /// Set when a GitHub repository is attached; registers the git tools.
+    pub git: Option<super::repositories::GitAccess>,
 }
 
 /// The UI's access preset (agent-loop.md §11.2), stored as
@@ -279,6 +281,27 @@ pub fn handlers(
         .chain(std::iter::once(
             Arc::new(LoadSkillTool { workspace: workspace.clone() }) as Arc<dyn ToolHandler>
         ))
+        .chain(
+            workspace
+                .git
+                .clone()
+                .filter(|_| {
+                    matches!(
+                        workspace.profile,
+                        PermissionProfile::Auto | PermissionProfile::FullAuto
+                    )
+                })
+                .into_iter()
+                .flat_map(|access| {
+                    super::repositories::git_tools(
+                        access,
+                        workspace.thread_id,
+                        workspace.cwd.to_string_lossy().into_owned(),
+                        workspace.profile.sandbox(),
+                        broker.clone(),
+                    )
+                }),
+        )
         .collect()
 }
 

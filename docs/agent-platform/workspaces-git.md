@@ -231,6 +231,15 @@ Model-run commands (`git push` typed by the agent) must not see tokens.
   helper available only when the user enables "harness may push" for that
   thread; otherwise the helper denies requests from harness process trees.
 
+Native turns register `git_push {force?}` and `create_pull_request {title,
+body?, base?, draft?}` when the thread has an attached GitHub repository and
+the turn runs `auto` or `full-auto`. Both ask for approval as
+`mcp_tool {server: "github", tool, args}` under every profile, including
+`full-auto`, because publishing cannot be undone. They share the code of
+`POST /threads/{id}/push` and `POST /threads/{id}/pull_request`: the push
+targets the thread's branch, the same privacy check applies, and HTTP errors
+come back to the model as failed tool output with the error body.
+
 ### 4.5 SSH and other remotes
 
 SSH remotes are not supported for agent-initiated operations in phase 1.

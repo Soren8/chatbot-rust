@@ -9,16 +9,26 @@ use agent_runner_protocol::GitOpKind;
 use axum::{
     body::Body,
     http::{Request, Response, StatusCode},
+    Json,
+};
+use chatbot_agent::{
+    approval::ApprovalGate,
+    model::{ToolOutputPayload, ToolSpec},
+    registry::ToolHandler,
+    requests::ApprovalBroker,
+    sink::EventSink,
+    tools::{ToolFuture, ToolInvocation, ToolPayload, ToolResult},
 };
 use chatbot_core::{
     agent_log::{LogError, ThreadId, ThreadIndex},
-    agent_thread::{EventBody, EventOrigin, ThreadRepository},
+    agent_thread::{ApprovalKind, EventBody, EventOrigin, ThreadRepository},
     config::PrivacyLevel,
     github::{checked_response, mint_installation_token, GitPermission, GithubError},
     github_connections::GithubCredential,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::{
@@ -83,7 +93,6 @@ struct Context {
 
 async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpError> {
     let services = AppServices::from_extensions(&parts.extensions);
-    let hub = hub(&services)?;
     let data = if parts.method == axum::http::Method::GET {
         read_context(
             &services,
@@ -95,8 +104,6 @@ async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpErro
     };
     let verified = authorized(&services, &data)?;
     crate::github_connections::authorized(&services, &data)?;
-    let user = verified.username().to_owned();
-    let key = verified.key().clone();
     let id = parts
         .uri
         .path()
@@ -104,6 +111,23 @@ async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpErro
         .and_then(|rest| rest.split('/').next())
         .and_then(|raw| serde_json::from_value(json!(raw)).ok())
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "thread_not_found"))?;
+    context_for(
+        services,
+        verified.username().to_owned(),
+        verified.key().clone(),
+        id,
+    )
+    .await
+}
+
+/// The repository context of an authorized user's thread.
+async fn context_for(
+    services: AppServices,
+    user: String,
+    key: chatbot_core::enc_key::EncryptionKey,
+    id: ThreadId,
+) -> Result<Context, HttpError> {
+    let hub = hub(&services)?;
     let loaded = hub.load(&user, id, &key).await.map_err(map_log)?;
     let index = {
         let log = hub.log();
@@ -458,27 +482,8 @@ pub async fn push(request: Request<Body>) -> Result<Response<Body>, HttpError> {
     let (parts, body) = request.into_parts();
     let context = context(&parts).await?;
     let input: PushInput = parse(body).await?;
-    let repository = context.attached().await?;
-    context.check_publication(&repository)?;
-    let token = context
-        .token(
-            repository.connection_id,
-            &repository.name,
-            GitPermission::Write,
-        )
-        .await?;
-    let workspace = context.workspace();
-    context
-        .git(
-            GitOpKind::Push {
-                worktree: workspace.to_string_lossy().into_owned(),
-                remote_branch: repository.branch.clone(),
-                force: input.force,
-            },
-            &token,
-        )
-        .await?;
-    json_response(StatusCode::OK, json!({"branch":repository.branch}))
+    let branch = context.push(input.force).await?;
+    json_response(StatusCode::OK, json!({"branch":branch}))
 }
 
 /// `POST /threads/{id}/pull_request`: opens a pull request from the thread's
@@ -487,51 +492,85 @@ pub async fn pull_request(request: Request<Body>) -> Result<Response<Body>, Http
     let (parts, body) = request.into_parts();
     let context = context(&parts).await?;
     let input: PullRequestInput = parse(body).await?;
-    if input.title.trim().is_empty() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"));
+    let (number, url) = context.open_pull_request(input).await?;
+    json_response(StatusCode::CREATED, json!({"number":number,"url":url}))
+}
+
+impl Context {
+    /// Pushes the workspace HEAD to the thread's branch.
+    async fn push(&self, force: bool) -> Result<String, HttpError> {
+        let repository = self.attached().await?;
+        self.check_publication(&repository)?;
+        let token = self
+            .token(
+                repository.connection_id,
+                &repository.name,
+                GitPermission::Write,
+            )
+            .await?;
+        let workspace = self.workspace();
+        self.git(
+            GitOpKind::Push {
+                worktree: workspace.to_string_lossy().into_owned(),
+                remote_branch: repository.branch.clone(),
+                force,
+            },
+            &token,
+        )
+        .await?;
+        Ok(repository.branch)
     }
-    let repository = context.attached().await?;
-    context.check_publication(&repository)?;
-    let token = context
-        .token(
-            repository.connection_id,
-            &repository.name,
-            GitPermission::PullRequest,
-        )
-        .await?;
-    let base = input.base.unwrap_or_else(|| repository.base_branch.clone());
-    let created = context
-        .github(
-            "POST",
-            format!("/repos/{}/{}/pulls", repository.owner, repository.name),
-            token,
-            Some(json!({
-                "title": input.title,
-                "body": input.body.unwrap_or_default(),
-                "head": repository.branch,
-                "base": base,
-                "draft": input.draft,
-            })),
-        )
-        .await?;
-    let number = created
-        .get("number")
-        .and_then(Value::as_u64)
-        .ok_or_else(github_unavailable)?;
-    let url = created
-        .get("html_url")
-        .and_then(Value::as_str)
-        .ok_or_else(github_unavailable)?
-        .to_owned();
-    context
-        .emit(EventBody::PullRequestCreated {
+
+    /// Opens a pull request from the thread's branch.
+    async fn open_pull_request(
+        &self,
+        input: PullRequestInput,
+    ) -> Result<(u64, String), HttpError> {
+        if input.title.trim().is_empty() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"));
+        }
+        let repository = self.attached().await?;
+        self.check_publication(&repository)?;
+        let token = self
+            .token(
+                repository.connection_id,
+                &repository.name,
+                GitPermission::PullRequest,
+            )
+            .await?;
+        let base = input.base.unwrap_or_else(|| repository.base_branch.clone());
+        let created = self
+            .github(
+                "POST",
+                format!("/repos/{}/{}/pulls", repository.owner, repository.name),
+                token,
+                Some(json!({
+                    "title": input.title,
+                    "body": input.body.unwrap_or_default(),
+                    "head": repository.branch,
+                    "base": base,
+                    "draft": input.draft,
+                })),
+            )
+            .await?;
+        let number = created
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(github_unavailable)?;
+        let url = created
+            .get("html_url")
+            .and_then(Value::as_str)
+            .ok_or_else(github_unavailable)?
+            .to_owned();
+        self.emit(EventBody::PullRequestCreated {
             number,
             url: url.clone(),
             head: repository.branch,
             base,
         })
         .await?;
-    json_response(StatusCode::CREATED, json!({"number":number,"url":url}))
+        Ok((number, url))
+    }
 }
 
 fn valid_segment(segment: &str) -> bool {
@@ -542,7 +581,6 @@ fn valid_segment(segment: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
-
 
 fn map_github(err: GithubError) -> HttpError {
     match err {
@@ -595,4 +633,144 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// What the `git_push` and `create_pull_request` tools need to act for the
+/// thread's owner (workspaces-git.md §4.4).
+#[derive(Clone)]
+pub struct GitAccess {
+    pub services: AppServices,
+    pub user: String,
+    pub key: chatbot_core::enc_key::EncryptionKey,
+}
+
+/// `git_push` and `create_pull_request`, each behind an approval.
+pub fn git_tools(
+    access: GitAccess,
+    thread_id: ThreadId,
+    cwd: String,
+    sandbox: &'static str,
+    broker: Arc<dyn ApprovalBroker>,
+) -> Vec<Arc<dyn ToolHandler>> {
+    [GitTool::Push, GitTool::PullRequest]
+        .into_iter()
+        .map(|kind| {
+            let tool = Arc::new(GitToolHandler {
+                kind,
+                access: access.clone(),
+                thread_id,
+            });
+            Arc::new(ApprovalGate::new(
+                tool,
+                broker.clone(),
+                GIT_APPROVAL_TIMEOUT,
+                move |call| ApprovalKind::McpTool {
+                    server: "github".into(),
+                    tool: kind.name().into(),
+                    args: tool_arguments(call),
+                },
+                thread_id,
+                sandbox,
+                cwd.clone(),
+            )) as Arc<dyn ToolHandler>
+        })
+        .collect()
+}
+
+const GIT_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Clone, Copy)]
+enum GitTool {
+    Push,
+    PullRequest,
+}
+
+impl GitTool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Push => "git_push",
+            Self::PullRequest => "create_pull_request",
+        }
+    }
+}
+
+struct GitToolHandler {
+    kind: GitTool,
+    access: GitAccess,
+    thread_id: ThreadId,
+}
+
+impl ToolHandler for GitToolHandler {
+    fn spec(&self) -> ToolSpec {
+        let (description, parameters) = match self.kind {
+            GitTool::Push => (
+                "Push the workspace HEAD to the thread's branch on GitHub",
+                json!({"type":"object","properties":{"force":{"type":"boolean"}},"additionalProperties":false}),
+            ),
+            GitTool::PullRequest => (
+                "Open a GitHub pull request from the thread's branch",
+                json!({"type":"object","required":["title"],"properties":{"title":{"type":"string"},"body":{"type":"string"},"base":{"type":"string"},"draft":{"type":"boolean"}},"additionalProperties":false}),
+            ),
+        };
+        ToolSpec::Function {
+            name: self.kind.name().into(),
+            description: Some(description.into()),
+            parameters,
+            strict: false,
+        }
+    }
+
+    fn parallel_safe(&self) -> bool {
+        false
+    }
+
+    fn handle(
+        &self,
+        call: ToolInvocation,
+        _sink: Arc<dyn EventSink>,
+        _cancel: CancellationToken,
+    ) -> ToolFuture {
+        let kind = self.kind;
+        let access = self.access.clone();
+        let id = self.thread_id;
+        Box::pin(async move {
+            let arguments = tool_arguments(&call);
+            let result = async {
+                let context = context_for(access.services, access.user, access.key, id).await?;
+                match kind {
+                    GitTool::Push => {
+                        let input: PushInput = serde_json::from_value(arguments)
+                            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"))?;
+                        let branch = context.push(input.force).await?;
+                        Ok(format!("pushed to {branch}"))
+                    }
+                    GitTool::PullRequest => {
+                        let input: PullRequestInput = serde_json::from_value(arguments)
+                            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"))?;
+                        let (number, url) = context.open_pull_request(input).await?;
+                        Ok(format!("opened pull request #{number}: {url}"))
+                    }
+                }
+            }
+            .await;
+            match result {
+                Ok(text) => ToolResult {
+                    output: ToolOutputPayload::Text(text),
+                    success: true,
+                },
+                Err((_, Json(error))) => ToolResult {
+                    output: ToolOutputPayload::Text(format!("{} failed: {error}", kind.name())),
+                    success: false,
+                },
+            }
+        })
+    }
+}
+
+fn tool_arguments(call: &ToolInvocation) -> Value {
+    match &call.payload {
+        ToolPayload::Function { arguments } if arguments.trim().is_empty() => json!({}),
+        ToolPayload::Function { arguments } => serde_json::from_str(arguments).unwrap_or(Value::Null),
+        ToolPayload::Custom { input } => json!({"input": input}),
+    }
 }

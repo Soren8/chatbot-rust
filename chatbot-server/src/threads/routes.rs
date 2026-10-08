@@ -215,7 +215,7 @@ pub(super) async fn thread_location(
     owner: &str,
     id: ThreadId,
     key: &EncryptionKey,
-) -> Result<(std::path::PathBuf, bool), HttpError> {
+) -> Result<(std::path::PathBuf, bool, bool), HttpError> {
     let log = hub.log();
     let path_owner = owner.to_owned();
     let event_owner = path_owner.clone();
@@ -241,6 +241,7 @@ pub(super) async fn thread_location(
     Ok((
         thread_dir(registry, &path_owner, id, workspace_id, repository.as_ref()),
         trusted,
+        repository.is_some(),
     ))
 }
 
@@ -954,7 +955,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                 .cloned()
                 .filter(|registry| registry.allows(verified.username()))
             {
-                let (cwd, trusted) =
+                let (cwd, trusted, attached) =
                     thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
                 let profile = requested_profile.unwrap_or(if trusted {
                     super::runner_tools::PermissionProfile::Auto
@@ -975,6 +976,11 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     profile,
                     trusted,
                     grants: loaded.grants.clone(),
+                    git: attached.then(|| super::repositories::GitAccess {
+                        services: services.clone(),
+                        user: verified.username().to_owned(),
+                        key: verified.key().clone(),
+                    }),
                 })
             } else {
                 None
@@ -1085,7 +1091,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         .cloned()
         .filter(|registry| registry.allows(verified.username()))
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
-    let (cwd, trusted) = thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
+    let (cwd, trusted, _) = thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
     let client = registry
         .client()
         .await
@@ -1097,6 +1103,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         profile: super::runner_tools::PermissionProfile::Review,
         trusted,
         grants: loaded.grants.clone(),
+        git: None,
     };
     let text = super::review::prompt(&input.target);
     let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
@@ -1180,7 +1187,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         .cloned()
         .filter(|registry| registry.allows(verified.username()))
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
-    let (cwd, trusted) = thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
+    let (cwd, trusted, _) = thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
     let client = registry
         .client()
         .await
@@ -1197,6 +1204,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         profile: super::runner_tools::PermissionProfile::Auto,
         trusted,
         grants: loaded.grants.clone(),
+        git: None,
     };
     match actor.undo(turn_id, workspace, input.expected_paths).await {
         UndoOutcome::Busy => Err(api_error(StatusCode::CONFLICT, "thread_busy")),
