@@ -189,6 +189,7 @@ fn start_run(
     ordinal: u32,
     input: Vec<UserInput>,
     provider: ResolvedProvider,
+    workspace: Option<super::runner_tools::RunnerWorkspace>,
     log: &Arc<AgentLog>,
     thread: &Arc<LoadedThread>,
 ) {
@@ -199,13 +200,19 @@ fn start_run(
         now_ms: Arc::new(now_ms),
     });
     let tools = ToolRegistry::new();
-    let handlers: Vec<Arc<dyn ToolHandler>> = vec![
+    let mut handlers: Vec<Arc<dyn ToolHandler>> = vec![
         Arc::new(chatbot_agent::builtin::UpdatePlanTool::new()),
         Arc::new(chatbot_agent::builtin::RequestUserInputTool::new(
             thread.requests.clone(),
             std::time::Duration::from_secs(30 * 60),
         )),
     ];
+    if let Some(workspace) = workspace {
+        handlers.extend(super::runner_tools::handlers(
+            workspace,
+            thread.requests.clone(),
+        ));
+    }
     tools.register(RegistrationSource::Builtin, handlers);
     let deps = chatbot_agent::turn::TurnDeps {
         client: provider.client.clone(),
@@ -267,7 +274,7 @@ async fn run(
         if active.is_none() && completion.is_none() {
             if let Some((turn_id, input, backend)) = pending.pop_front() {
                 match backend {
-                    TurnBackend::Native(provider) => start_run(
+                    TurnBackend::Native(provider, workspace) => start_run(
                         &mut history,
                         &mut active,
                         &mut completion,
@@ -275,6 +282,7 @@ async fn run(
                         next_ordinal,
                         input,
                         provider,
+                        workspace,
                         &log,
                         &thread,
                     ),

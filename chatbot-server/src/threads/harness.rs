@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::{hub::LoadedThread, provider::ResolvedProvider};
 
 pub enum TurnBackend {
-    Native(ResolvedProvider),
+    Native(ResolvedProvider, Option<super::runner_tools::RunnerWorkspace>),
     Harness(HarnessTarget),
 }
 

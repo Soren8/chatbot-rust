@@ -927,7 +927,28 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                         code,
                     )
                 })?;
-            TurnBackend::Native(provider)
+            let workspace = if let Some(registry) = services
+                .runner_registry()
+                .cloned()
+                .filter(|registry| registry.allows(verified.username()))
+            {
+                let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
+                tokio::fs::create_dir_all(&cwd)
+                    .await
+                    .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+                let client = registry
+                    .client()
+                    .await
+                    .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+                Some(super::runner_tools::RunnerWorkspace {
+                    client,
+                    cwd,
+                    thread_id: id,
+                })
+            } else {
+                None
+            };
+            TurnBackend::Native(provider, workspace)
         }
         runtime => {
             let harness = HarnessTarget::harness_name(runtime)

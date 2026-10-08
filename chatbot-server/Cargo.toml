@@ -15,6 +15,7 @@ axum = { version = "0.8.9", features = ["multipart", "ws"] }
 uuid = { version = "1", features = ["v7"] }
 chatbot-core = { path = "../chatbot-core" }
 chatbot-agent = { path = "../chatbot-agent" }
+apply-patch = { path = "../apply-patch" }
 tokio-util = "0.7.16"
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "macros", "time"] }
 tracing = "0.1.41"

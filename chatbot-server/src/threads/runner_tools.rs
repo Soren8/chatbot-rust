@@ -1,0 +1,377 @@
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
+use agent_runner_client::RunnerClient;
+use agent_runner_protocol::{CallId, EnvironmentSpec};
+use agent_runner_client::{ThreadId as RunnerThreadId, TurnId as RunnerTurnId};
+use chatbot_agent::{
+    approval::ApprovalGate,
+    exec_policy::{exec_approval, AskForApproval, ExecApproval, Policy},
+    model::{ToolOutputPayload, ToolSpec},
+    registry::ToolHandler,
+    requests::ApprovalBroker,
+    sink::EventSink,
+    tools::{ToolFuture, ToolInvocation, ToolPayload, ToolResult},
+};
+use chatbot_core::{
+    agent_log::ThreadId,
+    agent_thread::{
+        ApprovalKind, CommandSource, EventBody, FileChangeEntry, FileChangeKind, ItemId,
+        ItemStatus, OutputRef, SandboxSummary, ThreadItem,
+    },
+};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+const TOOL_NAMES: [&str; 6] = [
+    "exec_command",
+    "write_stdin",
+    "read_file",
+    "list_dir",
+    "grep_files",
+    "apply_patch",
+];
+
+#[derive(Clone)]
+pub struct RunnerWorkspace {
+    pub client: RunnerClient,
+    pub cwd: PathBuf,
+    pub thread_id: ThreadId,
+}
+
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const SANDBOX_PROFILE: &str = "workspace_write";
+
+/// Runner-backed tools. `exec_command` runs without review when the exec
+/// policy allows it under `on-request` approvals and asks otherwise;
+/// `apply_patch` always asks.
+pub fn handlers(
+    workspace: RunnerWorkspace,
+    broker: Arc<dyn ApprovalBroker>,
+) -> Vec<Arc<dyn ToolHandler>> {
+    TOOL_NAMES
+        .iter()
+        .map(|name| {
+            let tool: Arc<dyn ToolHandler> = Arc::new(RunnerTool::new(workspace.clone(), name));
+            let cwd = workspace.cwd.to_string_lossy().into_owned();
+            match *name {
+                "exec_command" => {
+                    let describe_cwd = cwd.clone();
+                    let gate = ApprovalGate::new(
+                        tool.clone(),
+                        broker.clone(),
+                        APPROVAL_TIMEOUT,
+                        move |call| ApprovalKind::Exec {
+                            argv: shell_argv(&arguments(call)),
+                            cwd: describe_cwd.clone(),
+                            reason: None,
+                            proposed_prefix: None,
+                        },
+                        workspace.thread_id,
+                        SANDBOX_PROFILE,
+                        cwd.clone(),
+                    );
+                    Arc::new(PolicyGate {
+                        direct: tool,
+                        gated: Arc::new(gate),
+                        policy: Policy::default(),
+                        cwd: workspace.cwd.clone(),
+                    }) as Arc<dyn ToolHandler>
+                }
+                "apply_patch" => Arc::new(ApprovalGate::new(
+                    tool,
+                    broker.clone(),
+                    APPROVAL_TIMEOUT,
+                    |call| ApprovalKind::Patch {
+                        changes: patch_changes(&arguments(call)),
+                        grant_root: None,
+                    },
+                    workspace.thread_id,
+                    SANDBOX_PROFILE,
+                    cwd,
+                )),
+                _ => tool,
+            }
+        })
+        .collect()
+}
+
+fn arguments(call: &ToolInvocation) -> Value {
+    match &call.payload {
+        ToolPayload::Function { arguments } => {
+            serde_json::from_str(arguments).unwrap_or(Value::Null)
+        }
+        ToolPayload::Custom { input } => json!({"input": input}),
+    }
+}
+
+fn shell_argv(input: &Value) -> Vec<String> {
+    let command = input.get("cmd").and_then(Value::as_str).unwrap_or_default();
+    vec!["bash".into(), "-lc".into(), command.into()]
+}
+
+fn patch_changes(input: &Value) -> Vec<FileChangeEntry> {
+    let text = input
+        .get("input")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    apply_patch::parse_patch_lenient(text)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|hunk| match hunk {
+            apply_patch::Hunk::AddFile { path, .. } => (path, FileChangeKind::Add),
+            apply_patch::Hunk::DeleteFile { path } => (path, FileChangeKind::Delete),
+            apply_patch::Hunk::UpdateFile {
+                path, move_path, ..
+            } => (path, FileChangeKind::Update { move_path }),
+        })
+        .map(|(path, kind)| FileChangeEntry {
+            path,
+            kind,
+            unified_diff: String::new(),
+        })
+        .collect()
+}
+
+/// Applies the exec policy before an `exec_command` call: allowed commands run
+/// directly, prompts go through the approval gate, forbidden ones fail.
+struct PolicyGate {
+    direct: Arc<dyn ToolHandler>,
+    gated: Arc<dyn ToolHandler>,
+    policy: Policy,
+    cwd: PathBuf,
+}
+
+impl ToolHandler for PolicyGate {
+    fn spec(&self) -> ToolSpec {
+        self.direct.spec()
+    }
+
+    fn parallel_safe(&self) -> bool {
+        false
+    }
+
+    fn handle(
+        &self,
+        call: ToolInvocation,
+        sink: Arc<dyn EventSink>,
+        cancel: CancellationToken,
+    ) -> ToolFuture {
+        let argv = shell_argv(&arguments(&call));
+        let evaluation = self.policy.evaluate(&argv, &self.cwd, &self.cwd);
+        match exec_approval(&evaluation, &AskForApproval::OnRequest, false) {
+            ExecApproval::RunSandboxed => self.direct.handle(call, sink, cancel),
+            ExecApproval::Ask => self.gated.handle(call, sink, cancel),
+            ExecApproval::Deny { reason } => {
+                Box::pin(async move { failure(format!("exec denied: {reason}")) })
+            }
+        }
+    }
+}
+
+struct RunnerTool {
+    workspace: RunnerWorkspace,
+    name: &'static str,
+}
+
+impl RunnerTool {
+    fn new(workspace: RunnerWorkspace, name: &'static str) -> Self {
+        Self { workspace, name }
+    }
+}
+
+impl ToolHandler for RunnerTool {
+    fn spec(&self) -> ToolSpec {
+        let (description, parameters) = match self.name {
+            "exec_command" => (
+                "Run a shell command in the workspace",
+                json!({"type":"object","required":["cmd"],"properties":{"cmd":{"type":"string"},"workdir":{"type":"string"},"tty":{"type":"boolean"},"yield_time_ms":{"type":"integer"},"max_output_tokens":{"type":"integer"},"login":{"type":"boolean"}},"additionalProperties":false}),
+            ),
+            "write_stdin" => (
+                "Write to or poll a running command session",
+                json!({"type":"object","properties":{"session_id":{"type":"integer"},"chars":{"type":"string"},"yield_time_ms":{"type":"integer"},"max_output_tokens":{"type":"integer"}},"required":["session_id"],"additionalProperties":false}),
+            ),
+            "read_file" => (
+                "Read a file in the workspace",
+                json!({"type":"object","required":["path"],"properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"additionalProperties":false}),
+            ),
+            "list_dir" => (
+                "List files in the workspace",
+                json!({"type":"object","properties":{"path":{"type":"string"},"depth":{"type":"integer"},"limit":{"type":"integer"},"include_ignored":{"type":"boolean"}},"additionalProperties":false}),
+            ),
+            "grep_files" => (
+                "Search files in the workspace",
+                json!({"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"limit":{"type":"integer"}},"additionalProperties":false}),
+            ),
+            _ => (
+                "Apply a patch to workspace files",
+                json!({"type":"object","required":["input"],"properties":{"input":{"type":"string"}},"additionalProperties":false}),
+            ),
+        };
+        ToolSpec::Function {
+            name: self.name.into(),
+            description: Some(description.into()),
+            parameters,
+            strict: false,
+        }
+    }
+
+    fn parallel_safe(&self) -> bool {
+        matches!(self.name, "read_file" | "list_dir" | "grep_files")
+    }
+
+    fn handle(
+        &self,
+        call: ToolInvocation,
+        sink: Arc<dyn EventSink>,
+        cancel: CancellationToken,
+    ) -> ToolFuture {
+        let workspace = self.workspace.clone();
+        let name = self.name;
+        Box::pin(async move {
+            let input = match call.payload {
+                ToolPayload::Function { arguments } => {
+                    match serde_json::from_str::<Value>(&arguments) {
+                        Ok(value) => value,
+                        Err(error) => return failure(format!("invalid {name} arguments: {error}")),
+                    }
+                }
+                ToolPayload::Custom { input } => json!({"input": input}),
+            };
+            let cwd = workspace.cwd.to_string_lossy().into_owned();
+            let command = input
+                .get("cmd")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let working_dir = input
+                .get("workdir")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| cwd.clone());
+            let item_id = ItemId(format!("{}:runner:{}", call.turn_id, call.call_id.0));
+            let started = std::time::Instant::now();
+            if name == "exec_command" {
+                let item = command_item(
+                    item_id.clone(),
+                    command.clone(),
+                    working_dir.clone(),
+                    ItemStatus::InProgress,
+                    String::new(),
+                    None,
+                    None,
+                );
+                if let Err(error) = sink
+                    .emit(call.turn_id, vec![EventBody::ItemStarted { item }])
+                    .await
+                {
+                    return failure(error.to_string());
+                }
+            }
+            let call_id = CallId(format!("{}:{}", call.turn_id, call.call_id.0));
+            let env = EnvironmentSpec {
+                cwd: cwd.clone(),
+                sandbox_profile: SANDBOX_PROFILE.into(),
+                network_policy: json!({}),
+                env: BTreeMap::new(),
+                granted_overrides: json!([]),
+            };
+            let result = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = workspace.client.tool_cancel(call_id.clone()).await;
+                    Err("tool call cancelled".to_owned())
+                }
+                result = workspace.client.tool_call(
+                    RunnerThreadId(workspace.thread_id.to_string()),
+                    RunnerTurnId(call.turn_id.to_string()),
+                    call_id.clone(),
+                    name,
+                    input,
+                    env,
+                    Duration::from_secs(30 * 60),
+                ) => result.map_err(|error| error.to_string()),
+            };
+            let (text, success, output) = match result {
+                Ok(output) => (
+                    output
+                        .model
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| output.model.to_string()),
+                    output.success,
+                    Some(output),
+                ),
+                Err(error) => (error, false, None),
+            };
+            if name == "exec_command" {
+                let status = if success {
+                    ItemStatus::Completed
+                } else if cancel.is_cancelled() {
+                    ItemStatus::Interrupted
+                } else {
+                    ItemStatus::Failed
+                };
+                let (exit_code, duration_ms) = output
+                    .as_ref()
+                    .and_then(|output| {
+                        output.item.get("exit_code").map(|code| {
+                            (
+                                code.as_i64().map(|n| n as i32),
+                                output.item.get("duration_ms").and_then(Value::as_u64),
+                            )
+                        })
+                    })
+                    .unwrap_or((None, None));
+                let item = command_item(
+                    item_id,
+                    command,
+                    working_dir,
+                    status,
+                    text.clone(),
+                    exit_code,
+                    duration_ms.or_else(|| Some(started.elapsed().as_millis() as u64)),
+                );
+                let _ = sink
+                    .emit(call.turn_id, vec![EventBody::ItemCompleted { item }])
+                    .await;
+            }
+            ToolResult {
+                output: ToolOutputPayload::Text(text),
+                success,
+            }
+        })
+    }
+}
+
+fn command_item(
+    id: ItemId,
+    command: String,
+    cwd: String,
+    status: ItemStatus,
+    output: String,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+) -> ThreadItem {
+    ThreadItem::CommandExecution {
+        id,
+        command,
+        cwd,
+        source: CommandSource::Agent,
+        session_id: None,
+        tty: false,
+        status,
+        output: OutputRef::Inline { text: output },
+        exit_code,
+        duration_ms,
+        sandbox: SandboxSummary {
+            profile: SANDBOX_PROFILE.into(),
+            network: false,
+        },
+    }
+}
+
+fn failure(message: impl Into<String>) -> ToolResult {
+    ToolResult {
+        output: ToolOutputPayload::Text(message.into()),
+        success: false,
+    }
+}
