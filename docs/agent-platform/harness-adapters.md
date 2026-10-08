@@ -168,6 +168,8 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   `cancel`. Patch approvals carry no file list. The runner declines every
   other Codex server request itself. Claude and OpenCode permission prompts
   are not bridged.
+- `POST /threads/{id}/compact` returns `400 unsupported_runtime` for harness
+  threads; each harness manages its own context.
 
 ## 3. Codex (`codex app-server`)
 

@@ -515,3 +515,16 @@ async fn codex_approvals_wait_for_the_user_decision() {
         EventBody::HarnessSession { session, .. } if session == "cx-thread"
     )));
 }
+
+#[tokio::test]
+async fn harness_threads_reject_native_compaction() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, _) = setup.thread(&alice, "claude", "non_private").await;
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/compact"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "unsupported_runtime");
+}

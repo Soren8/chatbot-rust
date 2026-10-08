@@ -930,6 +930,9 @@ pub async fn compact_thread(request: Request<Body>) -> Result<Response<Body>, Ht
     let data = mutation_context(&services, request.headers())?;
     let verified = authorized(&services, &data)?;
     let id = parse_id(request.uri())?;
+    if thread_runtime(&hub, verified.username(), id).await? != RuntimeKind::Native {
+        return Err(api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"));
+    }
     let loaded = hub
         .load(verified.username(), id, verified.key())
         .await
