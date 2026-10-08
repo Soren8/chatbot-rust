@@ -23,6 +23,7 @@ pub struct LoadedThread {
     actor: AsyncMutex<Option<super::actor::ThreadActor>>,
     pub requests: Arc<super::requests::ServerRequestBroker>,
     pub events: broadcast::Sender<Arc<ThreadEvent>>,
+    pub grants: Arc<super::grants::ExecGrants>,
 }
 
 impl ThreadHub {
@@ -65,6 +66,7 @@ impl ThreadHub {
             actor: AsyncMutex::new(None),
             requests: Arc::new(super::requests::ServerRequestBroker::new(owner.to_owned(), id, self.log.clone())),
             events: broadcast::channel(1024).0,
+            grants: Arc::new(super::grants::ExecGrants::default()),
         });
         {
             let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -90,11 +92,13 @@ impl ThreadHub {
         let owner = loaded.owner.clone();
         let id = loaded.id;
         let run_key = loaded.run_key.clone();
+        let grants = loaded.grants.clone();
         let (open, approvals) = tokio::task::spawn_blocking(move || {
             let mut open = None;
             let mut approvals = Vec::new();
             for record in log.read(&owner, id, &run_key, 0, usize::MAX)? {
                 let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
+                grants.observe(&event.body);
                 match event.body {
                     EventBody::TurnStarted { turn } => {
                         open = Some(turn);

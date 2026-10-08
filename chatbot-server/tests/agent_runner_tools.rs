@@ -1080,3 +1080,78 @@ async fn reviews_run_read_only_on_a_child_history() {
     assert!(!follow_up.contains("Do not modify files"), "{follow_up}");
     assert!(!follow_up.contains("read-only"), "{follow_up}");
 }
+
+#[tokio::test]
+async fn session_approvals_and_amendments_cover_later_commands() {
+    let _guard = serial();
+    let (port, _requests) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"rm -rf ../a"})),
+        tool_call("exec_command", json!({"cmd":"rm -rf ../a"})),
+        tool_call("exec_command", json!({"cmd":"rm -rf ../b"})),
+        message("first"),
+        tool_call("exec_command", json!({"cmd":"rm -rf ../c"})),
+        tool_call("exec_command", json!({"cmd":"rm -r ../d"})),
+        message("second"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    for dir in ["a", "b", "c", "d"] {
+        std::fs::create_dir_all(setup.workspace(id).join("..").join(dir)).unwrap();
+    }
+    let asked = |seen: &[Arc<ThreadEvent>]| -> Vec<String> {
+        seen.iter()
+            .filter_map(|event| match &event.body {
+                EventBody::ApprovalRequested {
+                    request:
+                        chatbot_core::agent_thread::ApprovalRequest {
+                            kind: ApprovalKind::Exec { argv, .. },
+                            ..
+                        },
+                } => Some(argv[2].clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    setup.start(&alice, &path, "first").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |kind| match kind {
+        ApprovalKind::Exec { argv, .. } if argv[2] == "rm -rf ../a" => json!("approved_for_session"),
+        _ => json!({"approved_amendment":{"prefix":["rm","-rf"]}}),
+    })
+    .await;
+    assert_eq!(asked(&seen), vec!["rm -rf ../a", "rm -rf ../b"]);
+
+    setup.start(&alice, &path, "second").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| {
+        json!({"denied":{"reason":"no"}})
+    })
+    .await;
+    assert_eq!(asked(&seen), vec!["rm -r ../d"]);
+    assert!(!setup.workspace(id).join("../c").exists());
+    assert!(setup.workspace(id).join("../d").exists());
+
+    let restarted = ThreadHub::new(setup.hub.log());
+    let loaded = restarted
+        .load(ALICE, id, &EncryptionKey::from_header_value(KEY_A).unwrap())
+        .await
+        .unwrap();
+    let cwd = setup.workspace(id).to_string_lossy().into_owned();
+    let covers = |cmd: &str| {
+        loaded.grants.covers(
+            &["bash".into(), "-lc".into(), cmd.into()],
+            &cwd,
+            "workspace_write",
+        )
+    };
+    assert!(covers("rm -rf ../a"));
+    assert!(covers("rm -rf ../elsewhere"));
+    assert!(!covers("rm -r ../d"));
+    assert!(!loaded.grants.covers(
+        &["bash".into(), "-lc".into(), "rm -r ../a".into()],
+        &cwd,
+        "read_only",
+    ));
+}

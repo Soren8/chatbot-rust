@@ -5,7 +5,7 @@ use agent_runner_protocol::{CallId, EnvironmentSpec, SkillEntry};
 use agent_runner_client::{ThreadId as RunnerThreadId, TurnId as RunnerTurnId};
 use chatbot_agent::{
     approval::ApprovalGate,
-    exec_policy::{exec_approval, AskForApproval, ExecApproval, Policy},
+    exec_policy::{exec_approval, parse_command, AskForApproval, Commands, ExecApproval, Policy},
     model::{ContentItem, ResponseItem, Role, ToolOutputPayload, ToolSpec},
     registry::ToolHandler,
     requests::ApprovalBroker,
@@ -37,6 +37,7 @@ pub struct RunnerWorkspace {
     pub cwd: PathBuf,
     pub thread_id: ThreadId,
     pub profile: PermissionProfile,
+    pub grants: Arc<super::grants::ExecGrants>,
 }
 
 /// The UI's access preset (agent-loop.md §11.2), stored as
@@ -222,16 +223,26 @@ pub fn handlers(
                         tool.clone(),
                         broker.clone(),
                         APPROVAL_TIMEOUT,
-                        move |call| ApprovalKind::Exec {
-                            argv: shell_argv(&arguments(call)),
-                            cwd: describe_cwd.clone(),
-                            reason: None,
-                            proposed_prefix: None,
+                        move |call| {
+                            let argv = shell_argv(&arguments(call));
+                            let proposed_prefix = match parse_command(&argv) {
+                                Commands::Parsed(commands) if commands.len() == 1 => {
+                                    commands.into_iter().next()
+                                }
+                                _ => None,
+                            };
+                            ApprovalKind::Exec {
+                                argv,
+                                cwd: describe_cwd.clone(),
+                                reason: None,
+                                proposed_prefix,
+                            }
                         },
                         workspace.thread_id,
                         sandbox,
                         cwd.clone(),
-                    );
+                    )
+                    .with_memory(workspace.grants.clone());
                     Arc::new(PolicyGate {
                         direct: tool,
                         gated: Arc::new(gate),

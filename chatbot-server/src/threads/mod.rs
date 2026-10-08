@@ -1,4 +1,5 @@
 pub mod actor;
+pub mod grants;
 pub mod harness;
 pub mod hub;
 pub mod idempotency;

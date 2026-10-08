@@ -951,6 +951,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     cwd,
                     thread_id: id,
                     profile,
+                    grants: loaded.grants.clone(),
                 })
             } else {
                 None
@@ -1071,6 +1072,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         cwd,
         thread_id: id,
         profile: super::runner_tools::PermissionProfile::Review,
+        grants: loaded.grants.clone(),
     };
     let text = super::review::prompt(&input.target);
     let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
@@ -1169,6 +1171,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         cwd,
         thread_id: id,
         profile: super::runner_tools::PermissionProfile::Auto,
+        grants: loaded.grants.clone(),
     };
     match actor.undo(turn_id, workspace, input.expected_paths).await {
         UndoOutcome::Busy => Err(api_error(StatusCode::CONFLICT, "thread_busy")),

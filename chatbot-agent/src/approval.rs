@@ -18,6 +18,12 @@ use crate::{
     tools::{ToolFuture, ToolInvocation, ToolResult},
 };
 
+/// Remembers approvals that cover later requests (tools.md §6.3).
+pub trait ApprovalMemory: Send + Sync {
+    fn covers(&self, request: &ApprovalRequest) -> bool;
+    fn remember(&self, request: &ApprovalRequest, decision: &ReviewDecision);
+}
+
 pub struct ApprovalGate {
     inner: Arc<dyn ToolHandler>,
     broker: Arc<dyn ApprovalBroker>,
@@ -27,6 +33,7 @@ pub struct ApprovalGate {
     sandbox_profile: String,
     cwd: String,
     approved_for_session: Arc<Mutex<HashSet<String>>>,
+    memory: Option<Arc<dyn ApprovalMemory>>,
 }
 
 impl ApprovalGate {
@@ -48,7 +55,15 @@ impl ApprovalGate {
             sandbox_profile: sandbox_profile.into(),
             cwd: cwd.into(),
             approved_for_session: Arc::new(Mutex::new(HashSet::new())),
+            memory: None,
         }
+    }
+
+    /// Consults and updates `memory` instead of approving the whole tool for
+    /// the gate's lifetime on `ApprovedForSession`.
+    pub fn with_memory(mut self, memory: Arc<dyn ApprovalMemory>) -> Self {
+        self.memory = Some(memory);
+        self
     }
 }
 
@@ -75,11 +90,13 @@ impl ToolHandler for ApprovalGate {
         let sandbox_profile = self.sandbox_profile.clone();
         let cwd = self.cwd.clone();
         let approved_for_session = self.approved_for_session.clone();
+        let memory = self.memory.clone();
         Box::pin(async move {
-            if approved_for_session
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .contains(&call.name)
+            if memory.is_none()
+                && approved_for_session
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains(&call.name)
             {
                 return inner.handle(call, sink, cancel).await;
             }
@@ -96,6 +113,9 @@ impl ToolHandler for ApprovalGate {
                 created_at_ms: now_ms(),
                 expires_at_ms: None,
             };
+            if memory.as_ref().is_some_and(|memory| memory.covers(&request)) {
+                return inner.handle(call, sink, cancel).await;
+            }
             let request_id = request.id;
             if let Err(error) = sink
                 .emit(
@@ -111,7 +131,7 @@ impl ToolHandler for ApprovalGate {
 
             let outcome = tokio::select! {
                 _ = cancel.cancelled() => Err(RequestError::Cancelled),
-                result = tokio::time::timeout(timeout, broker.request_approval(request)) => {
+                result = tokio::time::timeout(timeout, broker.request_approval(request.clone())) => {
                     match result {
                         Ok(result) => result,
                         Err(_) => Err(RequestError::TimedOut),
@@ -132,11 +152,17 @@ impl ToolHandler for ApprovalGate {
                     }],
                 )
                 .await;
+            if let Some(memory) = &memory {
+                memory.remember(&request, &decision);
+            }
 
             match decision {
                 ReviewDecision::Approved
                 | ReviewDecision::ApprovedExecpolicyAmendment { .. }
                 | ReviewDecision::NetworkPolicyAmendment { .. } => {
+                    inner.handle(call, sink, cancel).await
+                }
+                ReviewDecision::ApprovedForSession if memory.is_some() => {
                     inner.handle(call, sink, cancel).await
                 }
                 ReviewDecision::ApprovedForSession => {

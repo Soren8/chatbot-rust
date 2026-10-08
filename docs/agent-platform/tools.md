@@ -467,6 +467,16 @@ Patch approvals follow §5.3 combined with the same policy columns.
 - `ApprovedExecpolicyAmendment` appends a `prefix_rule(decision="allow")` to
   the user's rule set (§8.3) with provenance (thread, request id, time).
 
+In the current build both grants live on the loaded thread and are rebuilt from
+its `ApprovalRequested`/`ApprovalResolved` events on load. A session grant
+covers the identical command in the same cwd and sandbox profile. An amendment
+prefix covers a command when every command parsed from its script starts with
+an amended prefix; opaque scripts are never covered. Amendments are scoped to
+the thread until the user rule store exists. Grants only skip the prompt: a
+`forbidden` rule still denies, and full-auto still denies prompt-matched
+commands. Exec requests propose the parsed argv as `proposed_prefix` when the
+script is a single command.
+
 ### 6.4 Timeouts and unattended runs
 
 Pending approvals hold the turn indefinitely while the user is attached. When
