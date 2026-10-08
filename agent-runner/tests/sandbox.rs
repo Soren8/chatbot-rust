@@ -23,6 +23,8 @@ fn profile_and_network_parsing_fails_closed() {
         NetworkMode::parse(&json!({"mode":"full"})).unwrap(),
         NetworkMode::Full
     );
+    assert_eq!(NetworkMode::parse(&json!({"mode":"proxy", "allow":["host", "*.example.com:443"]})).unwrap(), NetworkMode::Proxy { allow: vec!["host".into(), "*.example.com:443".into()] });
+    assert!(NetworkMode::parse(&json!({"mode":"proxy", "allow":["https://bad/path"]})).is_err());
     assert!(NetworkMode::parse(&json!({"mode":"proxy"})).is_err());
 }
 
@@ -37,7 +39,7 @@ fn bwrap_workspace_bindings_and_network_flags() {
     std::fs::create_dir(&hidden).unwrap();
     let args = sandbox::bwrap_args(
         SandboxProfile::WorkspaceWrite,
-        NetworkMode::None,
+        &NetworkMode::None,
         &root,
         std::slice::from_ref(&root),
         std::slice::from_ref(&hidden),
@@ -62,7 +64,7 @@ fn bwrap_workspace_bindings_and_network_flags() {
         );
     }
     assert!(args.contains(&"--unshare-net".into()));
-    let full = sandbox::bwrap_args(SandboxProfile::ReadOnly, NetworkMode::Full, &root, &[], &[]);
+    let full = sandbox::bwrap_args(SandboxProfile::ReadOnly, &NetworkMode::Full, &root, &[], &[]);
     assert!(!full.iter().any(|arg| arg == "--unshare-net"));
 
     let git_file = dir.path().join("git-file");
@@ -70,7 +72,7 @@ fn bwrap_workspace_bindings_and_network_flags() {
     std::fs::write(git_file.join(".git"), "gitdir: ../repo/.git/worktrees/name").unwrap();
     let args = sandbox::bwrap_args(
         SandboxProfile::WorkspaceWrite,
-        NetworkMode::Full,
+        &NetworkMode::Full,
         &git_file,
         std::slice::from_ref(&git_file),
         &[],
@@ -180,6 +182,43 @@ async fn disabled_mode_uses_only_supplied_environment() {
         .await;
     assert!(outcome.success, "{}", outcome.model);
     assert!(outcome.model.contains("read_only|unset"));
+}
+
+#[tokio::test]
+async fn proxy_mode_sets_live_proxy_environment_and_blocks_disallowed_hosts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempdir().unwrap();
+    let sessions = ExecSessions::new();
+    let outcome = sessions
+        .exec_command_with_context(
+            json!({"cmd":"printf '%s|%s|%s|%s|%s|%s' \"$HTTP_PROXY\" \"$HTTPS_PROXY\" \"$http_proxy\" \"$https_proxy\" \"$ALL_PROXY\" \"$NO_PROXY\"", "login":false}),
+            dir.path(),
+            dir.path(),
+            &ExecContext {
+                sandbox: SandboxMode::Disabled,
+                profile: SandboxProfile::ReadOnly,
+                network: NetworkMode::Proxy { allow: vec!["allowed.example".into()] },
+                env: BTreeMap::new(),
+                hidden: Vec::new(),
+                probe_error: None,
+                limits: agent_runner::limits::ResourceLimits::default(),
+            },
+        )
+        .await;
+    assert!(outcome.success, "{}", outcome.model);
+    let output = outcome.model.split("Output:\n").nth(1).unwrap().trim();
+    let values: Vec<_> = output.split('|').collect();
+    assert_eq!(values.len(), 6, "{output}");
+    for value in &values[..5] {
+        assert_eq!(*value, values[0]);
+    }
+    assert_eq!(values[5], "");
+    let proxy = values[0].strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(b"CONNECT forbidden.example:443 HTTP/1.1\r\nHost: forbidden.example:443\r\n\r\n").await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden"), "{}", String::from_utf8_lossy(&response));
 }
 
 #[test]

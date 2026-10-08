@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::{Duration, timeout};
 use crate::limits::{CgroupLimiter, CommandLimit, ResourceLimits};
+use crate::proxy::{Allowlist, EgressProxy};
 use crate::sandbox::{self, NetworkMode, SandboxMode, SandboxProfile};
 
 #[derive(Debug, Clone)]
@@ -63,6 +64,7 @@ pub struct ExecSessions {
 struct State {
     sessions: HashMap<u64, Session>,
     next_id: u64,
+    proxies: HashMap<Vec<String>, Arc<EgressProxy>>,
 }
 
 impl Default for ExecSessions {
@@ -80,6 +82,7 @@ impl ExecSessions {
         let state = Arc::new(tokio::sync::Mutex::new(State {
             sessions: HashMap::new(),
             next_id: 1,
+            proxies: HashMap::new(),
         }));
         let weak = Arc::downgrade(&state);
         let sweep_interval = (idle / 2).min(Duration::from_secs(30)).max(Duration::from_millis(1));
@@ -103,6 +106,33 @@ impl ExecSessions {
     pub async fn exec_command_with_context(&self, input: Value, root: &Path, default_cwd: &Path, context: &ExecContext) -> ToolOutcome {
         reap_idle(&self.state, self.idle_timeout).await;
         let ExecContext { sandbox: sandbox_mode, profile, network, env, hidden, probe_error, limits } = context;
+        let mut command_env = env.clone();
+        if let NetworkMode::Proxy { allow } = network {
+            let proxy = {
+                let mut state = self.state.lock().await;
+                if let Some(proxy) = state.proxies.get(allow) {
+                    proxy.clone()
+                } else {
+                    let allowlist = match Allowlist::parse(allow) {
+                        Ok(allowlist) => allowlist,
+                        Err(error) => return ToolOutcome::new(error, false),
+                    };
+                    let proxy = match EgressProxy::start(allowlist).await {
+                        Ok(proxy) => Arc::new(proxy),
+                        Err(error) => return ToolOutcome::new(format!("failed to start egress proxy: {error}"), false),
+                    };
+                    state.proxies.insert(allow.clone(), proxy.clone());
+                    proxy
+                }
+            };
+            let address = format!("http://{}", proxy.local_addr());
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"] {
+                command_env.insert(key.into(), address.clone());
+            }
+            command_env.insert("NO_PROXY".into(), String::new());
+            command_env.insert("no_proxy".into(), String::new());
+        }
+        let env = &command_env;
         let parsed = match parse_exec(&input) {
             Ok(value) => value,
             Err(error) => return ToolOutcome::new(error, false),
@@ -124,7 +154,7 @@ impl ExecSessions {
         let (program, mut args): (OsString, Vec<OsString>) = match sandbox_mode {
             SandboxMode::Bwrap { program } if *profile != SandboxProfile::DangerFullAccess => {
                 let roots = if *profile == SandboxProfile::WorkspaceWrite { vec![cwd.clone()] } else { Vec::new() };
-                let mut args = sandbox::bwrap_args(*profile, *network, &cwd, &roots, hidden);
+                let mut args = sandbox::bwrap_args(*profile, network, &cwd, &roots, hidden);
                 args.extend(["--".into(), "bash".into(), if parsed.login { "-lc".into() } else { "-c".into() }, parsed.cmd.clone().into()]);
                 (program.as_os_str().into(), args)
             }

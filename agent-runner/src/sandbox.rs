@@ -32,10 +32,11 @@ impl SandboxProfile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkMode {
     None,
     Full,
+    Proxy { allow: Vec<String> },
 }
 
 impl NetworkMode {
@@ -46,6 +47,15 @@ impl NetworkMode {
             Value::Object(object) => match object.get("mode").and_then(Value::as_str) {
                 Some("none") => Ok(Self::None),
                 Some("full") => Ok(Self::Full),
+                Some("proxy") => {
+                    let allow = object.get("allow").and_then(Value::as_array)
+                        .ok_or("proxy mode requires an allow array")?
+                        .iter().map(|rule| rule.as_str().map(str::to_owned)
+                            .ok_or("proxy allow rules must be strings"))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    crate::proxy::Allowlist::parse(&allow)?;
+                    Ok(Self::Proxy { allow })
+                }
                 Some(mode) => Err(format!("unsupported network mode: {mode}")),
                 None => Err("network mode must be a string".into()),
             },
@@ -128,7 +138,7 @@ pub fn seccomp_fd() -> Result<OwnedFd, String> {
 
 pub fn bwrap_args(
     profile: SandboxProfile,
-    network: NetworkMode,
+    network: &NetworkMode,
     cwd: &Path,
     writable_roots: &[PathBuf],
     hidden: &[PathBuf],
@@ -144,7 +154,7 @@ pub fn bwrap_args(
     .into_iter()
     .map(OsString::from)
     .collect();
-    if network == NetworkMode::None {
+    if *network == NetworkMode::None {
         args.push("--unshare-net".into());
     }
     args.extend(["--ro-bind".into(), "/".into(), "/".into()]);

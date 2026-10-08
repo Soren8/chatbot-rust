@@ -537,7 +537,9 @@ sandboxed execution and reports `sandbox_unavailable` at `Hello` time; the
 control plane marks the workspace degraded and disables exec tools. The runner
 probes bwrap at connection start and reports `bwrap` only when available; a seccomp
 filter denies ptrace, namespace, mount, kernel module, keyring, BPF, perf-event,
-and cross-process memory syscalls. Proxy networking is not implemented.
+and cross-process memory syscalls. Proxy networking is available to exec commands;
+network namespace isolation for Proxy mode is still pending because the proxy
+socket is not yet bridged into a private network namespace.
 
 ### 7.3 Network egress
 
@@ -555,8 +557,12 @@ network policy:
   ask; `NetworkPolicyAmendment` adds the host for the thread or the workspace.
 
 The current build includes a standalone runner proxy module with allowlist
-matching and post-resolution address checks. It is not yet bound to `Proxy`
-network mode or sandboxed exec.
+matching and post-resolution address checks. `Proxy` mode starts a cached
+proxy per distinct allowlist and configures the command's HTTP, HTTPS, and ALL
+proxy environment variables (with `NO_PROXY` empty). In this first slice,
+Proxy mode does not pass `--unshare-net` to bubblewrap so the command can reach
+the host-loopback listener. Bridging the proxy socket into a private network
+namespace remains pending.
 
 ### 7.4 Shell environment policy
 

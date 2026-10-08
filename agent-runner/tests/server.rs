@@ -543,6 +543,7 @@ async fn read_context_files_replies_with_docs_and_skills() {
         docs,
         skills,
         config,
+        ..
     } = recv_reply(&mut client, &mut decoder, 2).await
     else {
         panic!("expected context files report");
