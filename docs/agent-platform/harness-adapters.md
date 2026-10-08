@@ -154,7 +154,9 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   becomes `{providerID, modelID}`.
 - The harness's own session id is recorded as a `HarnessSession { harness,
   session }` event and resumed on the next turn. The first Claude turn names
-  its session after the thread id.
+  its session after the thread id; the runner reports it only once Claude
+  emits output other than `turn_completed`, so a process that fails at
+  startup is retried as a first turn.
 - Harness events are forwarded except thread lifecycle, turn start/complete
   and history records, which the server writes itself. Image inputs are not
   sent to harnesses.

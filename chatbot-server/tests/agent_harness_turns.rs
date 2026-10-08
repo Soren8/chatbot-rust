@@ -95,12 +95,13 @@ struct Setup {
 }
 
 /// Records its arguments and working directory, then answers like
-/// `claude -p --output-format stream-json`. Prompts containing "slow" hang.
+/// `claude -p --output-format stream-json`. Prompts containing "slow" hang;
+/// prompts containing "crash" exit before the session starts.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 printf 'argv %s\n' "$*" >> "$(dirname "$0")/calls.log"
 printf 'cwd %s\n' "$(pwd)" >> "$(dirname "$0")/calls.log"
 read -r line
-case "$line" in *slow*) exec sleep 30;; esac
+case "$line" in *slow*) exec sleep 30;; *crash*) exit 1;; esac
 printf '%s\n' '{"type":"system","subtype":"init","model":"claude-test"}'
 printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"hello from claude"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
@@ -528,4 +529,31 @@ async fn harness_threads_reject_native_compaction() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "unsupported_runtime");
+}
+
+#[tokio::test]
+async fn claude_sessions_that_never_started_are_not_resumed() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "claude", "non_private").await;
+    let mut events = setup.events(id).await;
+
+    setup.start(&alice, &path, "crash").await;
+    let seen = turn_events(&mut events).await;
+    assert!(matches!(completed(&seen).status, TurnStatus::Failed(_)));
+    assert!(!seen
+        .iter()
+        .any(|event| matches!(event.body, EventBody::HarnessSession { .. })));
+
+    setup.start(&alice, &path, "again").await;
+    let turn = completed(&turn_events(&mut events).await);
+    assert_eq!(turn.status, TurnStatus::Completed);
+    let calls = setup.calls();
+    let argv = calls
+        .lines()
+        .filter(|line| line.starts_with("argv "))
+        .collect::<Vec<_>>();
+    assert_eq!(argv.len(), 2, "{calls}");
+    assert!(argv[1].contains(&format!("--session-id {id}")), "{calls}");
 }

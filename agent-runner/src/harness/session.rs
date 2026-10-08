@@ -614,21 +614,27 @@ async fn run_session(
     sink: Sink,
     reply_to: FrameId,
 ) {
-    if let Process::Claude(_, session_id) = &process {
-        let _ = send(
-            &sink,
-            Some(reply_to),
-            RunnerBody::HarnessEvent {
-                harness_session_id: id.clone(),
-                envelope: serde_json::json!({"body":{"type":"harness_session","session":session_id},"provider_ids":{"session":session_id},"raw":null}),
-            },
-        ).await;
-    }
+    // Claude only creates its session once it starts the turn; a process that
+    // fails before then leaves nothing to resume.
+    let mut pending_session = match &process {
+        Process::Claude(_, session_id) => Some(session_id.clone()),
+        _ => None,
+    };
     loop {
         tokio::select! {
             event = recv(&mut process) => match event {
                 Some(event) => {
                     let completed = event.body["type"] == "turn_completed";
+                    if let Some(session_id) = pending_session.take_if(|_| !completed) {
+                        let _ = send(
+                            &sink,
+                            Some(reply_to),
+                            RunnerBody::HarnessEvent {
+                                harness_session_id: id.clone(),
+                                envelope: serde_json::json!({"body":{"type":"harness_session","session":session_id},"provider_ids":{"session":session_id},"raw":null}),
+                            },
+                        ).await;
+                    }
                     let envelope = serde_json::json!({"body":event.body,"provider_ids":event.provider_ids,"raw":event.raw});
                     if send(&sink, Some(reply_to), RunnerBody::HarnessEvent { harness_session_id: id.clone(), envelope }).await.is_err() {
                         shutdown(&mut process).await;
