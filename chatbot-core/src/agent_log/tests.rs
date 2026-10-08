@@ -120,6 +120,77 @@ fn append_and_read_records() {
 }
 
 #[test]
+fn read_detects_deleted_tail_records() {
+    let (_dir, log) = log();
+    let (thread, key) = log
+        .create_thread(new_thread("alice"), &data_key("key"), 1)
+        .unwrap();
+    log.append(
+        "alice",
+        thread.id,
+        &key,
+        &[
+            NewRecord {
+                kind: 1,
+                plaintext: b"one".to_vec(),
+            },
+            NewRecord {
+                kind: 2,
+                plaintext: b"two".to_vec(),
+            },
+            NewRecord {
+                kind: 3,
+                plaintext: b"three".to_vec(),
+            },
+        ],
+        Durability::Immediate,
+        2,
+    )
+    .unwrap();
+    {
+        let tx = log.db.begin_write().unwrap();
+        let mut events = tx.open_table(tables::EVENTS).unwrap();
+        events
+            .remove(tables::event_key(thread.id, 2).as_slice())
+            .unwrap();
+        events
+            .remove(tables::event_key(thread.id, 3).as_slice())
+            .unwrap();
+        drop(events);
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        log.read("alice", thread.id, &key, 0, 10).unwrap_err(),
+        LogError::Corrupt
+    );
+}
+
+#[test]
+fn read_rejects_wrong_run_key() {
+    let (_dir, log) = log();
+    let (thread, key) = log
+        .create_thread(new_thread("alice"), &data_key("key"), 1)
+        .unwrap();
+    log.append(
+        "alice",
+        thread.id,
+        &key,
+        &[NewRecord {
+            kind: 1,
+            plaintext: b"one".to_vec(),
+        }],
+        Durability::Immediate,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        log.read("alice", thread.id, &RunKey::generate(), 0, 10)
+            .unwrap_err(),
+        LogError::Corrupt
+    );
+}
+
+#[test]
 fn unlock_checks_data_key() {
     let (_dir, log) = log();
     let (thread, key) = log

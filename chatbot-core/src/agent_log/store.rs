@@ -72,6 +72,19 @@ fn validate_owner(owner: &str) -> Result<(), LogError> {
     }
 }
 
+fn verify_head(index: &ThreadIndex, key: &RunKey) -> Result<(), LogError> {
+    let subkey = keys::subkey(key, index.id, b"head");
+    let plaintext = keys::aes_open(
+        &subkey[..],
+        &keys::head_aad(&index.owner, index.id, index.key_epoch),
+        &index.head_tag,
+    )?;
+    if plaintext.as_slice() != index.head_seq.to_be_bytes() {
+        return Err(LogError::Corrupt);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
@@ -113,6 +126,8 @@ pub struct ThreadIndex {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub head_seq: u64,
+    #[serde(default)]
+    pub head_tag: Vec<u8>,
     pub key_epoch: u32,
     pub version: u64,
 }
@@ -208,7 +223,7 @@ impl AgentLog {
         let key = RunKey::generate();
         let index = ThreadIndex {
             id,
-            owner: new.owner,
+            owner: new.owner.clone(),
             conversation_id: new.conversation_id,
             runtime: new.runtime,
             privacy: new.privacy,
@@ -217,6 +232,11 @@ impl AgentLog {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             head_seq: 0,
+            head_tag: keys::aes_seal(
+                &keys::subkey(&key, id, b"head")[..],
+                &keys::head_aad(&new.owner, id, 0),
+                &0u64.to_be_bytes(),
+            )?,
             key_epoch: 0,
             version: 1,
         };
@@ -318,10 +338,11 @@ impl AgentLog {
                 current: index.version,
             });
         }
-        let (id, owner_copy, head, epoch, version) = (
+        let (id, owner_copy, head, head_tag, epoch, version) = (
             index.id,
             index.owner.clone(),
             index.head_seq,
+            index.head_tag.clone(),
             index.key_epoch,
             index.version,
         );
@@ -329,6 +350,7 @@ impl AgentLog {
         index.id = id;
         index.owner = owner_copy;
         index.head_seq = head;
+        index.head_tag = head_tag;
         index.key_epoch = epoch;
         index.version = version + 1;
         index.updated_at_ms = now_ms;
@@ -428,6 +450,11 @@ impl AgentLog {
             events.insert(event_key(thread, seq).as_slice(), stored.as_slice())?;
         }
         index.head_seq = seq;
+        index.head_tag = keys::aes_seal(
+            &keys::subkey(key, thread, b"head")[..],
+            &keys::head_aad(owner, thread, index.key_epoch),
+            &seq.to_be_bytes(),
+        )?;
         index.updated_at_ms = now_ms;
         let encoded = serde_json::to_vec(&index).map_err(|e| LogError::Storage(e.to_string()))?;
         threads.insert(table_key.as_slice(), encoded.as_slice())?;
@@ -452,6 +479,7 @@ impl AgentLog {
         limit: usize,
     ) -> Result<Vec<OpenedRecord>, LogError> {
         let index = self.get_thread(owner, thread)?.ok_or(LogError::NotFound)?;
+        verify_head(&index, key)?;
         if after_seq == u64::MAX {
             return Ok(Vec::new());
         }
@@ -463,11 +491,13 @@ impl AgentLog {
         let subkey = keys::subkey(key, thread, b"events");
         let mut out = Vec::new();
         let mut expected = after_seq + 1;
+        let mut hit_limit = false;
         for item in range {
             let (key_bytes, value) = item?;
             let raw_key = key_bytes.value();
             let seq = u64::from_be_bytes(raw_key[16..].try_into().map_err(|_| LogError::Corrupt)?);
             if out.len() >= limit {
+                hit_limit = true;
                 break;
             }
             if seq != expected {
@@ -487,6 +517,9 @@ impl AgentLog {
                 kind,
                 plaintext,
             });
+        }
+        if !hit_limit && expected <= index.head_seq {
+            return Err(LogError::Corrupt);
         }
         if out.last().is_some_and(|r| r.seq > index.head_seq) {
             return Err(LogError::Corrupt);

@@ -123,6 +123,14 @@ pub(crate) fn subkey(run_key: &RunKey, thread: ThreadId, purpose: &[u8]) -> Zero
     out
 }
 
+pub(crate) fn head_aad(owner: &str, thread: ThreadId, epoch: u32) -> Vec<u8> {
+    let mut aad = b"agent-log/v1/head".to_vec();
+    aad.extend_from_slice(&user_prefix(owner));
+    aad.extend_from_slice(thread.as_bytes());
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
 pub(crate) fn record_aad(owner: &str, thread: ThreadId, seq: u64, epoch: u32, kind: u8) -> Vec<u8> {
     let mut aad = b"agent-log/v1".to_vec();
     aad.extend_from_slice(&user_prefix(owner));
