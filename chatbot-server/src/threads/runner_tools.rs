@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use agent_runner_client::RunnerClient;
-use agent_runner_protocol::{CallId, EnvironmentSpec};
+use agent_runner_protocol::{CallId, EnvironmentSpec, SkillEntry};
 use agent_runner_client::{ThreadId as RunnerThreadId, TurnId as RunnerTurnId};
 use chatbot_agent::{
     approval::ApprovalGate,
@@ -16,7 +16,7 @@ use chatbot_core::{
     agent_log::ThreadId,
     agent_thread::{
         ApprovalKind, CommandSource, EventBody, FileChangeEntry, FileChangeKind, ItemId,
-        ItemStatus, OutputRef, SandboxSummary, ThreadItem,
+        ItemStatus, OutputRef, SandboxSummary, ThreadItem, UserInput,
     },
 };
 use serde_json::{json, Value};
@@ -76,9 +76,10 @@ impl PermissionProfile {
 const PROJECT_DOC_MAX_BYTES: u32 = 32 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// The skills catalog (developer message) and project docs (user
-/// instructions message) for the workspace cwd (agent-loop.md §6.1–§6.3).
-pub async fn context_items(workspace: &RunnerWorkspace) -> Vec<ResponseItem> {
+/// The skills catalog (developer message), project docs (user instructions
+/// message) and the body of each skill the input mentions as `$name`, for the
+/// workspace cwd (agent-loop.md §6.1–§6.3).
+pub async fn context_items(workspace: &RunnerWorkspace, input: &[UserInput]) -> Vec<ResponseItem> {
     let (_, docs, skills) = match workspace
         .client
         .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
@@ -105,7 +106,7 @@ pub async fn context_items(workspace: &RunnerWorkspace) -> Vec<ResponseItem> {
         items.push(message(
             Role::Developer,
             format!(
-                "## Skills\nThese skills are available in this workspace. Read a skill's file with `read_file` before following it.\n{}",
+                "## Skills\nThese skills are available in this workspace. Load a skill with `load_skill` before following it.\n{}",
                 catalog.join("\n")
             ),
         ));
@@ -122,7 +123,81 @@ pub async fn context_items(workspace: &RunnerWorkspace) -> Vec<ResponseItem> {
             .collect();
         items.push(message(Role::User, docs.join("\n\n")));
     }
+    let mentioned: Vec<&str> = input
+        .iter()
+        .filter_map(|input| match input {
+            UserInput::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .flat_map(|text| text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '$' | '-' | '_'))))
+        .filter_map(|word| word.strip_prefix('$'))
+        .collect();
+    for skill in &skills {
+        if mentioned.contains(&skill.name.as_str()) {
+            items.push(message(Role::User, skill_text(skill)));
+        }
+    }
     items
+}
+
+fn skill_text(skill: &SkillEntry) -> String {
+    format!(
+        "<skill name=\"{}\" path=\"{}\">\n{}\n</skill>",
+        skill.name, skill.path, skill.body
+    )
+}
+
+/// Returns a skill's body when its frontmatter allows implicit invocation;
+/// other skills load only when the user mentions them.
+struct LoadSkillTool {
+    workspace: RunnerWorkspace,
+}
+
+impl ToolHandler for LoadSkillTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::Function {
+            name: "load_skill".into(),
+            description: Some("Load the instructions of a skill from the skills catalog".into()),
+            parameters: json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"}},"additionalProperties":false}),
+            strict: false,
+        }
+    }
+
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn handle(
+        &self,
+        call: ToolInvocation,
+        _sink: Arc<dyn EventSink>,
+        _cancel: CancellationToken,
+    ) -> ToolFuture {
+        let workspace = self.workspace.clone();
+        Box::pin(async move {
+            let Some(name) = arguments(&call)["name"].as_str().map(str::to_owned) else {
+                return failure("name is required");
+            };
+            let skills = match workspace
+                .client
+                .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
+                .await
+            {
+                Ok((_, _, skills)) => skills,
+                Err(error) => return failure(format!("reading skills failed: {error}")),
+            };
+            match skills.iter().find(|skill| skill.name == name) {
+                None => failure(format!("unknown skill {name}")),
+                Some(skill) if !skill.allow_implicit_invocation => failure(format!(
+                    "skill {name} cannot be loaded by the model; the user must mention ${name}"
+                )),
+                Some(skill) => ToolResult {
+                    output: ToolOutputPayload::Text(skill_text(skill)),
+                    success: true,
+                },
+            }
+        })
+    }
 }
 
 /// Runner-backed tools. `exec_command` runs without review when the exec
@@ -180,6 +255,9 @@ pub fn handlers(
                 _ => tool,
             }
         })
+        .chain(std::iter::once(
+            Arc::new(LoadSkillTool { workspace: workspace.clone() }) as Arc<dyn ToolHandler>
+        ))
         .collect()
 }
 

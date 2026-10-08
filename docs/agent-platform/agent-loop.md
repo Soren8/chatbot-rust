@@ -493,6 +493,12 @@ the runner at turn start. The skills catalog becomes a developer message and
 the docs one user message; each is recorded into history only when history
 does not already hold an identical item.
 
+The runner returns each skill's body (the text after the frontmatter) with the
+catalog. A `$name` token in the turn's text input adds a user message
+`<skill name path>body</skill>` for that skill, whatever its implicit flag.
+`load_skill {name}` returns the same text as its output, and fails for unknown
+skills and for skills with `allow_implicit_invocation: false`.
+
 ### 6.4 Memories
 
 Out of scope for phase 1. The existing per-conversation memory field is injected

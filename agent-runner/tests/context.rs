@@ -121,3 +121,19 @@ async fn repository_skills_are_catalogued_with_deeper_definitions_winning() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn skill_bodies_follow_the_frontmatter() {
+    let dir = tempdir().unwrap();
+    let skill = dir.path().join(".agents/skills/ship");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: ship\ndescription: Ship it\n---\n\n# Ship\nRun the release.\n",
+    )
+    .unwrap();
+
+    let report = read_context_files(dir.path(), 32 * 1024).await;
+
+    assert_eq!(report.skills[0].body, "# Ship\nRun the release.\n");
+}

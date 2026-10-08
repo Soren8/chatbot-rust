@@ -144,5 +144,22 @@ fn parse_skill(text: &str, path: &Path) -> Option<SkillEntry> {
         description: short_description.or(description).unwrap_or_default(),
         path: path.to_string_lossy().into_owned(),
         allow_implicit_invocation,
+        body: skill_body(text),
     })
+}
+
+/// The text after the closing frontmatter delimiter, without leading blank lines.
+fn skill_body(text: &str) -> String {
+    let mut rest = text;
+    let mut delimiters = 0;
+    while let Some((line, tail)) = rest.split_once('\n') {
+        rest = tail;
+        if line.trim() == "---" {
+            delimiters += 1;
+            if delimiters == 2 {
+                return rest.trim_start_matches(['\n', '\r']).to_owned();
+            }
+        }
+    }
+    String::new()
 }

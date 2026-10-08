@@ -948,3 +948,63 @@ async fn permission_profiles_set_the_sandbox_and_approval_policy() {
         .iter()
         .any(|output| output.contains("exec denied")));
 }
+
+#[tokio::test]
+async fn skills_load_by_mention_or_through_load_skill() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("load_skill", json!({"name":"secret"})),
+        tool_call("load_skill", json!({"name":"lint"})),
+        message("done"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    for (name, frontmatter, body) in [
+        ("ship", "", "Run the release."),
+        ("lint", "", "Run clippy."),
+        ("secret", "allow_implicit_invocation: false\n", "Rotate keys."),
+    ] {
+        let dir = workspace.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} skill\n{frontmatter}---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    setup.start(&alice, &path, "please $ship it, not $unknown").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+
+    let requests = requests.lock().unwrap().clone();
+    let names: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"load_skill"), "{names:?}");
+    let injected: Vec<&Value> = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("<skill name=\""))
+        })
+        .collect();
+    assert_eq!(injected.len(), 1, "{:#}", requests[0]);
+    assert_eq!(injected[0]["role"], "user");
+    assert!(injected[0]["content"].as_str().unwrap().contains("Run the release."));
+    assert!(tool_outputs(&requests[1])
+        .iter()
+        .any(|output| output.contains("cannot be loaded") && !output.contains("Rotate keys")));
+    assert!(tool_outputs(&requests[2])
+        .iter()
+        .any(|output| output.contains("Run clippy.")));
+}

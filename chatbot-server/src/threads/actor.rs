@@ -271,7 +271,7 @@ fn start_run(
     let mut history = std::mem::take(history);
     tokio::spawn(async move {
         if let Some(workspace) = &context_workspace {
-            cfg.context = super::runner_tools::context_items(workspace).await;
+            cfg.context = super::runner_tools::context_items(workspace, &input).await;
             if let Some(start) = snapshots::take_turn_snapshot(workspace, cfg.turn_id).await {
                 deps.sink = Arc::new(snapshots::TurnDiffSink {
                     inner: deps.sink.clone(),

@@ -226,6 +226,8 @@ pub struct SkillEntry {
     pub description: String,
     pub path: String,
     pub allow_implicit_invocation: bool,
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
