@@ -673,7 +673,13 @@ A thread's attached GitHub repository carries `trusted` (default `false`);
 skill catalog or `$name` skills, `load_skill` fails, and the profile defaults
 to `read-only` unless the thread or turn names one. Scratch and per-thread
 directories without a repository count as trusted. Repository
-`.agents/config.toml` is not read yet.
+`.agents/config.toml` is read at turn start. For a trusted repository it may
+set `permission_profile` to `read-only`, `auto`, or `full-auto`, and
+`disabled_tools` to tool names. Its permission profile can only tighten the
+turn's requested profile; `Review` turns are unaffected. Untrusted repositories
+never load this file. Invalid TOML is ignored with a warning; unknown keys and
+invalid profile values are warned about and ignored. The file is limited to
+64 KiB.
 
 ## 12. Budgets
 

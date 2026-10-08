@@ -9,6 +9,7 @@ pub struct ContextFiles {
     pub project_root: Option<String>,
     pub docs: Vec<ContextDoc>,
     pub skills: Vec<SkillEntry>,
+    pub config: Option<String>,
 }
 
 /// Project docs and repository skills from the project root (nearest `.git`
@@ -22,6 +23,7 @@ pub async fn read_context_files(cwd: &Path, max_bytes: usize) -> ContextFiles {
             project_root: None,
             docs: Vec::new(),
             skills: Vec::new(),
+            config: None,
         })
 }
 
@@ -74,10 +76,20 @@ fn read_blocking(cwd: &Path, max_bytes: usize) -> ContextFiles {
         }
     }
 
+    let config = project_root.as_ref().and_then(|root| {
+        let path = root.join(".agents/config.toml");
+        let metadata = std::fs::metadata(&path).ok()?;
+        if metadata.len() > 64 * 1024 {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    });
+
     ContextFiles {
         project_root: project_root.map(|root| root.to_string_lossy().into_owned()),
         docs: cap(docs, max_bytes),
         skills: skills.into_values().collect(),
+        config,
     }
 }
 

@@ -411,6 +411,7 @@ async fn read_context_files_replies_with_docs_and_skills() {
         project_root,
         docs,
         skills,
+        config,
     } = recv_reply(&mut client, &mut decoder, 2).await
     else {
         panic!("expected context files report");
@@ -420,4 +421,5 @@ async fn read_context_files_replies_with_docs_and_skills() {
     assert_eq!(docs[0].contents, "be careful");
     assert_eq!(skills.len(), 1);
     assert_eq!(skills[0].name, "ship");
+    assert_eq!(config, None);
 }

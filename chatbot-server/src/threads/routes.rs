@@ -969,12 +969,34 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     .client()
                     .await
                     .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+                let mut effective_profile = profile;
+                let mut disabled_tools = Vec::new();
+                if trusted {
+                    match client
+                        .read_context_files(cwd.to_string_lossy(), 32 * 1024)
+                        .await
+                    {
+                        Ok((_, _, _, Some(config))) => {
+                            if let Some((repo_profile, disabled)) =
+                                super::runner_tools::parse_repo_config(&config)
+                            {
+                                if let Some(repo_profile) = repo_profile {
+                                    effective_profile = super::runner_tools::stricter_profile(profile, repo_profile);
+                                }
+                                disabled_tools = disabled;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, "reading repository agent config failed"),
+                    }
+                }
                 Some(super::runner_tools::RunnerWorkspace {
                     client,
                     cwd,
                     thread_id: id,
-                    profile,
+                    profile: effective_profile,
                     trusted,
+                    disabled_tools,
                     grants: loaded.grants.clone(),
                     git: attached.then(|| super::repositories::GitAccess {
                         services: services.clone(),
@@ -1102,6 +1124,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         thread_id: id,
         profile: super::runner_tools::PermissionProfile::Review,
         trusted,
+        disabled_tools: Vec::new(),
         grants: loaded.grants.clone(),
         git: None,
     };
@@ -1203,6 +1226,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         thread_id: id,
         profile: super::runner_tools::PermissionProfile::Auto,
         trusted,
+        disabled_tools: Vec::new(),
         grants: loaded.grants.clone(),
         git: None,
     };

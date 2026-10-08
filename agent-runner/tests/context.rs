@@ -3,6 +3,26 @@ use std::fs;
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn repository_config_is_read_from_project_root_when_present() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let nested = root.join("crates/app");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    let config = "permission_profile = \"read-only\"\ndisabled_tools = [\"grep_files\"]\n";
+    fs::write(root.join(".agents/config.toml"), config).unwrap();
+
+    let report = read_context_files(&nested, 32 * 1024).await;
+    assert_eq!(report.config.as_deref(), Some(config));
+
+    let without_config = tempdir().unwrap();
+    fs::create_dir_all(without_config.path().join(".git")).unwrap();
+    let report = read_context_files(without_config.path(), 32 * 1024).await;
+    assert_eq!(report.config, None);
+}
+
+#[tokio::test]
 async fn docs_are_collected_from_the_project_root_down_to_cwd() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");

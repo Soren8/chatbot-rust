@@ -19,6 +19,7 @@ use chatbot_core::{
         ItemStatus, OutputRef, SandboxSummary, ThreadItem, UserInput,
     },
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -40,9 +41,51 @@ pub struct RunnerWorkspace {
     pub profile: PermissionProfile,
     /// Untrusted workspaces load no project docs or skills.
     pub trusted: bool,
+    pub disabled_tools: Vec<String>,
     pub grants: Arc<super::grants::ExecGrants>,
     /// Set when a GitHub repository is attached; registers the git tools.
     pub git: Option<super::repositories::GitAccess>,
+}
+
+#[derive(Deserialize)]
+struct RepoConfig {
+    permission_profile: Option<String>,
+    #[serde(default)]
+    disabled_tools: Vec<String>,
+}
+
+pub fn parse_repo_config(text: &str) -> Option<(Option<PermissionProfile>, Vec<String>)> {
+    let mut value: toml::Value = match toml::from_str(text) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "ignoring invalid repository agent config");
+            return None;
+        }
+    };
+    if let Some(table) = value.as_table_mut() {
+        for key in table.keys().filter(|key| **key != "permission_profile" && **key != "disabled_tools") {
+            tracing::warn!(key, "ignoring unknown repository agent config key");
+        }
+        table.retain(|key, _| key == "permission_profile" || key == "disabled_tools");
+    }
+    let config: RepoConfig = match value.try_into() {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(%error, "ignoring invalid repository agent config");
+            return None;
+        }
+    };
+    let profile = match config.permission_profile {
+        Some(value) => match PermissionProfile::parse(Some(&value)) {
+            Some(profile) => Some(profile),
+            None => {
+                tracing::warn!(profile = %value, "ignoring invalid repository permission profile");
+                None
+            }
+        },
+        None => None,
+    };
+    Some((profile, config.disabled_tools))
 }
 
 /// The UI's access preset (agent-loop.md §11.2), stored as
@@ -56,7 +99,29 @@ pub enum PermissionProfile {
     Review,
 }
 
+pub fn stricter_profile(
+    requested: PermissionProfile,
+    repository: PermissionProfile,
+) -> PermissionProfile {
+    if requested == PermissionProfile::Review {
+        return PermissionProfile::Review;
+    }
+    if requested.rank() <= repository.rank() {
+        requested
+    } else {
+        repository
+    }
+}
+
 impl PermissionProfile {
+    fn rank(self) -> u8 {
+        match self {
+            Self::ReadOnly | Self::Review => 0,
+            Self::Auto => 1,
+            Self::FullAuto => 2,
+        }
+    }
+
     pub fn parse(value: Option<&str>) -> Option<Self> {
         match value {
             None | Some("auto") => Some(Self::Auto),
@@ -91,7 +156,7 @@ pub async fn context_items(workspace: &RunnerWorkspace, input: &[UserInput]) -> 
     if !workspace.trusted {
         return Vec::new();
     }
-    let (_, docs, skills) = match workspace
+    let (_, docs, skills, _) = match workspace
         .client
         .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
         .await
@@ -197,7 +262,7 @@ impl ToolHandler for LoadSkillTool {
                 .read_context_files(workspace.cwd.to_string_lossy(), PROJECT_DOC_MAX_BYTES)
                 .await
             {
-                Ok((_, _, skills)) => skills,
+                Ok((_, _, skills, _)) => skills,
                 Err(error) => return failure(format!("reading skills failed: {error}")),
             };
             match skills.iter().find(|skill| skill.name == name) {
@@ -303,6 +368,17 @@ pub fn handlers(
                     )
                 }),
         )
+        .filter(|handler| {
+            fn name(spec: &ToolSpec) -> &str {
+                match spec {
+                    ToolSpec::Function { name, .. } | ToolSpec::Custom { name, .. } => name,
+                }
+            }
+            !workspace
+                .disabled_tools
+                .iter()
+                .any(|disabled| disabled == name(&handler.spec()))
+        })
         .collect()
 }
 

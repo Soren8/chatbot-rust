@@ -30,7 +30,7 @@ use chatbot_server::{
     resolve_static_root,
     runners::{ConnectFuture, RunnerConnector, RunnerRegistry},
     services::AppServices,
-    threads::hub::ThreadHub,
+    threads::{hub::ThreadHub, runner_tools::{self, PermissionProfile}},
 };
 use serde_json::{json, Value};
 use tokio::{
@@ -915,6 +915,77 @@ async fn workspaces_with_a_running_thread_cannot_be_deleted() {
     .unwrap();
     let (status, body) = setup.delete(&alice, &target, confirm).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn repository_config_restricts_native_turns() {
+    let _guard = serial();
+    let patch = json!({"input":"*** Begin Patch\n*** Add File: patched.txt\n+hi\n*** End Patch\n"});
+    let (port, requests) = model_server(vec![
+        tool_call("apply_patch", patch),
+        message("done"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(
+        workspace.join(".agents/config.toml"),
+        r#"permission_profile = "read-only"
+disabled_tools = ["grep_files"]
+"#,
+    )
+    .unwrap();
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/turns"),
+            json!({
+                "input":[{"type":"text","text":"patch it"}],
+                "settings":{"model":"local","permission_profile":"full-auto"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let seen = run_turn(&setup, &alice, &path, &mut events, |kind| {
+        panic!("unexpected approval: {kind:?}")
+    })
+    .await;
+
+    assert!(!seen
+        .iter()
+        .any(|event| matches!(event.body, EventBody::ApprovalRequested { .. })));
+    assert!(!workspace.join("patched.txt").exists());
+    let request = requests.lock().unwrap()[0].clone();
+    let names: Vec<&str> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"read_file"), "{names:?}");
+    assert!(!names.contains(&"grep_files"), "{names:?}");
+
+    let config = r#"
+permission_profile = "read-only"
+disabled_tools = ["exec_command", "load_skill", "repo_status"]
+"#;
+    let parsed = runner_tools::parse_repo_config(config).unwrap();
+    assert_eq!(parsed.0, Some(PermissionProfile::ReadOnly));
+    assert_eq!(parsed.1, vec!["exec_command", "load_skill", "repo_status"]);
+    assert_eq!(
+        runner_tools::stricter_profile(PermissionProfile::FullAuto, PermissionProfile::Auto),
+        PermissionProfile::Auto
+    );
+    assert_eq!(
+        runner_tools::stricter_profile(PermissionProfile::Review, PermissionProfile::FullAuto),
+        PermissionProfile::Review
+    );
 }
 
 #[tokio::test]

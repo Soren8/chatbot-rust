@@ -430,13 +430,13 @@ impl RunnerClient {
         }
     }
 
-    /// `(project_root, docs, skills)` for `cwd`; see
+    /// `(project_root, docs, skills, config)` for `cwd`; see
     /// [`RunnerBody::ContextFilesReport`].
     pub async fn read_context_files(
         &self,
         cwd: impl Into<String>,
         max_bytes: u32,
-    ) -> Result<(Option<String>, Vec<ContextDoc>, Vec<SkillEntry>), ClientError> {
+    ) -> Result<(Option<String>, Vec<ContextDoc>, Vec<SkillEntry>, Option<String>), ClientError> {
         match self
             .request(RunnerBody::ReadContextFiles {
                 cwd: cwd.into(),
@@ -448,7 +448,8 @@ impl RunnerClient {
                 project_root,
                 docs,
                 skills,
-            } => Ok((project_root, docs, skills)),
+                config,
+            } => Ok((project_root, docs, skills, config)),
             _ => Err(ClientError::Frame("unexpected context files reply".to_owned())),
         }
     }

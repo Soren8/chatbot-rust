@@ -207,6 +207,8 @@ pub enum RunnerBody {
         project_root: Option<String>,
         docs: Vec<ContextDoc>,
         skills: Vec<SkillEntry>,
+        #[serde(default)]
+        config: Option<String>,
     },
     Error {
         code: String,
