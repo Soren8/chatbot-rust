@@ -66,15 +66,86 @@ impl ThreadHub {
             requests: Arc::new(super::requests::ServerRequestBroker::new(owner.to_owned(), id, self.log.clone())),
             events: broadcast::channel(1024).0,
         });
-        let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = cache.get(&id) {
-            if existing.owner == owner {
-                return Ok(existing.clone());
+        {
+            let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.get(&id) {
+                if existing.owner == owner {
+                    return Ok(existing.clone());
+                }
+                return Err(LogError::NotFound);
             }
-            return Err(LogError::NotFound);
+            cache.insert(id, loaded.clone());
         }
-        cache.insert(id, loaded.clone());
+        if let Err(error) = self.recover(&loaded).await {
+            tracing::warn!(%error, thread = %id, "recovering an interrupted turn failed");
+        }
         Ok(loaded)
+    }
+
+    /// Completes a turn that a previous process left open as `Interrupted`
+    /// (architecture.md §7). Its pending requests died with that process, so
+    /// they are dropped and open approvals resolve as aborted.
+    async fn recover(&self, loaded: &Arc<LoadedThread>) -> Result<(), LogError> {
+        let log = self.log.clone();
+        let owner = loaded.owner.clone();
+        let id = loaded.id;
+        let run_key = loaded.run_key.clone();
+        let (open, approvals) = tokio::task::spawn_blocking(move || {
+            let mut open = None;
+            let mut approvals = Vec::new();
+            for record in log.read(&owner, id, &run_key, 0, usize::MAX)? {
+                let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
+                match event.body {
+                    EventBody::TurnStarted { turn } => {
+                        open = Some(turn);
+                        approvals.clear();
+                    }
+                    EventBody::TurnCompleted { .. } => open = None,
+                    EventBody::ApprovalRequested { request } => approvals.push(request.id),
+                    EventBody::ApprovalResolved { request_id, .. } => {
+                        approvals.retain(|pending| *pending != request_id)
+                    }
+                    _ => {}
+                }
+            }
+            for pending in log.pending(&owner)? {
+                if pending.thread_id == id {
+                    log.remove_pending(&owner, pending.request_id)?;
+                }
+            }
+            Ok::<_, LogError>((open, approvals))
+        })
+        .await
+        .map_err(|e| LogError::Storage(e.to_string()))??;
+        let Some(mut turn) = open else {
+            return Ok(());
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        turn.status = agent_thread::TurnStatus::Interrupted;
+        turn.completed_at_ms = Some(now);
+        let turn_id = turn.id;
+        let mut events: Vec<EventBody> = approvals
+            .into_iter()
+            .map(|request_id| EventBody::ApprovalResolved {
+                request_id,
+                decision: agent_thread::ReviewDecision::Abort,
+            })
+            .collect();
+        events.push(EventBody::ItemCompleted {
+            item: agent_thread::ThreadItem::Notice {
+                id: agent_thread::ItemId(format!("{turn_id}:restart")),
+                level: agent_thread::NoticeLevel::Warning,
+                text: "The server restarted while this turn was running.".into(),
+            },
+        });
+        events.push(EventBody::TurnCompleted { turn });
+        loaded
+            .emit_many(self.log.clone(), Some(turn_id), EventOrigin::Control, events, now)
+            .await
+            .map(|_| ())
     }
 
     pub fn unload(&self, id: ThreadId) {
@@ -297,5 +368,100 @@ mod tests {
         }
         assert_eq!(received[0], (1..=32).collect::<Vec<_>>());
         assert_eq!(received[0], received[1]);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turns_left_open_by_a_restart_complete_as_interrupted() {
+        use chatbot_core::{
+            agent_log::{PendingRequest, RequestId},
+            agent_thread::{TurnStatus, TurnSummary},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(AgentLog::open(dir.path()).unwrap());
+        let key = EncryptionKey::from_header_value("hub-restart-key").unwrap();
+        let (index, _) = log
+            .create_thread(
+                NewThread {
+                    owner: "alice".into(),
+                    conversation_id: None,
+                    runtime: RuntimeKind::Native,
+                    privacy: PrivacyLevel::Private,
+                    custody: chatbot_core::agent_log::CustodyMode::RunKey,
+                },
+                &key,
+                1,
+            )
+            .unwrap();
+        let turn_id = TurnId::new();
+        let request_id = RequestId::new();
+        let before = ThreadHub::new(log.clone())
+            .load("alice", index.id, &key)
+            .await
+            .unwrap();
+        before
+            .emit_many(
+                log.clone(),
+                Some(turn_id),
+                EventOrigin::Native,
+                vec![
+                    EventBody::TurnStarted {
+                        turn: TurnSummary {
+                            id: turn_id,
+                            ordinal: 0,
+                            status: TurnStatus::InProgress,
+                            started_at_ms: 2,
+                            completed_at_ms: None,
+                            usage: Default::default(),
+                            model: "local".into(),
+                        },
+                    },
+                    EventBody::UserInputRequested {
+                        request_id,
+                        questions: Vec::new(),
+                    },
+                ],
+                2,
+            )
+            .await
+            .unwrap();
+        log.put_pending(
+            "alice",
+            &PendingRequest {
+                request_id,
+                thread_id: index.id,
+                kind: "user_input".into(),
+                created_at_ms: 2,
+            },
+        )
+        .unwrap();
+
+        let after = ThreadHub::new(log.clone())
+            .load("alice", index.id, &key)
+            .await
+            .unwrap();
+
+        let events: Vec<_> = log
+            .read("alice", index.id, &after.run_key, 0, usize::MAX)
+            .unwrap()
+            .iter()
+            .map(|record| agent_thread::decode(index.id, record).unwrap())
+            .collect();
+        let last = events.last().unwrap();
+        assert_eq!(last.turn_id, Some(turn_id));
+        let EventBody::TurnCompleted { turn } = &last.body else {
+            panic!("{events:#?}");
+        };
+        assert_eq!(turn.status, TurnStatus::Interrupted);
+        assert!(turn.completed_at_ms.is_some());
+        assert!(log.pending("alice").unwrap().is_empty());
+
+        let again = ThreadHub::new(log.clone())
+            .load("alice", index.id, &key)
+            .await
+            .unwrap();
+        let count = log
+            .read("alice", index.id, &again.run_key, 0, usize::MAX)
+            .unwrap()
+            .len();
+        assert_eq!(count, events.len(), "recovery runs once");
     }
 }

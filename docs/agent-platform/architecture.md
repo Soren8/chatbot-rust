@@ -330,3 +330,10 @@ a wiring decision (`agent-loop.md` §2.5).
   thread state); different threads proceed concurrently. No global mutex.
 - Horizontal scaling would require moving thread ownership leases into shared
   storage; not in scope until a second control-plane instance is needed.
+
+The first load of a thread in a process (the user's key is needed to unlock
+its log) completes a turn the previous process left open with status
+`interrupted` and a warning notice. Approvals still open in that turn resolve
+as `abort`, and the thread's entries in the pending-request table are dropped,
+since the waiters that would have received their answers are gone. The user
+continues the work with a new turn.
