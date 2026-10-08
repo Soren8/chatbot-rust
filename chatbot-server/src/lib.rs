@@ -15,6 +15,7 @@ use tracing::{error, info};
 
 mod background;
 mod agent_connections;
+pub mod threads;
 pub use background::{
     spawn_session_purge_task_with_identity, spawn_session_purge_task_with_services,
 };
@@ -106,7 +107,11 @@ pub fn compose_services(
         .with_connection_service(chatbot_core::agent_connections::ConnectionService::open(
             &app_config.host_data_dir,
             accounts,
-        ).map_err(|err| anyhow::anyhow!("Unable to open connection storage: {err}"))?))
+        ).map_err(|err| anyhow::anyhow!("Unable to open connection storage: {err}"))?)
+        .with_thread_hub(Arc::new(threads::hub::ThreadHub::new(Arc::new(
+            chatbot_core::agent_log::AgentLog::open(&app_config.host_data_dir)
+                .map_err(|err| anyhow::anyhow!("Unable to open agent thread storage: {err}"))?,
+        )))))
 }
 
 async fn set_cross_origin_isolation_headers(
@@ -398,6 +403,9 @@ pub fn build_router_with_services(
         .route("/agent_connections", get(agent_connections::list).post(agent_connections::create))
         .route("/agent_connections/{id}", axum::routing::patch(agent_connections::update).delete(agent_connections::delete))
         .route("/agent_connections/{id}/check", post(agent_connections::check))
+        .route("/threads", get(threads::list).post(threads::create))
+        .route("/threads/{id}", get(threads::get).patch(threads::patch).delete(threads::delete))
+        .route("/threads/{id}/events", get(threads::events))
         .route("/create_set", post(sets::handle_create_set))
         .route("/fork_set", post(sets::handle_fork_set))
         .route("/set_privacy", post(sets::handle_set_privacy))

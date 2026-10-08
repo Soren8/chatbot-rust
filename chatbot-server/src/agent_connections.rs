@@ -100,19 +100,29 @@ fn map_check(err: agent_egress::EgressError) -> HttpError {
     }
 }
 
+pub(crate) fn authorize_agent<'a>(
+    services: &AppServices,
+    data: &'a DataRequestContext,
+    feature: &'static str,
+) -> Result<VerifiedDataContext<'a>, HttpError> {
+    let verified = data.require_authenticated(services.chat())?;
+    let policy = app_config().external_connections.clone();
+    if !policy.enabled || !policy.allowed_users.iter().any(|user| user == verified.username()) {
+        return Err(api_error(StatusCode::FORBIDDEN, format!("{feature}_forbidden")));
+    }
+    let users = services.accounts().users().map_err(|err| map_user_store_err(err, "agent_connections::users", "Unable to check account"))?;
+    if !users.has_key_verifier(verified.username()).map_err(|err| map_user_store_err(err, "agent_connections::account", "Unable to check account"))? {
+        return Err(api_error(StatusCode::FORBIDDEN, format!("{feature}_forbidden")));
+    }
+    Ok(verified)
+}
+
 fn authorized<'a>(
     services: &AppServices,
     data: &'a DataRequestContext,
 ) -> Result<(VerifiedDataContext<'a>, ConnectionService, ExternalConnectionsConfig), HttpError> {
-    let verified = data.require_authenticated(services.chat())?;
+    let verified = authorize_agent(services, data, "agent_connections")?;
     let policy = app_config().external_connections.clone();
-    if !policy.enabled || !policy.allowed_users.iter().any(|user| user == verified.username()) {
-        return Err(api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"));
-    }
-    let users = services.accounts().users().map_err(|err| map_user_store_err(err, "agent_connections::users", "Unable to check account"))?;
-    if !users.has_key_verifier(verified.username()).map_err(|err| map_user_store_err(err, "agent_connections::account", "Unable to check account"))? {
-        return Err(api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"));
-    }
     let connections = services.connections().cloned().ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"))?;
     Ok((verified, connections, policy))
 }

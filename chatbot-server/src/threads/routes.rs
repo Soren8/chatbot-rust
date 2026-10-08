@@ -1,0 +1,541 @@
+use axum::{
+    body::{self, Body},
+    http::{header, Request, Response, StatusCode, Uri},
+};
+use chatbot_core::{
+    agent_log::{
+        CustodyMode, LogError, NewThread, RuntimeKind, ThreadId, ThreadIndex, ThreadStatus,
+    },
+    agent_thread::{self, EventBody, EventOrigin, ThreadSettings, ThreadSummary},
+    config::PrivacyLevel,
+    enc_key::EncryptionKey,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{convert::Infallible, sync::Arc, time::Duration};
+use tokio::time::{interval, MissedTickBehavior};
+
+use crate::{
+    agent_connections::authorize_agent,
+    http_error::{api_error, api_error_json, HttpError},
+    request_context::{extract_cookie, extract_csrf, DataRequestContext, VerifiedDataContext},
+    services::AppServices,
+};
+
+const MAX_BODY: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateInput {
+    runtime: RuntimeKind,
+    privacy: PrivacyLevel,
+    custody: CustodyMode,
+    settings: ThreadSettings,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchInput {
+    expected_version: u64,
+    title: Option<String>,
+    settings: Option<ThreadSettings>,
+    status: Option<ThreadStatus>,
+}
+
+fn csrf(
+    services: &AppServices,
+    headers: &axum::http::HeaderMap,
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
+    if !services
+        .identity()
+        .validate_csrf_token(cookie, extract_csrf(headers))
+        .map_err(|err| crate::http_error::map_session_err(err, "threads::csrf"))?
+    {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing CSRF token",
+        ));
+    }
+    Ok(())
+}
+
+fn context(
+    services: &AppServices,
+    headers: &axum::http::HeaderMap,
+    cookie: Option<&str>,
+) -> Result<DataRequestContext, HttpError> {
+    DataRequestContext::resolve(services.identity(), headers, cookie, "threads::session")
+}
+
+fn mutation_context(
+    services: &AppServices,
+    headers: &axum::http::HeaderMap,
+) -> Result<DataRequestContext, HttpError> {
+    let cookie = extract_cookie(headers);
+    csrf(services, headers, cookie.as_deref())?;
+    context(services, headers, cookie.as_deref())
+}
+
+fn authorized<'a>(
+    services: &AppServices,
+    data: &'a DataRequestContext,
+) -> Result<VerifiedDataContext<'a>, HttpError> {
+    authorize_agent(services, data, "agent_threads")
+}
+
+async fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, HttpError> {
+    let bytes = body::to_bytes(body, MAX_BODY)
+        .await
+        .map_err(|_| api_error(StatusCode::PAYLOAD_TOO_LARGE, "thread_body_too_large"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"))
+}
+
+fn map_log(err: LogError) -> HttpError {
+    match err {
+        LogError::NotFound => api_error(StatusCode::NOT_FOUND, "thread_not_found"),
+        LogError::KeyRejected => api_error(StatusCode::UNAUTHORIZED, "Invalid encryption key."),
+        LogError::VersionConflict { current } => api_error_json(
+            StatusCode::CONFLICT,
+            json!({"error":"thread_version_conflict","current_version":current}),
+        ),
+        LogError::InvalidInput => api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"),
+        LogError::Storage(_)
+        | LogError::Corrupt
+        | LogError::Unsupported
+        | LogError::UnsupportedSchema => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread_storage_unavailable",
+        ),
+    }
+}
+
+fn hub(services: &AppServices) -> Result<Arc<crate::threads::hub::ThreadHub>, HttpError> {
+    services
+        .thread_hub()
+        .cloned()
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_threads_forbidden"))
+}
+
+fn json_response(status: StatusCode, value: Value) -> Result<Response<Body>, HttpError> {
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_response_failed"))?;
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_response_failed"))
+}
+
+fn summary(index: &ThreadIndex, settings: ThreadSettings) -> ThreadSummary {
+    ThreadSummary {
+        id: index.id,
+        runtime: index.runtime,
+        privacy: format!("{:?}", index.privacy).to_lowercase(),
+        custody: index.custody,
+        settings,
+        status: index.status,
+        created_at_ms: index.created_at_ms,
+        updated_at_ms: index.updated_at_ms,
+    }
+}
+
+fn view(
+    log: &chatbot_core::agent_log::AgentLog,
+    owner: &str,
+    id: ThreadId,
+    key: &EncryptionKey,
+) -> Result<Value, LogError> {
+    let index = log.get_thread(owner, id)?.ok_or(LogError::NotFound)?;
+    let run = log.unlock(owner, id, key)?;
+    let records = log.read(owner, id, &run, 0, usize::MAX)?;
+    let title = log.title(owner, id, &run)?;
+    let mut settings = None;
+    for record in records {
+        let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
+        match event.body {
+            EventBody::ThreadStarted { thread } => settings = Some(thread.settings),
+            EventBody::ThreadSettingsChanged { settings: value } => settings = Some(value),
+            _ => {}
+        }
+    }
+    let settings = settings.unwrap_or(ThreadSettings {
+        model: String::new(),
+        reasoning_effort: None,
+        collaboration_mode: None,
+    });
+    Ok(json!({
+        "thread": summary(&index, settings),
+        "title": title,
+        "version": index.version,
+        "head_seq": index.head_seq,
+    }))
+}
+
+async fn view_blocking(
+    log: Arc<chatbot_core::agent_log::AgentLog>,
+    owner: String,
+    id: ThreadId,
+    key: EncryptionKey,
+) -> Result<Value, HttpError> {
+    tokio::task::spawn_blocking(move || view(&log, &owner, id, &key))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "thread_storage_unavailable",
+            )
+        })?
+        .map_err(map_log)
+}
+
+pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let input: CreateInput = parse(body).await?;
+    let owner = verified.username().to_owned();
+    let key = verified.key().clone();
+    let log = hub.log();
+    let now = now_ms();
+    let (index, _run_key) = tokio::task::spawn_blocking(move || {
+        log.create_thread(
+            NewThread {
+                owner: owner.clone(),
+                conversation_id: None,
+                runtime: input.runtime,
+                privacy: input.privacy,
+                custody: input.custody,
+            },
+            &key,
+            now,
+        )
+    })
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread_storage_unavailable",
+        )
+    })?
+    .map_err(map_log)?;
+    let id = index.id;
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    loaded
+        .emit(
+            hub.log(),
+            None,
+            EventOrigin::Control,
+            EventBody::ThreadStarted {
+                thread: summary(&index, input.settings),
+            },
+            now,
+        )
+        .await
+        .map_err(map_log)?;
+    if let Some(title) = input.title {
+        let log = hub.log();
+        let owner = verified.username().to_owned();
+        let run = loaded.run_key.clone();
+        tokio::task::spawn_blocking(move || log.set_title(&owner, id, &run, &title))
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "thread_storage_unavailable",
+                )
+            })?
+            .map_err(map_log)?;
+    }
+    let result = view_blocking(
+        hub.log(),
+        verified.username().to_owned(),
+        id,
+        verified.key().clone(),
+    )
+    .await?;
+    json_response(StatusCode::CREATED, result)
+}
+
+pub async fn list(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let services = AppServices::from_extensions(request.extensions());
+    let cookie = extract_cookie(request.headers());
+    let data = context(&services, request.headers(), cookie.as_deref())?;
+    let verified = authorized(&services, &data)?;
+    let hub = hub(&services)?;
+    let owner = verified.username().to_owned();
+    let log = hub.log();
+    let indexes = tokio::task::spawn_blocking(move || log.list_threads(&owner))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "thread_storage_unavailable",
+            )
+        })?
+        .map_err(map_log)?;
+    let mut threads = Vec::with_capacity(indexes.len());
+    for index in indexes {
+        threads.push(
+            view_blocking(
+                hub.log(),
+                verified.username().to_owned(),
+                index.id,
+                verified.key().clone(),
+            )
+            .await?,
+        );
+    }
+    json_response(StatusCode::OK, json!(threads))
+}
+
+pub async fn get(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let services = AppServices::from_extensions(request.extensions());
+    let cookie = extract_cookie(request.headers());
+    let data = context(&services, request.headers(), cookie.as_deref())?;
+    let verified = authorized(&services, &data)?;
+    let id = parse_id(&request.uri())?;
+    let result = view_blocking(
+        hub(&services)?.log(),
+        verified.username().to_owned(),
+        id,
+        verified.key().clone(),
+    )
+    .await?;
+    json_response(StatusCode::OK, result)
+}
+
+pub async fn patch(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let input: PatchInput = parse(body).await?;
+    let id = parse_id(&parts.uri)?;
+    let owner = verified.username().to_owned();
+    let log = hub.log();
+    let expected = input.expected_version;
+    let status = input.status;
+    let now = now_ms();
+    tokio::task::spawn_blocking(move || {
+        log.update_thread(&owner, id, expected, now, |row| {
+            if let Some(status) = status {
+                row.status = status;
+            }
+        })
+    })
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread_storage_unavailable",
+        )
+    })?
+    .map_err(map_log)?;
+    if let Some(title) = input.title {
+        let loaded = hub
+            .load(verified.username(), id, verified.key())
+            .await
+            .map_err(map_log)?;
+        let log = hub.log();
+        let owner = verified.username().to_owned();
+        let run = loaded.run_key.clone();
+        tokio::task::spawn_blocking(move || log.set_title(&owner, id, &run, &title))
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "thread_storage_unavailable",
+                )
+            })?
+            .map_err(map_log)?;
+    }
+    if let Some(settings) = input.settings {
+        hub.load(verified.username(), id, verified.key())
+            .await
+            .map_err(map_log)?
+            .emit(
+                hub.log(),
+                None,
+                EventOrigin::Control,
+                EventBody::ThreadSettingsChanged { settings },
+                now,
+            )
+            .await
+            .map_err(map_log)?;
+    }
+    let result = view_blocking(
+        hub.log(),
+        verified.username().to_owned(),
+        id,
+        verified.key().clone(),
+    )
+    .await?;
+    json_response(StatusCode::OK, result)
+}
+
+pub async fn delete(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let services = AppServices::from_extensions(request.extensions());
+    let data = mutation_context(&services, request.headers())?;
+    let verified = authorized(&services, &data)?;
+    let id = parse_id(request.uri())?;
+    let hub = hub(&services)?;
+    let owner = verified.username().to_owned();
+    let log = hub.log();
+    let removed = tokio::task::spawn_blocking(move || log.delete_thread(&owner, id))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "thread_storage_unavailable",
+            )
+        })?
+        .map_err(map_log)?;
+    if !removed {
+        return Err(api_error(StatusCode::NOT_FOUND, "thread_not_found"));
+    }
+    hub.unload(id);
+    Ok(Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap())
+}
+
+pub async fn events(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let services = AppServices::from_extensions(request.extensions());
+    let cookie = extract_cookie(request.headers());
+    let data = context(&services, request.headers(), cookie.as_deref())?;
+    let verified = authorized(&services, &data)?;
+    let id = parse_id(request.uri())?;
+    let hub = hub(&services)?;
+    let after = request
+        .headers()
+        .get("Last-Event-ID")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| {
+            request.uri().query().and_then(|q| {
+                q.split('&')
+                    .find_map(|p| p.strip_prefix("after_seq=")?.parse().ok())
+            })
+        })
+        .unwrap_or(0);
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    let mut receiver = loaded.events.subscribe();
+    let owner = verified.username().to_owned();
+    let key = verified.key().clone();
+    let log = hub.log();
+    let (_index, run_key, replay) = tokio::task::spawn_blocking(move || {
+        let index = log.get_thread(&owner, id)?.ok_or(LogError::NotFound)?;
+        let run = log.unlock(&owner, id, &key)?;
+        let records = log.read(&owner, id, &run, after, usize::MAX)?;
+        Ok::<_, LogError>((index, run, records))
+    })
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread_storage_unavailable",
+        )
+    })?
+    .map_err(map_log)?;
+    let mut initial = Vec::with_capacity(replay.len());
+    let mut next = after;
+    for record in replay {
+        let event = agent_thread::decode(id, &record).map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "thread_storage_unavailable",
+            )
+        })?;
+        next = next.max(event.seq);
+        initial.push(serde_json::to_string(&event).map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "thread_storage_unavailable",
+            )
+        })?);
+    }
+    let log = hub.log();
+    let owner = verified.username().to_owned();
+    let run_key = run_key.clone();
+    let stream = async_stream::stream! {
+        for line in initial.drain(..) {
+            yield Ok::<_, Infallible>(format!("{line}\n"));
+        }
+        let mut heartbeat = interval(Duration::from_secs(5));
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                event = receiver.recv() => match event {
+                    Ok(event) if event.seq > next => {
+                        next = event.seq;
+                        if let Ok(line) = serde_json::to_string(&*event) {
+                            yield Ok(format!("{line}\n"));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let log = log.clone();
+                        let owner = owner.clone();
+                        let run_key = run_key.clone();
+                        let records = tokio::task::spawn_blocking(move || {
+                            log.read(&owner, id, &run_key, next, usize::MAX)
+                        }).await;
+                        let Ok(Ok(records)) = records else { break };
+                        for record in records {
+                            let Ok(event) = agent_thread::decode(id, &record) else { break };
+                            if event.seq > next {
+                                next = event.seq;
+                                if let Ok(line) = serde_json::to_string(&event) {
+                                    yield Ok(format!("{line}\n"));
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = heartbeat.tick() => yield Ok("{\"type\":\"heartbeat\"}\n".to_owned()),
+            }
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from_stream(stream))
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_stream_failed"))
+}
+
+fn parse_id(uri: &Uri) -> Result<ThreadId, HttpError> {
+    let mut segments = uri.path().rsplit('/');
+    let raw = segments.next().unwrap_or("");
+    let raw = if raw == "events" {
+        segments.next().unwrap_or("")
+    } else {
+        raw
+    };
+    serde_json::from_str::<ThreadId>(&format!("\"{raw}\""))
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_id"))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

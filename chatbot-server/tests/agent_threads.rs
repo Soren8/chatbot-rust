@@ -1,0 +1,487 @@
+use std::{sync::Arc, sync::Mutex, sync::OnceLock};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use chatbot_core::{
+    account_service::AccountService,
+    agent_log::AgentLog,
+    session::{ChatService, ChatSessionStore},
+    session_identity::HttpSessionStore,
+};
+use chatbot_server::{
+    build_router_with_services, identity::RequestIdentity, resolve_static_root,
+    services::AppServices, threads::hub::ThreadHub,
+};
+use futures_util::{Stream, StreamExt};
+use serde_json::{json, Value};
+use tokio::time::{timeout, Duration};
+use tower::ServiceExt;
+
+mod common;
+
+const ALICE: &str = "thread_alice";
+const BOB: &str = "thread_bob";
+const KEY_A: &str = "test-fernet-key-thread-alice";
+const KEY_B: &str = "test-fernet-key-thread-bob";
+const CAROL: &str = "thread_carol";
+const KEY_C: &str = "test-fernet-key-thread-carol";
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct Actor {
+    cookie: String,
+    csrf: String,
+    key: String,
+}
+
+struct Setup {
+    _workspace: common::TestWorkspace,
+    app: Router,
+    identity: Arc<HttpSessionStore>,
+}
+
+impl Setup {
+    fn new() -> Self {
+        std::env::set_var("SECRET_KEY", "agent-thread-integration-test-secret");
+        let config = format!(
+            r#"
+llms:
+  - provider_name: default
+    type: openai
+    model_name: gpt-test
+    base_url: https://api.openai.com/v1
+    api_key: "${{OPENAI_API_KEY}}"
+external_connections:
+  enabled: true
+  allowed_users: [{ALICE}, {BOB}]
+  allow_public_https: true
+  targets: []
+"#
+        );
+        let workspace = common::TestWorkspace::with_config(&config);
+        let accounts = AccountService::with_root_and_secret(
+            workspace.path().join("accounts"),
+            "agent-thread-verifier-secret",
+        );
+        let users = accounts.users().unwrap();
+        users.ensure_key_verifier(ALICE, KEY_A.as_bytes()).unwrap();
+        users.ensure_key_verifier(BOB, KEY_B.as_bytes()).unwrap();
+        users.ensure_key_verifier(CAROL, KEY_C.as_bytes()).unwrap();
+        let identity = Arc::new(HttpSessionStore::new(3600));
+        let chat = ChatService::with_storage_and_accounts(
+            Arc::new(ChatSessionStore::new(3600, "You are helpful".into())),
+            workspace.path().to_path_buf(),
+            accounts.clone(),
+        );
+        let log = Arc::new(AgentLog::open(workspace.path()).unwrap());
+        let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
+            identity.clone(),
+            true,
+        ))
+        .with_chat_service(chat)
+        .with_account_service(accounts)
+        .with_thread_hub(Arc::new(ThreadHub::new(log)));
+        let app = build_router_with_services(resolve_static_root(), services);
+        Self {
+            _workspace: workspace,
+            app,
+            identity,
+        }
+    }
+
+    fn actor(&self, username: &str, secret: &str) -> Actor {
+        let login = self.identity.finalize_login(None, username, true).unwrap();
+        Actor {
+            cookie: common::extract_cookie(&login.set_cookie),
+            csrf: login.csrf_token,
+            key: secret.into(),
+        }
+    }
+
+    async fn call(
+        &self,
+        actor: Option<&Actor>,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(actor) = actor {
+            request = request
+                .header(header::COOKIE, &actor.cookie)
+                .header("X-Enc-Key", &actor.key);
+            if method != Method::GET {
+                request = request.header("X-CSRF-Token", &actor.csrf);
+            }
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| json!({"raw":String::from_utf8_lossy(&bytes)}))
+        };
+        (status, value)
+    }
+
+    async fn call_without_csrf(
+        &self,
+        actor: &Actor,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> StatusCode {
+        self.app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &actor.cookie)
+                    .header("X-Enc-Key", &actor.key)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn create(&self, actor: &Actor, title: &str, model: &str) -> Value {
+        let (status, result) = self
+            .call(
+                Some(actor),
+                Method::POST,
+                "/threads",
+                json!({
+                    "runtime":"native", "privacy":"private", "custody":"attended",
+                    "title":title, "settings":{"model":model}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        result
+    }
+}
+
+fn thread_path(result: &Value) -> String {
+    format!("/threads/{}", result["thread"]["id"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn thread_lifecycle_authorization_patch_events_and_delete() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let bob = setup.actor(BOB, KEY_B);
+    let created = setup.create(&alice, "Private title", "model-a").await;
+    let path = thread_path(&created);
+    assert_eq!(created["thread"]["settings"]["model"], "model-a");
+    assert_eq!(created["version"], 1);
+    assert_eq!(created["title"], "Private title");
+
+    let (status, listed) = setup
+        .call(Some(&alice), Method::GET, "/threads", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["thread"]["id"], created["thread"]["id"]);
+    assert_eq!(listed[0]["thread"]["settings"]["model"], "model-a");
+    assert_eq!(listed[0]["title"], "Private title");
+
+    let (status, detail) = setup
+        .call(Some(&alice), Method::GET, &path, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["thread"]["settings"]["model"], "model-a");
+    assert_eq!(detail["title"], "Private title");
+
+    let (status, _) = setup
+        .call(Some(&bob), Method::GET, &path, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        setup
+            .call(
+                Some(&bob),
+                Method::PATCH,
+                &path,
+                json!({"expected_version":1,"title":"no"})
+            )
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        setup
+            .call(Some(&bob), Method::DELETE, &path, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        setup
+            .call(
+                Some(&bob),
+                Method::GET,
+                &format!("{path}/events"),
+                Value::Null
+            )
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        setup
+            .call(Some(&alice), Method::GET, &path, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        setup
+            .call(Some(&bob), Method::GET, "/threads", Value::Null)
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let (status, updated) = setup.call(Some(&alice), Method::PATCH, &path, json!({
+        "expected_version":1, "title":"Renamed", "settings":{"model":"model-b"}, "status":"running"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["thread"]["settings"]["model"], "model-b");
+    assert_eq!(updated["title"], "Renamed");
+    let (status, conflict) = setup
+        .call(
+            Some(&alice),
+            Method::PATCH,
+            &path,
+            json!({"expected_version":1,"status":"idle"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["current_version"], 2);
+    let (_, reread) = setup
+        .call(Some(&alice), Method::GET, &path, Value::Null)
+        .await;
+    assert_eq!(reread["thread"]["settings"]["model"], "model-b");
+    assert_eq!(reread["title"], "Renamed");
+    assert_eq!(reread["thread"]["status"], "running");
+
+    let response = setup
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{path}/events?after_seq=0"))
+                .header(header::COOKIE, &alice.cookie)
+                .header("X-Enc-Key", &alice.key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/x-ndjson"
+    );
+    let mut first_stream = response.into_body().into_data_stream();
+    let mut pending = Vec::new();
+    let first: Value =
+        serde_json::from_str(&next_line(&mut first_stream, &mut pending).await).unwrap();
+    let second: Value =
+        serde_json::from_str(&next_line(&mut first_stream, &mut pending).await).unwrap();
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["body"]["type"], "thread_started");
+    assert_eq!(second["seq"], 2);
+    assert_eq!(second["body"]["type"], "thread_settings_changed");
+
+    let (status, changed) = setup
+        .call(
+            Some(&alice),
+            Method::PATCH,
+            &path,
+            json!({
+                "expected_version":2, "settings":{"model":"model-c"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let third: Value =
+        serde_json::from_str(&next_line(&mut first_stream, &mut pending).await).unwrap();
+    assert_eq!(third["seq"], 3);
+    assert_eq!(third["body"]["type"], "thread_settings_changed");
+
+    let response = setup
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{path}/events?after_seq=2"))
+                .header(header::COOKIE, &alice.cookie)
+                .header("X-Enc-Key", &alice.key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut second_stream = response.into_body().into_data_stream();
+    let replayed: Value =
+        serde_json::from_str(&next_line(&mut second_stream, &mut Vec::new()).await).unwrap();
+    assert_eq!(replayed["seq"], 3);
+    assert_eq!(replayed["body"]["type"], "thread_settings_changed");
+    drop(first_stream);
+    drop(second_stream);
+
+    let mut invalid = Actor {
+        cookie: alice.cookie.clone(),
+        csrf: "bad".into(),
+        key: alice.key.clone(),
+    };
+    let (status, error) = setup
+        .call(Some(&invalid), Method::DELETE, &path, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{error}");
+    assert_eq!(setup.call(Some(&invalid), Method::POST, "/threads", json!({"runtime":"native","privacy":"private","custody":"attended","settings":{"model":"m"}})).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        setup
+            .call(
+                Some(&invalid),
+                Method::PATCH,
+                &path,
+                json!({"expected_version":2,"status":"idle"})
+            )
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        setup
+            .call_without_csrf(
+                &alice,
+                Method::POST,
+                "/threads",
+                json!({"runtime":"native","privacy":"private","custody":"attended","settings":{"model":"m"}}),
+            )
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        setup
+            .call_without_csrf(
+                &alice,
+                Method::PATCH,
+                &path,
+                json!({"expected_version":2,"status":"idle"}),
+            )
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        setup
+            .call_without_csrf(&alice, Method::DELETE, &path, Value::Null)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    invalid.csrf = alice.csrf.clone();
+    assert_eq!(
+        setup
+            .call(None, Method::GET, "/threads", Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _) = setup
+        .call(Some(&alice), Method::DELETE, &path, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        setup
+            .call(Some(&alice), Method::GET, &path, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        setup
+            .call(Some(&alice), Method::DELETE, &path, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn forbidden_users_and_invalid_keys_are_rejected() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let carol = setup.actor(CAROL, KEY_C);
+    let (status, error) = setup
+        .call(Some(&carol), Method::GET, "/threads", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error"], "agent_threads_forbidden");
+    let (status, error) = setup.call(Some(&carol), Method::POST, "/threads", json!({"runtime":"native","privacy":"private","custody":"attended","settings":{"model":"m"}})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error"], "agent_threads_forbidden");
+    let created = setup.create(&alice, "title", "model").await;
+    let mut bad_key = Actor {
+        cookie: alice.cookie.clone(),
+        csrf: alice.csrf.clone(),
+        key: KEY_B.into(),
+    };
+    let (status, error) = setup
+        .call(Some(&bad_key), Method::GET, "/threads", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{error}");
+    bad_key.key = KEY_A.into();
+    assert_eq!(setup.call(Some(&alice), Method::POST, "/threads", json!({"runtime":"native","privacy":"private","custody":"attended","settings":{"model":"m"}})).await.0, StatusCode::CREATED);
+    assert_eq!(created["thread"]["id"].is_string(), true);
+}
+
+async fn next_line<S>(stream: &mut S, pending: &mut Vec<u8>) -> String
+where
+    S: Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    loop {
+        if let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+            let line = pending.drain(..=newline).collect::<Vec<_>>();
+            return String::from_utf8(line[..line.len() - 1].to_vec()).unwrap();
+        }
+        let frame = timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out waiting for event frame")
+            .expect("event stream ended")
+            .expect("event stream failed");
+        pending.extend_from_slice(&frame);
+    }
+}

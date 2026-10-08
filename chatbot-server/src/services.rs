@@ -40,6 +40,7 @@ use axum::http::Extensions;
 
 use chatbot_core::account_service::AccountService;
 use chatbot_core::agent_connections::ConnectionService;
+use crate::threads::hub::ThreadHub;
 use chatbot_core::config_source::ConfigSource;
 use chatbot_core::rate_limit::{self, RateLimitExceeded, RateLimiter};
 use chatbot_core::session::ChatService;
@@ -74,6 +75,7 @@ pub struct AppServices {
     chat: ChatService,
     accounts: AccountService,
     connections: Option<ConnectionService>,
+    thread_hub: Option<Arc<ThreadHub>>,
     connection_operations: Option<Arc<crate::agent_connections::ConnectionOperations>>,
     generation: GenerationDeps,
     rate_policy: RatePolicy,
@@ -96,6 +98,7 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            thread_hub: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
             rate_policy: RatePolicy::global(),
@@ -123,6 +126,7 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            thread_hub: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
             rate_policy: RatePolicy::global(),
@@ -155,6 +159,7 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            thread_hub: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
             rate_policy: RatePolicy::global(),
@@ -193,6 +198,16 @@ impl AppServices {
     pub fn with_account_service(mut self, accounts: AccountService) -> Self {
         self.accounts = accounts;
         self
+    }
+
+    /// Back this router with an explicit thread hub.
+    pub fn with_thread_hub(mut self, thread_hub: Arc<ThreadHub>) -> Self {
+        self.thread_hub = Some(thread_hub);
+        self
+    }
+
+    pub(crate) fn thread_hub(&self) -> Option<&Arc<ThreadHub>> {
+        self.thread_hub.as_ref()
     }
 
     /// Back this router with an owned connection store; compatibility contexts
