@@ -199,31 +199,52 @@ async fn history_events_are_filtered_but_advance_live_and_replay_cursors() {
     let path = thread_path(&created);
     let id: chatbot_core::agent_log::ThreadId =
         serde_json::from_value(created["thread"]["id"].clone()).unwrap();
-    let loaded = setup.hub.load(ALICE, id, &chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap()).await.unwrap();
+    let loaded = setup
+        .hub
+        .load(
+            ALICE,
+            id,
+            &chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap(),
+        )
+        .await
+        .unwrap();
     let mut live = loaded.events.subscribe();
-    let events = loaded.emit_many(
-        setup.hub.log(),
-        None,
-        chatbot_core::agent_thread::EventOrigin::Control,
-        vec![
-            chatbot_core::agent_thread::EventBody::HistoryAppend { items: vec![] },
-            chatbot_core::agent_thread::EventBody::Warning { message: "visible".into() },
-        ],
-        10,
-    ).await.unwrap();
-    assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), vec![2, 3]);
+    let events = loaded
+        .emit_many(
+            setup.hub.log(),
+            None,
+            chatbot_core::agent_thread::EventOrigin::Control,
+            vec![
+                chatbot_core::agent_thread::EventBody::HistoryAppend { items: vec![] },
+                chatbot_core::agent_thread::EventBody::Warning {
+                    message: "visible".into(),
+                },
+            ],
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
     assert_eq!(live.recv().await.unwrap().seq, 2);
     assert_eq!(live.recv().await.unwrap().seq, 3);
 
-    let response = setup.app.clone().oneshot(
-        Request::builder()
-            .method(Method::GET)
-            .uri(format!("{path}/events?after_seq=0"))
-            .header(header::COOKIE, &alice.cookie)
-            .header("X-Enc-Key", &alice.key)
-            .body(Body::empty())
-            .unwrap(),
-    ).await.unwrap();
+    let response = setup
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{path}/events?after_seq=0"))
+                .header(header::COOKIE, &alice.cookie)
+                .header("X-Enc-Key", &alice.key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
     let mut pending = Vec::new();
@@ -235,17 +256,23 @@ async fn history_events_are_filtered_but_advance_live_and_replay_cursors() {
     assert_eq!(second["body"]["type"], "warning");
     drop(stream);
 
-    let response = setup.app.clone().oneshot(
-        Request::builder()
-            .method(Method::GET)
-            .uri(format!("{path}/events?after_seq=2"))
-            .header(header::COOKIE, &alice.cookie)
-            .header("X-Enc-Key", &alice.key)
-            .body(Body::empty())
-            .unwrap(),
-    ).await.unwrap();
+    let response = setup
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{path}/events?after_seq=2"))
+                .header(header::COOKIE, &alice.cookie)
+                .header("X-Enc-Key", &alice.key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let mut stream = response.into_body().into_data_stream();
-    let replayed: Value = serde_json::from_str(&next_line(&mut stream, &mut Vec::new()).await).unwrap();
+    let replayed: Value =
+        serde_json::from_str(&next_line(&mut stream, &mut Vec::new()).await).unwrap();
     assert_eq!(replayed["seq"], 3);
     assert_eq!(replayed["body"]["type"], "warning");
 }
@@ -500,6 +527,79 @@ async fn thread_lifecycle_authorization_patch_events_and_delete() {
             .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn unsupported_turn_mode_is_rejected() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let created = setup.create(&alice, "Turn mode", "model-a").await;
+    let (status, error) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{}/turns", thread_path(&created)),
+            json!({"input": [], "mode": "Unsupported"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"], "unsupported_mode");
+}
+
+#[tokio::test]
+async fn patch_rejects_non_private_model_on_private_thread() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let created = setup.create(&alice, "Private", "model-a").await;
+    let path = thread_path(&created);
+    let (status, error) = setup
+        .call(
+            Some(&alice),
+            Method::PATCH,
+            &path,
+            json!({"expected_version":1, "settings":{"model":"default"}, "status":"running"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error"], "privacy_denied");
+    let (status, detail) = setup.call(Some(&alice), Method::GET, &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["thread"]["settings"]["model"], "model-a");
+    assert_eq!(detail["version"], 1);
+    assert_eq!(detail["thread"]["status"], created["thread"]["status"]);
+}
+
+#[tokio::test]
+async fn turn_routes_parse_turn_id_before_action_segment() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let created = setup.create(&alice, "Turn routes", "model-a").await;
+    let path = thread_path(&created);
+    let turn_id = chatbot_core::agent_log::TurnId::new();
+
+    let (status, _) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{path}/turns/{turn_id}/steer"),
+            json!({"input": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, result) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{path}/turns/{turn_id}/interrupt"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    assert_eq!(result["accepted"], false);
 }
 
 #[tokio::test]

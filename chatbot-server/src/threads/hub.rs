@@ -20,6 +20,7 @@ pub struct LoadedThread {
     pub id: ThreadId,
     pub run_key: RunKey,
     append: AsyncMutex<()>,
+    actor: AsyncMutex<Option<super::actor::ThreadActor>>,
     pub events: broadcast::Sender<Arc<ThreadEvent>>,
 }
 
@@ -60,6 +61,7 @@ impl ThreadHub {
             id,
             run_key,
             append: AsyncMutex::new(()),
+            actor: AsyncMutex::new(None),
             events: broadcast::channel(1024).0,
         });
         let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,10 +76,18 @@ impl ThreadHub {
     }
 
     pub fn unload(&self, id: ThreadId) {
-        self.loaded
+        let loaded = self
+            .loaded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+        if let Some(loaded) = loaded {
+            tokio::spawn(async move {
+                if let Some(actor) = loaded.actor.lock().await.take() {
+                    actor.shutdown().await;
+                }
+            });
+        }
     }
 
     pub fn log(&self) -> Arc<AgentLog> {
@@ -86,6 +96,21 @@ impl ThreadHub {
 }
 
 impl LoadedThread {
+    pub async fn actor(
+        self: &Arc<Self>,
+        log: Arc<AgentLog>,
+    ) -> Result<super::actor::ThreadActor, LogError> {
+        let mut actor = self.actor.lock().await;
+        if let Some(actor) = actor.as_ref() {
+            return Ok(actor.clone());
+        }
+        let (history, next_ordinal) =
+            super::actor::read_history(&log, &self.owner, self.id, &self.run_key)?;
+        let started = super::actor::ThreadActor::start(log, self.clone(), history, next_ordinal);
+        *actor = Some(started.clone());
+        Ok(started)
+    }
+
     pub async fn emit(
         &self,
         log: Arc<AgentLog>,
@@ -187,19 +212,32 @@ mod tests {
                 1,
             )
             .unwrap();
-        let loaded = ThreadHub::new(log.clone()).load("alice", index.id, &key).await.unwrap();
+        let loaded = ThreadHub::new(log.clone())
+            .load("alice", index.id, &key)
+            .await
+            .unwrap();
         let mut receiver = loaded.events.subscribe();
-        let events = loaded.emit_many(
-            log,
-            None,
-            EventOrigin::Control,
-            vec![
-                EventBody::Warning { message: "one".into() },
-                EventBody::Warning { message: "two".into() },
-            ],
-            2,
-        ).await.unwrap();
-        assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), vec![1, 2]);
+        let events = loaded
+            .emit_many(
+                log,
+                None,
+                EventOrigin::Control,
+                vec![
+                    EventBody::Warning {
+                        message: "one".into(),
+                    },
+                    EventBody::Warning {
+                        message: "two".into(),
+                    },
+                ],
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(receiver.recv().await.unwrap().body, events[0].body);
         assert_eq!(receiver.recv().await.unwrap().body, events[1].body);
     }

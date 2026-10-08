@@ -16,6 +16,7 @@ use tracing::{error, info};
 mod background;
 mod agent_connections;
 pub mod threads;
+pub mod agent_search;
 pub use background::{
     spawn_session_purge_task_with_identity, spawn_session_purge_task_with_services,
 };
@@ -406,6 +407,10 @@ pub fn build_router_with_services(
         .route("/threads", get(threads::list).post(threads::create))
         .route("/threads/{id}", get(threads::get).patch(threads::patch).delete(threads::delete))
         .route("/threads/{id}/events", get(threads::events))
+        .route("/threads/{id}/turns", post(threads::start_turn))
+        .route("/threads/{id}/turns/{turn_id}/steer", post(threads::steer_turn))
+        .route("/threads/{id}/turns/{turn_id}/interrupt", post(threads::interrupt_turn))
+        .route("/threads/{id}/compact", post(threads::compact_thread))
         .route("/create_set", post(sets::handle_create_set))
         .route("/fork_set", post(sets::handle_fork_set))
         .route("/set_privacy", post(sets::handle_set_privacy))

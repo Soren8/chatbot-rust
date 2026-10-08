@@ -321,6 +321,22 @@ pub async fn patch(request: Request<Body>) -> Result<Response<Body>, HttpError> 
     let verified = authorized(&services, &data)?;
     let input: PatchInput = parse(body).await?;
     let id = parse_id(&parts.uri)?;
+    if let Some(settings) = &input.settings {
+        let loaded = hub
+            .load(verified.username(), id, verified.key())
+            .await
+            .map_err(map_log)?;
+        let (_, privacy) =
+            thread_settings(hub.log(), verified.username().to_owned(), loaded, id).await?;
+        if let Some(config) = services
+            .generation_deps()
+            .get_provider_config(Some(&settings.model))
+        {
+            if !chatbot_core::config::destination_is_eligible(privacy, config.privacy_level) {
+                return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
+            }
+        }
+    }
     let owner = verified.username().to_owned();
     let log = hub.log();
     let expected = input.expected_version;
@@ -528,13 +544,13 @@ pub async fn events(request: Request<Body>) -> Result<Response<Body>, HttpError>
 }
 
 fn parse_id(uri: &Uri) -> Result<ThreadId, HttpError> {
-    let mut segments = uri.path().rsplit('/');
-    let raw = segments.next().unwrap_or("");
-    let raw = if raw == "events" {
-        segments.next().unwrap_or("")
-    } else {
-        raw
-    };
+    let raw = uri
+        .path()
+        .split('/')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find_map(|parts| (parts[0] == "threads").then_some(parts[1]))
+        .unwrap_or("");
     serde_json::from_str::<ThreadId>(&format!("\"{raw}\""))
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_id"))
 }
@@ -544,4 +560,222 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+async fn thread_settings(
+    log: Arc<chatbot_core::agent_log::AgentLog>,
+    owner: String,
+    loaded: Arc<super::hub::LoadedThread>,
+    id: ThreadId,
+) -> Result<(ThreadSettings, PrivacyLevel), HttpError> {
+    let run_key = loaded.run_key.clone();
+    tokio::task::spawn_blocking(move || {
+        let index = log.get_thread(&owner, id)?.ok_or(LogError::NotFound)?;
+        let records = log.read(&owner, id, &run_key, 0, usize::MAX)?;
+        let mut settings = ThreadSettings {
+            model: String::new(),
+            reasoning_effort: None,
+            collaboration_mode: None,
+        };
+        for record in records {
+            let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
+            match event.body {
+                EventBody::ThreadStarted { thread } => settings = thread.settings,
+                EventBody::ThreadSettingsChanged { settings: next } => settings = next,
+                _ => {}
+            }
+        }
+        Ok::<_, LogError>((settings, index.privacy))
+    })
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread_storage_unavailable",
+        )
+    })?
+    .map_err(map_log)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnInput {
+    input: Vec<chatbot_core::agent_thread::UserInput>,
+    mode: Option<String>,
+    settings: Option<ThreadSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SteerInput {
+    input: Vec<chatbot_core::agent_thread::UserInput>,
+}
+
+pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let input: TurnInput = parse(body).await?;
+    if input
+        .mode
+        .as_deref()
+        .is_some_and(|mode| !matches!(mode, "StartOrQueue" | "StartOrSteer"))
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, "unsupported_mode"));
+    }
+    let steer_if_active = input.mode.as_deref() == Some("StartOrSteer");
+    let id = parse_id(&parts.uri)?;
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    let (mut settings, privacy) = thread_settings(
+        hub.log(),
+        verified.username().to_owned(),
+        loaded.clone(),
+        id,
+    )
+    .await?;
+    let requested_settings = input.settings;
+    if let Some(next) = requested_settings.clone() {
+        settings = next;
+    }
+    let provider_config = services
+        .generation_deps()
+        .get_provider_config(Some(&settings.model))
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "provider_not_found"))?;
+    let provider =
+        super::provider::resolve(provider_config, &settings, privacy).map_err(|code| {
+            api_error(
+                if code == "privacy_denied" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                code,
+            )
+        })?;
+    if let Some(settings) = requested_settings {
+        loaded
+            .emit(
+                hub.log(),
+                None,
+                EventOrigin::Control,
+                EventBody::ThreadSettingsChanged { settings },
+                now_ms(),
+            )
+            .await
+            .map_err(map_log)?;
+    }
+    let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
+    let Some((turn_id, queued)) = actor
+        .start_or_queue(input.input, provider, steer_if_active)
+        .await
+    else {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "thread_actor_unavailable",
+        ));
+    };
+    json_response(
+        StatusCode::ACCEPTED,
+        json!({"turn_id":turn_id,"queued":queued}),
+    )
+}
+
+pub async fn steer_turn(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let input: SteerInput = parse(body).await?;
+    let id = parse_id(&parts.uri)?;
+    let turn_id = parse_turn_id(&parts.uri)?;
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
+    if actor.steer(turn_id, input.input).await {
+        json_response(StatusCode::ACCEPTED, json!({"accepted":true}))
+    } else {
+        Err(api_error(StatusCode::CONFLICT, "turn_not_active"))
+    }
+}
+
+pub async fn interrupt_turn(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, _body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let id = parse_id(&parts.uri)?;
+    let turn_id = parse_turn_id(&parts.uri)?;
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
+    let accepted = actor.interrupt(turn_id).await;
+    json_response(StatusCode::ACCEPTED, json!({"accepted":accepted}))
+}
+
+pub async fn compact_thread(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let services = AppServices::from_extensions(request.extensions());
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, request.headers())?;
+    let verified = authorized(&services, &data)?;
+    let id = parse_id(request.uri())?;
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    let (settings, privacy) = thread_settings(
+        hub.log(),
+        verified.username().to_owned(),
+        loaded.clone(),
+        id,
+    )
+    .await?;
+    let provider_config = services
+        .generation_deps()
+        .get_provider_config(Some(&settings.model))
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "provider_not_found"))?;
+    let provider =
+        super::provider::resolve(provider_config, &settings, privacy).map_err(|code| {
+            api_error(
+                if code == "privacy_denied" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                code,
+            )
+        })?;
+    let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
+    if actor.compact(provider).await {
+        json_response(StatusCode::ACCEPTED, json!({"accepted":true}))
+    } else {
+        Err(api_error(StatusCode::CONFLICT, "thread_busy"))
+    }
+}
+
+fn parse_turn_id(uri: &Uri) -> Result<chatbot_core::agent_log::TurnId, HttpError> {
+    let raw = uri
+        .path()
+        .split('/')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find_map(|parts| (parts[0] == "turns").then_some(parts[1]))
+        .unwrap_or("");
+    let raw = if raw == "steer" || raw == "interrupt" {
+        ""
+    } else {
+        raw
+    };
+    serde_json::from_str::<chatbot_core::agent_log::TurnId>(&format!("\"{raw}\""))
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_turn_id"))
 }
