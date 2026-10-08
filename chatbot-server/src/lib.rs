@@ -527,6 +527,11 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
             post(threads::interrupt_turn),
         )
         .route(
+            "/threads/{id}/turns/{turn_id}/undo",
+            post(threads::undo_turn)
+                .layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
+        .route(
             "/threads/{id}/compact",
             post(threads::compact_thread)
                 .layer(middleware::from_fn(threads::idempotency::receipts)),

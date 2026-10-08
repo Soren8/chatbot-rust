@@ -16,7 +16,9 @@ use super::{
     harness::{HarnessTarget, TurnBackend},
     hub::LoadedThread,
     provider::ResolvedProvider,
+    runner_tools::RunnerWorkspace,
     sink::ThreadEventSink,
+    snapshots::{self, UndoOutcome},
 };
 
 #[derive(Clone)]
@@ -44,6 +46,12 @@ enum Command {
     Compact {
         provider: ResolvedProvider,
         result: oneshot::Sender<bool>,
+    },
+    Undo {
+        turn_id: TurnId,
+        workspace: RunnerWorkspace,
+        expected_paths: Option<Vec<String>>,
+        result: oneshot::Sender<UndoOutcome>,
     },
     Shutdown,
 }
@@ -116,6 +124,29 @@ impl ThreadActor {
             .is_ok()
             && rx.await.unwrap_or(false)
     }
+    pub async fn undo(
+        &self,
+        turn_id: TurnId,
+        workspace: RunnerWorkspace,
+        expected_paths: Option<Vec<String>>,
+    ) -> UndoOutcome {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Command::Undo {
+                turn_id,
+                workspace,
+                expected_paths,
+                result: tx,
+            })
+            .await
+            .is_err()
+        {
+            return UndoOutcome::Unavailable;
+        }
+        rx.await.unwrap_or(UndoOutcome::Unavailable)
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.tx.send(Command::Shutdown).await;
     }
@@ -215,7 +246,7 @@ fn start_run(
         ));
     }
     tools.register(RegistrationSource::Builtin, handlers);
-    let deps = chatbot_agent::turn::TurnDeps {
+    let mut deps = chatbot_agent::turn::TurnDeps {
         client: provider.client.clone(),
         tools: Arc::new(tools),
         sink,
@@ -241,6 +272,13 @@ fn start_run(
     tokio::spawn(async move {
         if let Some(workspace) = &context_workspace {
             cfg.context = super::runner_tools::context_items(workspace).await;
+            if let Some(start) = snapshots::take_turn_snapshot(workspace, cfg.turn_id).await {
+                deps.sink = Arc::new(snapshots::TurnDiffSink {
+                    inner: deps.sink.clone(),
+                    workspace: workspace.clone(),
+                    start,
+                });
+            }
         }
         let result = chatbot_agent::turn::run_turn(
             &cfg,
@@ -394,6 +432,17 @@ async fn run(
                         let _ = result.send(true);
                     }
                 }
+                Some(Command::Undo { turn_id, workspace, expected_paths, result }) => {
+                    if active.is_some() || completion.is_some() || !pending.is_empty() {
+                        let _ = result.send(UndoOutcome::Busy);
+                    } else {
+                        let outcome = snapshots::undo(&workspace, turn_id, expected_paths).await;
+                        if let UndoOutcome::Restored { restored, deleted, .. } = &outcome {
+                            record_undo(&log, &thread, &mut history, turn_id, restored, deleted).await;
+                        }
+                        let _ = result.send(outcome);
+                    }
+                }
                 Some(Command::Shutdown) | None => {
                     shutting_down = true;
                     pending.clear();
@@ -417,6 +466,65 @@ async fn run(
             }
         }
     }
+}
+
+/// Shows the undo in the thread and tells the model on its next request.
+async fn record_undo(
+    log: &Arc<AgentLog>,
+    thread: &Arc<LoadedThread>,
+    history: &mut ContextManager,
+    turn_id: TurnId,
+    restored: &[String],
+    deleted: &[String],
+) {
+    let mut text = format!("The workspace was reverted to its state before turn {turn_id}.");
+    if !restored.is_empty() {
+        text.push_str(&format!(" Restored: {}.", restored.join(", ")));
+    }
+    if !deleted.is_empty() {
+        text.push_str(&format!(" Deleted: {}.", deleted.join(", ")));
+    }
+    let entry = HistoryEntry {
+        item: chatbot_agent::model::ResponseItem::Message {
+            id: None,
+            role: chatbot_agent::model::Role::Developer,
+            content: vec![chatbot_agent::model::ContentItem::InputText(text.clone())],
+            phase: None,
+        },
+        provider: None,
+    };
+    let Ok(item) = serde_json::to_value(&entry.item) else {
+        return;
+    };
+    let events = vec![
+        EventBody::ItemCompleted {
+            item: chatbot_core::agent_thread::ThreadItem::Notice {
+                id: chatbot_core::agent_thread::ItemId(format!("{turn_id}:undo:{}", now_ms())),
+                level: chatbot_core::agent_thread::NoticeLevel::Info,
+                text,
+            },
+        },
+        EventBody::HistoryAppend {
+            items: vec![chatbot_core::agent_thread::HistoryRecord {
+                item,
+                provider: None,
+            }],
+        },
+    ];
+    if let Err(error) = thread
+        .emit_many(
+            log.clone(),
+            None,
+            chatbot_core::agent_thread::EventOrigin::Native,
+            events,
+            now_ms(),
+        )
+        .await
+    {
+        tracing::warn!(%error, "recording the undo failed");
+        return;
+    }
+    history.record([entry]);
 }
 
 pub fn read_history(

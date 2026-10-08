@@ -595,3 +595,114 @@ async fn project_docs_and_skills_reach_the_model_once() {
     assert_eq!(contents(&requests[1], "<project_instructions").len(), 1);
     assert_eq!(contents(&requests[1], "Release the crate").len(), 1);
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+#[tokio::test]
+async fn turns_report_their_diff_and_can_be_undone() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call(
+            "exec_command",
+            json!({"cmd":"echo changed > tracked.txt && echo new > new.txt"}),
+        ),
+        message("edited"),
+        message("after undo"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join("tracked.txt"), "original\n").unwrap();
+    git(&workspace, &["add", "tracked.txt"]);
+    git(&workspace, &["commit", "-q", "-m", "init"]);
+
+    setup.start(&alice, &path, "edit").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+    let turn_id = seen
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::TurnStarted { turn } => Some(turn.id),
+            _ => None,
+        })
+        .unwrap();
+    let diff_at = seen
+        .iter()
+        .position(|event| matches!(event.body, EventBody::TurnDiff { .. }))
+        .expect("turn diff");
+    let EventBody::TurnDiff { unified_diff, exact } = &seen[diff_at].body else {
+        unreachable!()
+    };
+    assert!(exact);
+    assert!(unified_diff.contains("+changed"), "{unified_diff}");
+    assert!(unified_diff.contains("new.txt"), "{unified_diff}");
+    assert!(diff_at < seen.len() - 1, "diff precedes TurnCompleted");
+
+    let undo = format!("{path}/turns/{turn_id}/undo");
+    let (status, body) = setup.post(&alice, &undo, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "confirmation_required", "{body}");
+    assert_eq!(body["paths"], json!(["new.txt", "tracked.txt"]));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+        "changed\n"
+    );
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &undo,
+            json!({"expected_paths":["tracked.txt", "new.txt"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["restored"], json!(["tracked.txt"]));
+    assert_eq!(body["deleted"], json!(["new.txt"]));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+        "original\n"
+    );
+    assert!(!workspace.join("new.txt").exists());
+    let notice = timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if let EventBody::ItemCompleted {
+                item: ThreadItem::Notice { text, .. },
+            } = &event.body
+            {
+                break text.clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(notice.contains("reverted"), "{notice}");
+
+    setup.start(&alice, &path, "next").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+    let requests = requests.lock().unwrap().clone();
+    let reverted = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("reverted"))
+        })
+        .count();
+    assert_eq!(reverted, 1, "{:#}", requests[2]);
+}

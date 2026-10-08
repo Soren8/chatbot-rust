@@ -277,6 +277,13 @@ working-tree content. Reverting commits is a normal git action.
 
 Snapshot refs older than 14 days or beyond the latest 50 per thread are pruned.
 
+Native turns with a runner workspace snapshot the thread's cwd at turn start.
+The undo request body is `{"expected_paths": [...]}`; until it matches the
+sorted changed paths the route answers `409 confirmation_required` with
+`paths`, and with a match it answers `{restored, deleted, skipped}`. A running
+or pending turn answers `409 thread_busy`, and a turn without a snapshot
+answers `409 snapshot_unavailable`.
+
 ### 5.3 Fork
 
 Forking a thread at a turn (`events-and-storage.md` §6.1) creates a new
@@ -288,6 +295,9 @@ diverge without affecting the original.
 The final turn diff (agent-loop.md §2.5) is `git diff <turn-start snapshot>`
 against a fresh snapshot at turn end, which captures edits made by shell
 commands as well as by `apply_patch`.
+
+The end snapshot is kept at `refs/agent/turn-end/<thread>`, and a non-empty
+diff is emitted as `TurnDiff` immediately before `TurnCompleted`.
 
 The runner protocol carries these operations as `Snapshot`, `Restore`,
 `SnapshotDiff` (paths and binary patch between two snapshot commits),

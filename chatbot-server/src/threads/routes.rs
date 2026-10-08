@@ -21,6 +21,7 @@ use crate::{
     request_context::{extract_cookie, extract_csrf, DataRequestContext, VerifiedDataContext},
     services::AppServices,
     threads::harness::{HarnessTarget, TurnBackend},
+    threads::snapshots::UndoOutcome,
 };
 
 const MAX_BODY: usize = 64 * 1024;
@@ -1045,6 +1046,59 @@ pub async fn interrupt_turn(request: Request<Body>) -> Result<Response<Body>, Ht
         loaded.requests.cancel_turn(turn_id);
     }
     json_response(StatusCode::ACCEPTED, json!({"accepted":accepted}))
+}
+
+#[derive(Deserialize)]
+struct UndoInput {
+    expected_paths: Option<Vec<String>>,
+}
+
+/// `POST /threads/{id}/turns/{turn_id}/undo` (workspaces-git.md §5.2).
+pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let input: UndoInput = parse(body).await?;
+    let id = parse_id(&parts.uri)?;
+    let turn_id = parse_turn_id(&parts.uri)?;
+    let registry = services
+        .runner_registry()
+        .cloned()
+        .filter(|registry| registry.allows(verified.username()))
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
+    let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
+    let client = registry
+        .client()
+        .await
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
+    let workspace = super::runner_tools::RunnerWorkspace {
+        client,
+        cwd,
+        thread_id: id,
+    };
+    match actor.undo(turn_id, workspace, input.expected_paths).await {
+        UndoOutcome::Busy => Err(api_error(StatusCode::CONFLICT, "thread_busy")),
+        UndoOutcome::Unavailable => Err(api_error(StatusCode::CONFLICT, "snapshot_unavailable")),
+        UndoOutcome::ConfirmationRequired(paths) => Err(api_error_json(
+            StatusCode::CONFLICT,
+            json!({"error":"confirmation_required","paths":paths}),
+        )),
+        UndoOutcome::Restored {
+            restored,
+            deleted,
+            skipped,
+        } => json_response(
+            StatusCode::OK,
+            json!({"restored":restored,"deleted":deleted,"skipped":skipped}),
+        ),
+    }
 }
 
 pub async fn compact_thread(request: Request<Body>) -> Result<Response<Body>, HttpError> {

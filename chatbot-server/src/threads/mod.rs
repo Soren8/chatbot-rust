@@ -8,9 +8,10 @@ pub mod requests;
 pub mod runner_tools;
 mod routes;
 pub mod sink;
+pub mod snapshots;
 pub mod terminals;
 
 pub use routes::{
     compact_thread, create, decide_approval, delete, events, get, interrupt_turn, list, patch, pending_requests,
-    answer_user_input, start_turn, steer_turn,
+    answer_user_input, start_turn, steer_turn, undo_turn,
 };
