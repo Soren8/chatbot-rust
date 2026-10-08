@@ -347,12 +347,14 @@ dependencies = [
 name = "chatbot-agent"
 version = "0.1.0"
 dependencies = [
+ "apply-patch",
  "async-stream",
  "chatbot-core",
  "futures-util",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",

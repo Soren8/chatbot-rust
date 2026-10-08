@@ -4,6 +4,7 @@ pub mod compact;
 pub mod history;
 pub mod mcp;
 pub mod model;
+pub mod patch_tool;
 pub mod registry;
 pub mod requests;
 pub mod sink;
