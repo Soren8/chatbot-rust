@@ -58,6 +58,8 @@ impl From<io::Error> for ClientError {
 pub struct ClientOptions {
     pub request_timeout: Duration,
     pub heartbeat_timeout: Duration,
+    /// Clones and pushes of large repositories outlast ordinary requests.
+    pub git_timeout: Duration,
 }
 
 impl Default for ClientOptions {
@@ -65,6 +67,7 @@ impl Default for ClientOptions {
         Self {
             request_timeout: Duration::from_secs(60),
             heartbeat_timeout: Duration::from_secs(15),
+            git_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -117,6 +120,7 @@ struct Inner {
 pub struct RunnerClient {
     inner: Arc<Inner>,
     request_timeout: Duration,
+    git_timeout: Duration,
 }
 
 impl RunnerClient {
@@ -204,6 +208,7 @@ impl RunnerClient {
         let client = Self {
             inner: inner.clone(),
             request_timeout: opts.request_timeout,
+            git_timeout: opts.git_timeout,
         };
 
         let writer_inner = inner.clone();
@@ -261,6 +266,14 @@ impl RunnerClient {
     }
 
     pub async fn request(&self, body: RunnerBody) -> Result<RunnerBody, ClientError> {
+        self.request_within(body, self.request_timeout).await
+    }
+
+    async fn request_within(
+        &self,
+        body: RunnerBody,
+        limit: Duration,
+    ) -> Result<RunnerBody, ClientError> {
         self.ensure_connected()?;
         let id = self.next_id();
         let (tx, rx) = oneshot::channel();
@@ -269,7 +282,7 @@ impl RunnerClient {
             self.inner.pending.lock().await.remove(&id);
             return Err(error);
         }
-        match time::timeout(self.request_timeout, rx).await {
+        match time::timeout(limit, rx).await {
             Err(_) => {
                 self.inner.pending.lock().await.remove(&id);
                 Err(ClientError::Timeout)
@@ -324,10 +337,13 @@ impl RunnerClient {
 
     pub async fn git_op(&self, op: GitOpKind, token: &str) -> Result<(), ClientError> {
         match self
-            .request(RunnerBody::GitOp {
-                op,
-                token_ref: token.to_owned(),
-            })
+            .request_within(
+                RunnerBody::GitOp {
+                    op,
+                    token_ref: token.to_owned(),
+                },
+                self.git_timeout,
+            )
             .await?
         {
             RunnerBody::GitOpDone => Ok(()),

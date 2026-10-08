@@ -14,6 +14,7 @@ fn client_options() -> ClientOptions {
     ClientOptions {
         request_timeout: Duration::from_secs(5),
         heartbeat_timeout: Duration::from_secs(1),
+        git_timeout: Duration::from_secs(5),
     }
 }
 
@@ -215,6 +216,7 @@ async fn heartbeat_watchdog_disconnects_and_fails_pending_requests() {
         ClientOptions {
             request_timeout: Duration::from_secs(5),
             heartbeat_timeout: Duration::from_millis(300),
+            git_timeout: Duration::from_secs(5),
         },
     )
     .await
@@ -396,4 +398,48 @@ async fn harness_stop_ends_a_running_session() {
     .await
     .unwrap();
     assert!(exited);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn git_ops_outlast_the_request_timeout() {
+    let (mut fake, client_stream) = duplex(4096);
+    let runner = tokio::spawn(async move {
+        fake_handshake(&mut fake).await;
+        let request = read_frame(&mut fake, &mut FrameDecoder::default()).await;
+        assert!(matches!(request.body, RunnerBody::GitOp { .. }));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        write_frame(
+            &mut fake,
+            RunnerFrame {
+                id: FrameId(2),
+                reply_to: Some(request.id),
+                body: RunnerBody::GitOpDone,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    });
+    let (client, _) = RunnerClient::connect(
+        client_stream,
+        "ignored-by-fake",
+        ClientOptions {
+            request_timeout: Duration::from_millis(300),
+            heartbeat_timeout: Duration::from_secs(5),
+            git_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+    client
+        .git_op(
+            GitOpKind::Push {
+                worktree: "/tmp".into(),
+                remote_branch: "agent/branch".into(),
+                force: false,
+            },
+            "",
+        )
+        .await
+        .unwrap();
+    runner.await.unwrap();
 }

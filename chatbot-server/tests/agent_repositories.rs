@@ -69,6 +69,7 @@ impl RunnerConnector for DuplexConnector {
                 ClientOptions {
                     request_timeout: Duration::from_secs(10),
                     heartbeat_timeout: Duration::from_secs(2),
+                    git_timeout: Duration::from_secs(10),
                 },
             )
             .await

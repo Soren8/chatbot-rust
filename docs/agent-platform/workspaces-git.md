@@ -182,8 +182,9 @@ workspace (`{workspace_root}/{user}/{thread}`), which is also the harness cwd.
   `404 repository_not_found`, `422 github_rejected`,
   `502 github_unavailable`, `502 git_failed` (with the runner's message),
   `503 runner_unavailable`, `403 agent_runner_unavailable`.
-- Clone and push run under the runner client's request timeout (60 s by
-  default), which bounds the size of repository that can be attached.
+- Clone and push run under the runner client's `git_timeout` (10 min by
+  default) rather than its 60 s request timeout; the HTTP request stays open
+  for the whole clone.
 - The clone base URL is `https://github.com`;
   `AppServices::with_github_git_base` overrides it for tests.
 
