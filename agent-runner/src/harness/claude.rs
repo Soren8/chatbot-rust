@@ -365,8 +365,14 @@ impl ClaudeProcess {
             .kill_on_drop(true)
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(user_message_line(text).as_bytes()).await?;
-            stdin.shutdown().await?;
+            let written = match stdin.write_all(user_message_line(text).as_bytes()).await {
+                Ok(()) => stdin.shutdown().await,
+                Err(error) => Err(error),
+            };
+            match written {
+                Err(error) if error.kind() != io::ErrorKind::BrokenPipe => return Err(error),
+                _ => {}
+            }
         }
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr_stream = child.stderr.take().expect("piped stderr");
