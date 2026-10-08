@@ -1008,3 +1008,75 @@ async fn skills_load_by_mention_or_through_load_skill() {
         .iter()
         .any(|output| output.contains("Run clippy.")));
 }
+
+#[tokio::test]
+async fn reviews_run_read_only_on_a_child_history() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"git diff HEAD"})),
+        tool_call(
+            "apply_patch",
+            json!({"input":"*** Begin Patch\n*** Add File: patched.txt\n+hi\n*** End Patch\n"}),
+        ),
+        message("Finding: tracked.txt:1 lost its content"),
+        message("noted"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join("tracked.txt"), "original\n").unwrap();
+    git(&workspace, &["add", "tracked.txt"]);
+    git(&workspace, &["commit", "-q", "-m", "init"]);
+    std::fs::write(workspace.join("tracked.txt"), "").unwrap();
+
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/review"), json!({"target":"uncommitted"}))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let seen = run_turn(&setup, &alice, &path, &mut events, |kind| {
+        panic!("unexpected approval {kind:?}")
+    })
+    .await;
+
+    let reviews: Vec<(bool, Option<String>)> = seen
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemCompleted {
+                item: ThreadItem::Review { entered, review, .. },
+            } => Some((*entered, review.as_ref().and_then(|r| r.summary.clone()))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reviews.len(), 2, "{reviews:?}");
+    assert!(reviews[0].0);
+    assert!(!reviews[1].0);
+    assert!(reviews[1].1.as_deref().unwrap().contains("Finding"));
+    assert!(!setup.workspace(id).join("patched.txt").exists());
+    let sandboxes: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemCompleted {
+                item: ThreadItem::CommandExecution { sandbox, .. },
+            } => Some(sandbox.profile.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sandboxes, vec!["read_only".to_owned()]);
+
+    setup.start(&alice, &path, "thanks").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+
+    let requests = requests.lock().unwrap().clone();
+    let first = requests[0].to_string();
+    assert!(first.contains("git diff HEAD"), "{first}");
+    let follow_up = requests[3].to_string();
+    assert!(follow_up.contains("<review_result>"), "{follow_up}");
+    assert!(follow_up.contains("lost its content"), "{follow_up}");
+    assert!(!follow_up.contains("Do not modify files"), "{follow_up}");
+    assert!(!follow_up.contains("read-only"), "{follow_up}");
+}

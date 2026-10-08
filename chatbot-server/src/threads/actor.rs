@@ -221,24 +221,35 @@ fn start_run(
     input: Vec<UserInput>,
     provider: ResolvedProvider,
     workspace: Option<super::runner_tools::RunnerWorkspace>,
+    review: bool,
     log: &Arc<AgentLog>,
     thread: &Arc<LoadedThread>,
 ) {
     let cancel = CancellationToken::new();
-    let sink: Arc<dyn EventSink> = Arc::new(ThreadEventSink {
+    let thread_sink: Arc<dyn EventSink> = Arc::new(ThreadEventSink {
         log: log.clone(),
         thread: thread.clone(),
         now_ms: Arc::new(now_ms),
     });
+    let review_sink = review.then(|| Arc::new(super::review::ReviewSink::new(thread_sink.clone())));
+    let sink: Arc<dyn EventSink> = match &review_sink {
+        Some(review_sink) => review_sink.clone(),
+        None => thread_sink,
+    };
     let context_workspace = workspace.clone();
     let tools = ToolRegistry::new();
-    let mut handlers: Vec<Arc<dyn ToolHandler>> = vec![
-        Arc::new(chatbot_agent::builtin::UpdatePlanTool::new()),
-        Arc::new(chatbot_agent::builtin::RequestUserInputTool::new(
-            thread.requests.clone(),
-            std::time::Duration::from_secs(30 * 60),
-        )),
-    ];
+    // Reviews run without collaboration tools (agent-loop.md §1).
+    let mut handlers: Vec<Arc<dyn ToolHandler>> = if review {
+        Vec::new()
+    } else {
+        vec![
+            Arc::new(chatbot_agent::builtin::UpdatePlanTool::new()),
+            Arc::new(chatbot_agent::builtin::RequestUserInputTool::new(
+                thread.requests.clone(),
+                std::time::Duration::from_secs(30 * 60),
+            )),
+        ]
+    };
     if let Some(workspace) = workspace {
         handlers.extend(super::runner_tools::handlers(
             workspace,
@@ -272,7 +283,12 @@ fn start_run(
     tokio::spawn(async move {
         if let Some(workspace) = &context_workspace {
             cfg.context = super::runner_tools::context_items(workspace, &input).await;
-            if let Some(start) = snapshots::take_turn_snapshot(workspace, cfg.turn_id).await {
+            let start = if review {
+                None
+            } else {
+                snapshots::take_turn_snapshot(workspace, cfg.turn_id).await
+            };
+            if let Some(start) = start {
                 deps.sink = Arc::new(snapshots::TurnDiffSink {
                     inner: deps.sink.clone(),
                     workspace: workspace.clone(),
@@ -280,21 +296,25 @@ fn start_run(
                 });
             }
         }
+        let mut child = ContextManager::new();
         let result = chatbot_agent::turn::run_turn(
             &cfg,
             &deps,
-            &mut history,
+            if review { &mut child } else { &mut history },
             input,
             &input_queue,
             cancel_run,
         )
         .await;
+        if let Some(entry) = review_sink.and_then(|sink| sink.take_result()) {
+            history.record([entry]);
+        }
         let _ = done_tx.send((history, result));
     });
     *active = Some(ActiveRun {
         turn_id,
         cancel,
-        queue: Some(actor_queue),
+        queue: (!review).then_some(actor_queue),
     });
     *completion = Some(Completion::Turn(done_rx));
 }
@@ -325,6 +345,20 @@ async fn run(
                         input,
                         provider,
                         workspace,
+                        false,
+                        &log,
+                        &thread,
+                    ),
+                    TurnBackend::Review(provider, workspace) => start_run(
+                        &mut history,
+                        &mut active,
+                        &mut completion,
+                        turn_id,
+                        next_ordinal,
+                        input,
+                        provider,
+                        Some(workspace),
+                        true,
                         &log,
                         &thread,
                     ),

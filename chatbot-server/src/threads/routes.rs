@@ -1013,6 +1013,86 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     )
 }
 
+#[derive(Deserialize)]
+struct ReviewInput {
+    target: super::review::ReviewTarget,
+}
+
+/// Starts a review turn (agent-loop.md §1) on a native thread with a runner
+/// workspace.
+pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let input: ReviewInput = parse(body).await?;
+    let id = parse_id(&parts.uri)?;
+    let loaded = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    if thread_runtime(&hub, verified.username(), id).await? != RuntimeKind::Native {
+        return Err(api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"));
+    }
+    let (settings, privacy) = thread_settings(
+        hub.log(),
+        verified.username().to_owned(),
+        loaded.clone(),
+        id,
+    )
+    .await?;
+    let provider_config = services
+        .generation_deps()
+        .get_provider_config(Some(&settings.model))
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "provider_not_found"))?;
+    let provider = super::provider::resolve(provider_config, &settings, privacy).map_err(|code| {
+        api_error(
+            if code == "privacy_denied" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            code,
+        )
+    })?;
+    let registry = services
+        .runner_registry()
+        .cloned()
+        .filter(|registry| registry.allows(verified.username()))
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
+    let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
+    let client = registry
+        .client()
+        .await
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+    let workspace = super::runner_tools::RunnerWorkspace {
+        client,
+        cwd,
+        thread_id: id,
+        profile: super::runner_tools::PermissionProfile::Review,
+    };
+    let text = super::review::prompt(&input.target);
+    let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
+    let Some((turn_id, queued)) = actor
+        .start_or_queue(
+            vec![chatbot_core::agent_thread::UserInput::Text { text }],
+            TurnBackend::Review(provider, workspace),
+            false,
+        )
+        .await
+    else {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "thread_actor_unavailable",
+        ));
+    };
+    json_response(
+        StatusCode::ACCEPTED,
+        json!({"turn_id":turn_id,"queued":queued}),
+    )
+}
+
 pub async fn steer_turn(request: Request<Body>) -> Result<Response<Body>, HttpError> {
     let (parts, body) = request.into_parts();
     let services = AppServices::from_extensions(&parts.extensions);

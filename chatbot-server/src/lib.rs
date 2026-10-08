@@ -532,6 +532,10 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
                 .layer(middleware::from_fn(threads::idempotency::receipts)),
         )
         .route(
+            "/threads/{id}/review",
+            post(threads::review).layer(middleware::from_fn(threads::idempotency::receipts)),
+        )
+        .route(
             "/threads/{id}/fork",
             post(threads::fork).layer(middleware::from_fn(threads::idempotency::receipts)),
         )

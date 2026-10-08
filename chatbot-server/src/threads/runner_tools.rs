@@ -46,6 +46,8 @@ pub enum PermissionProfile {
     ReadOnly,
     Auto,
     FullAuto,
+    /// Review turns: read-only sandbox and approvals never (agent-loop.md §1).
+    Review,
 }
 
 impl PermissionProfile {
@@ -60,14 +62,14 @@ impl PermissionProfile {
 
     fn sandbox(self) -> &'static str {
         match self {
-            Self::ReadOnly => "read_only",
+            Self::ReadOnly | Self::Review => "read_only",
             Self::Auto | Self::FullAuto => "workspace_write",
         }
     }
 
     fn approval(self) -> AskForApproval {
         match self {
-            Self::FullAuto => AskForApproval::Never,
+            Self::FullAuto | Self::Review => AskForApproval::Never,
             Self::ReadOnly | Self::Auto => AskForApproval::OnRequest,
         }
     }

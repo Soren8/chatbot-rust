@@ -18,6 +18,8 @@ use super::{hub::LoadedThread, provider::ResolvedProvider};
 
 pub enum TurnBackend {
     Native(ResolvedProvider, Option<super::runner_tools::RunnerWorkspace>),
+    /// A review turn on a child history (super::review).
+    Review(ResolvedProvider, super::runner_tools::RunnerWorkspace),
     Harness(HarnessTarget),
 }
 

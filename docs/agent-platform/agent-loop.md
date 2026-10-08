@@ -133,6 +133,16 @@ trait SessionTask: Send + Sync {
   `ExitedReviewMode` item.
 - `CompactTask` performs manual compaction (§7).
 
+`POST /threads/{id}/review` runs the review as a turn on the thread's actor
+with an empty child history: native runtime and a runner workspace are
+required, the runner tools run with the `read_only` sandbox and approvals
+`Never`, plan and user-input tools are absent, the turn takes no snapshot and
+cannot be steered. A `Review {entered: true}` item follows `TurnStarted`; the
+child's history is discarded, and a completed review records only its final
+answer into the parent history as a `<review_result>` user message, alongside
+`Review {entered: false, review: {summary}}` before `TurnCompleted`. Findings
+are not parsed into `ReviewOutput.findings` yet.
+
 ## 2. The turn loop
 
 ### 2.1 `run_turn`
