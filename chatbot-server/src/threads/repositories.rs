@@ -1,0 +1,453 @@
+//! GitHub repositories attached to a thread: clone into the thread workspace,
+//! push the thread's branch and open a pull request. Tokens are minted per
+//! operation and never stored.
+
+use std::sync::Arc;
+
+use agent_runner_client::ClientError;
+use agent_runner_protocol::GitOpKind;
+use axum::{
+    body::Body,
+    http::{Request, Response, StatusCode},
+};
+use chatbot_core::{
+    agent_log::{LogError, ThreadId, ThreadIndex},
+    agent_thread::{EventBody, EventOrigin, ThreadRepository},
+    config::PrivacyLevel,
+    github::{checked_response, mint_installation_token, GitPermission, GithubError},
+    github_connections::GithubCredential,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use super::{
+    hub::{LoadedThread, ThreadHub},
+    routes::{authorized, hub, json_response, map_log, mutation_context, parse},
+};
+use crate::{
+    github_connections::map_connection,
+    http_error::{api_error, api_error_json, HttpError},
+    runners::RunnerRegistry,
+    services::AppServices,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachInput {
+    connection_id: uuid::Uuid,
+    owner: String,
+    name: String,
+    branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushInput {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PullRequestInput {
+    title: String,
+    body: Option<String>,
+    base: Option<String>,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// Request state shared by the three routes.
+struct Context {
+    services: AppServices,
+    hub: Arc<ThreadHub>,
+    user: String,
+    key: chatbot_core::enc_key::EncryptionKey,
+    id: ThreadId,
+    index: ThreadIndex,
+    loaded: Arc<LoadedThread>,
+    registry: Arc<RunnerRegistry>,
+}
+
+async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpError> {
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    crate::github_connections::authorized(&services, &data)?;
+    let user = verified.username().to_owned();
+    let key = verified.key().clone();
+    let id = parts
+        .uri
+        .path()
+        .strip_prefix("/threads/")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|raw| serde_json::from_value(json!(raw)).ok())
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "thread_not_found"))?;
+    let loaded = hub.load(&user, id, &key).await.map_err(map_log)?;
+    let index = {
+        let log = hub.log();
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || log.get_thread(&user, id)?.ok_or(LogError::NotFound))
+            .await
+            .map_err(|_| storage_error())?
+            .map_err(map_log)?
+    };
+    let registry = services
+        .runner_registry()
+        .cloned()
+        .filter(|registry| registry.allows(&user))
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
+    Ok(Context {
+        services,
+        hub,
+        user,
+        key,
+        id,
+        index,
+        loaded,
+        registry,
+    })
+}
+
+impl Context {
+    /// The repository recorded on the thread, if any.
+    async fn repository(&self) -> Result<Option<ThreadRepository>, HttpError> {
+        let log = self.hub.log();
+        let loaded = self.loaded.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut repository = None;
+            for record in log.read(&loaded.owner, loaded.id, &loaded.run_key, 0, usize::MAX)? {
+                let event = chatbot_core::agent_thread::decode(loaded.id, &record)
+                    .map_err(|_| LogError::Corrupt)?;
+                if let EventBody::RepositoryAttached { repository: next } = event.body {
+                    repository = Some(next);
+                }
+            }
+            Ok(repository)
+        })
+        .await
+        .map_err(|_| storage_error())?
+        .map_err(map_log)
+    }
+
+    async fn attached(&self) -> Result<ThreadRepository, HttpError> {
+        self.repository()
+            .await?
+            .ok_or_else(|| api_error(StatusCode::CONFLICT, "repository_not_attached"))
+    }
+
+    /// A token scoped to one repository and the permission the operation needs.
+    async fn token(
+        &self,
+        connection_id: uuid::Uuid,
+        name: &str,
+        permission: GitPermission,
+    ) -> Result<Zeroizing<String>, HttpError> {
+        let connections = self
+            .services
+            .github_connections()
+            .cloned()
+            .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "github_connections_forbidden"))?;
+        let (_, credential) = connections
+            .credential(&self.user, &self.key, connection_id)
+            .map_err(map_connection)?;
+        let installation = match credential {
+            GithubCredential::Token(token) => return Ok(token),
+            GithubCredential::Installation(installation) => installation,
+        };
+        let app = self
+            .services
+            .github_app()
+            .cloned()
+            .ok_or_else(|| api_error(StatusCode::CONFLICT, "github_app_not_configured"))?;
+        let http = self.services.github_http();
+        let api_base = self.services.github_api_base().to_owned();
+        let repositories = vec![name.to_owned()];
+        tokio::task::spawn_blocking(move || {
+            mint_installation_token(
+                http.as_ref(),
+                &api_base,
+                &app,
+                installation,
+                &repositories,
+                permission,
+                now_secs(),
+            )
+        })
+        .await
+        .map_err(|_| github_unavailable())?
+        .map(|minted| minted.token)
+        .map_err(map_github)
+    }
+
+    async fn github(
+        &self,
+        method: &'static str,
+        path: String,
+        token: Zeroizing<String>,
+        body: Option<Value>,
+    ) -> Result<Value, HttpError> {
+        let http = self.services.github_http();
+        let url = format!(
+            "{}{path}",
+            self.services.github_api_base().trim_end_matches('/')
+        );
+        tokio::task::spawn_blocking(move || {
+            let (status, value) = http.request(method, &url, &token, body.as_ref())?;
+            checked_response(status, value)
+        })
+        .await
+        .map_err(|_| github_unavailable())?
+        .map_err(map_github)
+    }
+
+    async fn git(&self, op: GitOpKind, token: &str) -> Result<(), HttpError> {
+        let client = self
+            .registry
+            .client()
+            .await
+            .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+        client.git_op(op, token).await.map_err(|err| match err {
+            ClientError::Runner { message, .. } => api_error_json(
+                StatusCode::BAD_GATEWAY,
+                json!({"error":"git_failed","message":message}),
+            ),
+            _ => api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"),
+        })
+    }
+
+    async fn emit(&self, body: EventBody) -> Result<(), HttpError> {
+        self.loaded
+            .emit(self.hub.log(), None, EventOrigin::Control, body, now_ms())
+            .await
+            .map(|_| ())
+            .map_err(map_log)
+    }
+
+    /// Pushing to a public repository publishes thread content.
+    fn check_publication(&self, repository: &ThreadRepository) -> Result<(), HttpError> {
+        if !repository.private && self.index.privacy == PrivacyLevel::Private {
+            return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
+        }
+        Ok(())
+    }
+}
+
+/// `POST /threads/{id}/repository`: clones a GitHub repository into the
+/// thread workspace, which becomes the working directory of harness turns.
+pub async fn attach(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let context = context(&parts).await?;
+    let input: AttachInput = parse(body).await?;
+    if !valid_segment(&input.owner) || !valid_segment(&input.name) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid_repository"));
+    }
+    if context.repository().await?.is_some() {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "repository_already_attached",
+        ));
+    }
+    let workspace = context.registry.workspace(&context.user, context.id);
+    if std::fs::read_dir(&workspace).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Err(api_error(StatusCode::CONFLICT, "workspace_not_empty"));
+    }
+    if let Some(parent) = workspace.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+    }
+    let token = context
+        .token(input.connection_id, &input.name, GitPermission::Read)
+        .await?;
+    let remote = context
+        .github(
+            "GET",
+            format!("/repos/{}/{}", input.owner, input.name),
+            token.clone(),
+            None,
+        )
+        .await?;
+    let default_branch = remote
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .ok_or_else(github_unavailable)?;
+    let base_branch = input.branch.unwrap_or_else(|| default_branch.to_owned());
+    context
+        .git(
+            GitOpKind::Clone {
+                url: format!(
+                    "{}/{}/{}.git",
+                    context.services.github_git_base().trim_end_matches('/'),
+                    input.owner,
+                    input.name
+                ),
+                dest: workspace.to_string_lossy().into_owned(),
+                branch: Some(base_branch.clone()),
+                filter: "blob:none".into(),
+            },
+            &token,
+        )
+        .await?;
+    let repository = ThreadRepository {
+        connection_id: input.connection_id,
+        owner: input.owner,
+        name: input.name,
+        base_branch,
+        branch: format!("agent/{}", short_id(context.id)),
+        private: remote
+            .get("private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    context
+        .emit(EventBody::RepositoryAttached {
+            repository: repository.clone(),
+        })
+        .await?;
+    json_response(StatusCode::CREATED, json!({"repository":repository}))
+}
+
+/// `POST /threads/{id}/push`: pushes the workspace HEAD to the thread's
+/// branch.
+pub async fn push(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let context = context(&parts).await?;
+    let input: PushInput = parse(body).await?;
+    let repository = context.attached().await?;
+    context.check_publication(&repository)?;
+    let token = context
+        .token(
+            repository.connection_id,
+            &repository.name,
+            GitPermission::Write,
+        )
+        .await?;
+    let workspace = context.registry.workspace(&context.user, context.id);
+    context
+        .git(
+            GitOpKind::Push {
+                worktree: workspace.to_string_lossy().into_owned(),
+                remote_branch: repository.branch.clone(),
+                force: input.force,
+            },
+            &token,
+        )
+        .await?;
+    json_response(StatusCode::OK, json!({"branch":repository.branch}))
+}
+
+/// `POST /threads/{id}/pull_request`: opens a pull request from the thread's
+/// branch, which must already be pushed.
+pub async fn pull_request(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let context = context(&parts).await?;
+    let input: PullRequestInput = parse(body).await?;
+    if input.title.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"));
+    }
+    let repository = context.attached().await?;
+    context.check_publication(&repository)?;
+    let token = context
+        .token(
+            repository.connection_id,
+            &repository.name,
+            GitPermission::PullRequest,
+        )
+        .await?;
+    let base = input.base.unwrap_or_else(|| repository.base_branch.clone());
+    let created = context
+        .github(
+            "POST",
+            format!("/repos/{}/{}/pulls", repository.owner, repository.name),
+            token,
+            Some(json!({
+                "title": input.title,
+                "body": input.body.unwrap_or_default(),
+                "head": repository.branch,
+                "base": base,
+                "draft": input.draft,
+            })),
+        )
+        .await?;
+    let number = created
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(github_unavailable)?;
+    let url = created
+        .get("html_url")
+        .and_then(Value::as_str)
+        .ok_or_else(github_unavailable)?
+        .to_owned();
+    context
+        .emit(EventBody::PullRequestCreated {
+            number,
+            url: url.clone(),
+            head: repository.branch,
+            base,
+        })
+        .await?;
+    json_response(StatusCode::CREATED, json!({"number":number,"url":url}))
+}
+
+fn valid_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 100
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn short_id(id: ThreadId) -> String {
+    id.to_string()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect()
+}
+
+fn map_github(err: GithubError) -> HttpError {
+    match err {
+        GithubError::Unauthorized => api_error(StatusCode::FORBIDDEN, "github_unauthorized"),
+        GithubError::NotFound => api_error(StatusCode::NOT_FOUND, "repository_not_found"),
+        GithubError::InvalidRepository(_) => {
+            api_error(StatusCode::BAD_REQUEST, "invalid_repository")
+        }
+        GithubError::Rejected(message) => api_error_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error":"github_rejected","message":message}),
+        ),
+        GithubError::Key(_)
+        | GithubError::Http(_)
+        | GithubError::Transport(_)
+        | GithubError::Malformed => github_unavailable(),
+    }
+}
+
+fn github_unavailable() -> HttpError {
+    api_error(StatusCode::BAD_GATEWAY, "github_unavailable")
+}
+
+fn storage_error() -> HttpError {
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "thread_storage_unavailable",
+    )
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

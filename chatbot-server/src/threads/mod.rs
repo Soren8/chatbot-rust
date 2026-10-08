@@ -2,6 +2,7 @@ pub mod actor;
 pub mod harness;
 pub mod hub;
 pub mod provider;
+pub mod repositories;
 pub mod requests;
 mod routes;
 pub mod sink;

@@ -12,7 +12,8 @@ pub use events::{
 };
 pub use items::*;
 pub use model::{
-    ItemId, ThreadSettings, ThreadSummary, TokenUsage, TurnError, TurnStatus, TurnSummary,
+    ItemId, ThreadRepository, ThreadSettings, ThreadSummary, TokenUsage, TurnError, TurnStatus,
+    TurnSummary,
 };
 
 #[cfg(test)]

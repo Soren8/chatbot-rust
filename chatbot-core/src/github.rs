@@ -198,7 +198,7 @@ fn api_root(api_base: &str) -> &str {
     api_base.trim_end_matches('/')
 }
 
-fn checked_response(status: u16, value: Value) -> Result<Value, GithubError> {
+pub fn checked_response(status: u16, value: Value) -> Result<Value, GithubError> {
     match status {
         200..=299 => Ok(value),
         401 | 403 => Err(GithubError::Unauthorized),

@@ -37,6 +37,14 @@ impl AgentRunnerConfig {
     }
 }
 
+/// Operator GitHub App used to mint installation tokens. The private key PEM
+/// is read from the environment variable named by `private_key_env`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GithubAppSettings {
+    pub app_id: Option<String>,
+    pub private_key_env: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExternalConnectionsConfig {
     #[serde(default)]
@@ -286,6 +294,7 @@ impl TtsAccess {
 pub struct AppConfig {
     pub external_connections: ExternalConnectionsConfig,
     pub agent_runner: AgentRunnerConfig,
+    pub github_app: GithubAppSettings,
     pub secret_key: String,
     pub host_data_dir: PathBuf,
     pub log_level: String,
@@ -384,6 +393,8 @@ pub fn reset() {
 struct RawConfig {
     #[serde(default)]
     agent_runner: AgentRunnerConfig,
+    #[serde(default)]
+    github_app: GithubAppSettings,
     #[serde(default)]
     external_connections: ExternalConnectionsConfig,
     #[serde(default)]
@@ -662,6 +673,7 @@ fn load_app_config() -> AppConfig {
     AppConfig {
         external_connections: raw_config.external_connections.validate().unwrap_or_else(|e| panic!("{e}")),
         agent_runner: raw_config.agent_runner.validate().unwrap_or_else(|e| panic!("{e}")),
+        github_app: raw_config.github_app,
         secret_key,
         host_data_dir,
         log_level,

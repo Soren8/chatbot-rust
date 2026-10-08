@@ -465,6 +465,7 @@ version = "0.1.0"
 dependencies = [
  "agent-runner",
  "agent-runner-client",
+ "agent-runner-protocol",
  "anyhow",
  "async-openai",
  "async-stream",

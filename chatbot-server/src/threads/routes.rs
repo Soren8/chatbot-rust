@@ -70,7 +70,7 @@ fn context(
     DataRequestContext::resolve(services.identity(), headers, cookie, "threads::session")
 }
 
-fn mutation_context(
+pub(super) fn mutation_context(
     services: &AppServices,
     headers: &axum::http::HeaderMap,
 ) -> Result<DataRequestContext, HttpError> {
@@ -79,14 +79,14 @@ fn mutation_context(
     context(services, headers, cookie.as_deref())
 }
 
-fn authorized<'a>(
+pub(super) fn authorized<'a>(
     services: &AppServices,
     data: &'a DataRequestContext,
 ) -> Result<VerifiedDataContext<'a>, HttpError> {
     authorize_agent(services, data, "agent_threads")
 }
 
-async fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, HttpError> {
+pub(super) async fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, HttpError> {
     let bytes = body::to_bytes(body, MAX_BODY)
         .await
         .map_err(|_| api_error(StatusCode::PAYLOAD_TOO_LARGE, "thread_body_too_large"))?;
@@ -94,7 +94,7 @@ async fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, HttpError>
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"))
 }
 
-fn map_log(err: LogError) -> HttpError {
+pub(super) fn map_log(err: LogError) -> HttpError {
     match err {
         LogError::NotFound => api_error(StatusCode::NOT_FOUND, "thread_not_found"),
         LogError::KeyRejected => api_error(StatusCode::UNAUTHORIZED, "Invalid encryption key."),
@@ -113,14 +113,14 @@ fn map_log(err: LogError) -> HttpError {
     }
 }
 
-fn hub(services: &AppServices) -> Result<Arc<crate::threads::hub::ThreadHub>, HttpError> {
+pub(super) fn hub(services: &AppServices) -> Result<Arc<crate::threads::hub::ThreadHub>, HttpError> {
     services
         .thread_hub()
         .cloned()
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_threads_forbidden"))
 }
 
-fn json_response(status: StatusCode, value: Value) -> Result<Response<Body>, HttpError> {
+pub(super) fn json_response(status: StatusCode, value: Value) -> Result<Response<Body>, HttpError> {
     let bytes = serde_json::to_vec(&value)
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_response_failed"))?;
     Response::builder()

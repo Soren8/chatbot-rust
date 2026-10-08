@@ -41,7 +41,7 @@ struct RevisionInput {
     expected_revision: u64,
 }
 
-fn authorized<'a>(
+pub(crate) fn authorized<'a>(
     services: &AppServices,
     data: &'a DataRequestContext,
 ) -> Result<(VerifiedDataContext<'a>, GithubConnectionService), HttpError> {
@@ -118,7 +118,7 @@ fn mutation_context(
     csrf(services, headers, cookie.as_deref())?;
     context(services, headers, cookie.as_deref())
 }
-fn map_connection(err: GithubConnectionError) -> HttpError {
+pub(crate) fn map_connection(err: GithubConnectionError) -> HttpError {
     match err {
         GithubConnectionError::InvalidInput => {
             api_error(StatusCode::BAD_REQUEST, "invalid_connection_input")

@@ -80,6 +80,8 @@ pub struct AppServices {
     github_connections: Option<GithubConnectionService>,
     github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
     github_api_base: String,
+    github_git_base: String,
+    github_app: Option<chatbot_core::github::GithubAppConfig>,
     thread_hub: Option<Arc<ThreadHub>>,
     runner_registry: Option<Arc<RunnerRegistry>>,
     connection_operations: Option<Arc<crate::agent_connections::ConnectionOperations>>,
@@ -107,6 +109,8 @@ impl AppServices {
             github_connections: None,
             github_http: None,
             github_api_base: "https://api.github.com".into(),
+            github_git_base: "https://github.com".into(),
+            github_app: None,
             thread_hub: None,
             runner_registry: None,
             connection_operations: None,
@@ -139,6 +143,8 @@ impl AppServices {
             github_connections: None,
             github_http: None,
             github_api_base: "https://api.github.com".into(),
+            github_git_base: "https://github.com".into(),
+            github_app: None,
             thread_hub: None,
             runner_registry: None,
             connection_operations: None,
@@ -176,6 +182,8 @@ impl AppServices {
             github_connections: None,
             github_http: None,
             github_api_base: "https://api.github.com".into(),
+            github_git_base: "https://github.com".into(),
+            github_app: None,
             thread_hub: None,
             runner_registry: None,
             connection_operations: None,
@@ -296,6 +304,25 @@ impl AppServices {
 
     pub(crate) fn github_api_base(&self) -> &str {
         &self.github_api_base
+    }
+
+    /// Base URL that `{owner}/{name}.git` clone URLs are built on.
+    pub fn with_github_git_base(mut self, git_base: String) -> Self {
+        self.github_git_base = git_base;
+        self
+    }
+
+    pub(crate) fn github_git_base(&self) -> &str {
+        &self.github_git_base
+    }
+
+    pub fn with_github_app(mut self, app: Option<chatbot_core::github::GithubAppConfig>) -> Self {
+        self.github_app = app;
+        self
+    }
+
+    pub(crate) fn github_app(&self) -> Option<&chatbot_core::github::GithubAppConfig> {
+        self.github_app.as_ref()
     }
 
     /// Back this router with explicit generation dependencies. Consumes and

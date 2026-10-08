@@ -125,6 +125,17 @@ pub fn compose_services(
             chatbot_core::agent_log::AgentLog::open(&app_config.host_data_dir)
                 .map_err(|err| anyhow::anyhow!("Unable to open agent thread storage: {err}"))?,
         ))));
+    if let (Some(app_id), Some(key_env)) = (
+        app_config.github_app.app_id.clone(),
+        app_config.github_app.private_key_env.as_deref(),
+    ) {
+        services = services.with_github_app(env::var(key_env).ok().map(|private_key_pem| {
+            chatbot_core::github::GithubAppConfig {
+                app_id,
+                private_key_pem,
+            }
+        }));
+    }
     if app_config.agent_runner.enabled {
         let runner = &app_config.agent_runner;
         let credential = runner.credential_env.as_deref().and_then(|name| env::var(name).ok());
@@ -487,6 +498,15 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
             post(threads::interrupt_turn),
         )
         .route("/threads/{id}/compact", post(threads::compact_thread))
+        .route(
+            "/threads/{id}/repository",
+            post(threads::repositories::attach),
+        )
+        .route("/threads/{id}/push", post(threads::repositories::push))
+        .route(
+            "/threads/{id}/pull_request",
+            post(threads::repositories::pull_request),
+        )
         .route("/create_set", post(sets::handle_create_set))
         .route("/fork_set", post(sets::handle_fork_set))
         .route("/set_privacy", post(sets::handle_set_privacy))

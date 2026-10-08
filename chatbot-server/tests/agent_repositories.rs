@@ -1,0 +1,498 @@
+use std::{
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use agent_runner::{
+    server::{serve, RunnerConfig},
+    PtyLimits, PtyManager,
+};
+use agent_runner_client::{ClientOptions, RunnerClient};
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use chatbot_core::{
+    account_service::AccountService,
+    agent_log::{AgentLog, ThreadId},
+    agent_thread::{EventBody, ThreadEvent},
+    enc_key::EncryptionKey,
+    github::{GithubError, GithubHttp},
+    github_connections::GithubConnectionService,
+    session::{ChatService, ChatSessionStore},
+    session_identity::HttpSessionStore,
+};
+use chatbot_server::{
+    build_router_with_services,
+    identity::RequestIdentity,
+    resolve_static_root,
+    runners::{ConnectFuture, RunnerConnector, RunnerRegistry},
+    services::AppServices,
+    threads::hub::ThreadHub,
+};
+use serde_json::{json, Value};
+use tokio::{io::duplex, sync::broadcast};
+use tower::ServiceExt;
+
+mod common;
+
+const ALICE: &str = "repo_alice";
+const KEY_A: &str = "test-fernet-key-repo-alice";
+const TOKEN: &str = "ghp-repo-token";
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct DuplexConnector;
+
+impl RunnerConnector for DuplexConnector {
+    fn connect(&self) -> ConnectFuture {
+        Box::pin(async move {
+            let (client_stream, server_stream) = duplex(256 * 1024);
+            let config = RunnerConfig {
+                heartbeat: Duration::from_millis(200),
+                ..RunnerConfig::new("secret")
+            };
+            tokio::spawn(async move {
+                let _ = serve(server_stream, config, PtyManager::new(PtyLimits::default())).await;
+            });
+            RunnerClient::connect(
+                client_stream,
+                "secret",
+                ClientOptions {
+                    request_timeout: Duration::from_secs(10),
+                    heartbeat_timeout: Duration::from_secs(2),
+                },
+            )
+            .await
+            .map(|(client, _)| client)
+        })
+    }
+}
+
+/// Answers `GET /repos/{owner}/{name}` (`octo/public` is public) and
+/// `POST /repos/{owner}/{name}/pulls`, recording every request.
+#[derive(Default)]
+struct FakeGithub {
+    requests: Mutex<Vec<(String, String, String, Value)>>,
+}
+
+impl GithubHttp for FakeGithub {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        bearer: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), GithubError> {
+        self.requests.lock().unwrap().push((
+            method.into(),
+            url.into(),
+            bearer.into(),
+            body.cloned().unwrap_or(Value::Null),
+        ));
+        let path = url.strip_prefix("https://github.test/api").unwrap();
+        Ok(match (method, path) {
+            ("GET", "/repos/octo/repo") => (200, json!({"default_branch":"main","private":true})),
+            ("GET", "/repos/octo/public") => {
+                (200, json!({"default_branch":"main","private":false}))
+            }
+            ("POST", "/repos/octo/repo/pulls") => (
+                201,
+                json!({"number":7,"html_url":"https://github.com/octo/repo/pull/7"}),
+            ),
+            _ => (404, json!({"message":"Not Found"})),
+        })
+    }
+}
+
+struct Actor {
+    cookie: String,
+    csrf: String,
+}
+
+struct Setup {
+    _workspace: common::TestWorkspace,
+    dir: tempfile::TempDir,
+    app: Router,
+    identity: Arc<HttpSessionStore>,
+    hub: Arc<ThreadHub>,
+    github: Arc<FakeGithub>,
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A bare `octo/<name>.git` remote with one commit on `main`.
+fn remote(root: &Path, name: &str) {
+    let seed = root.join(format!("seed-{name}"));
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "hello\n").unwrap();
+    git(&seed, &["add", "README.md"]);
+    git(&seed, &["commit", "-q", "-m", "initial"]);
+    std::fs::create_dir_all(root.join("remotes/octo")).unwrap();
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            root.join(format!("remotes/octo/{name}.git"))
+                .to_str()
+                .unwrap(),
+        ],
+    );
+}
+
+impl Setup {
+    fn new(with_runner: bool) -> Self {
+        std::env::set_var("SECRET_KEY", "agent-repositories-integration-test-secret");
+        let config = format!(
+            r#"
+llms:
+  - provider_name: default
+    type: openai
+    model_name: gpt-test
+    base_url: https://api.openai.com/v1
+    api_key: "${{OPENAI_API_KEY}}"
+external_connections:
+  enabled: true
+  allowed_users: [{ALICE}]
+  allow_public_https: true
+  targets: []
+"#
+        );
+        let workspace = common::TestWorkspace::with_config(&config);
+        let accounts = AccountService::with_root_and_secret(
+            workspace.path().join("accounts"),
+            "agent-repositories-verifier-secret",
+        );
+        accounts
+            .users()
+            .unwrap()
+            .ensure_key_verifier(ALICE, KEY_A.as_bytes())
+            .unwrap();
+        let identity = Arc::new(HttpSessionStore::new(3600));
+        let chat = ChatService::with_storage_and_accounts(
+            Arc::new(ChatSessionStore::new(3600, "You are helpful".into())),
+            workspace.path().to_path_buf(),
+            accounts.clone(),
+        );
+        let hub = Arc::new(ThreadHub::new(Arc::new(
+            AgentLog::open(workspace.path()).unwrap(),
+        )));
+        let connections =
+            GithubConnectionService::open(workspace.path(), accounts.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        remote(dir.path(), "repo");
+        remote(dir.path(), "public");
+        let github = Arc::new(FakeGithub::default());
+        let mut services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
+            identity.clone(),
+            true,
+        ))
+        .with_chat_service(chat)
+        .with_account_service(accounts)
+        .with_thread_hub(hub.clone())
+        .with_github_connection_service(connections)
+        .with_github_http(Some(github.clone()), "https://github.test/api".into())
+        .with_github_git_base(format!("file://{}/remotes", dir.path().display()));
+        if with_runner {
+            services = services.with_runner_registry(Arc::new(RunnerRegistry::new(
+                Arc::new(DuplexConnector),
+                dir.path().join("workspaces"),
+                vec![ALICE.to_owned()],
+            )));
+        }
+        Self {
+            _workspace: workspace,
+            dir,
+            app: build_router_with_services(resolve_static_root(), services),
+            identity,
+            hub,
+            github,
+        }
+    }
+
+    fn actor(&self) -> Actor {
+        let login = self.identity.finalize_login(None, ALICE, true).unwrap();
+        Actor {
+            cookie: common::extract_cookie(&login.set_cookie),
+            csrf: login.csrf_token,
+        }
+    }
+
+    async fn post(&self, actor: &Actor, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &actor.cookie)
+                    .header("X-Enc-Key", KEY_A)
+                    .header("X-CSRF-Token", &actor.csrf)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn thread(&self, actor: &Actor, privacy: &str) -> (String, ThreadId) {
+        let (status, created) = self
+            .post(
+                actor,
+                "/threads",
+                json!({
+                    "runtime":"claude", "privacy":privacy, "custody":"attended",
+                    "title":"Repo", "settings":{"model":"sonnet"}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id: ThreadId = serde_json::from_value(created["thread"]["id"].clone()).unwrap();
+        (format!("/threads/{id}"), id)
+    }
+
+    async fn connection(&self, actor: &Actor, body: Value) -> String {
+        let (status, record) = self.post(actor, "/github_connections", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{record}");
+        record["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn token_connection(&self, actor: &Actor) -> String {
+        self.connection(
+            actor,
+            json!({"name":"work","kind":"token","account_login":"octo","token":TOKEN}),
+        )
+        .await
+    }
+
+    async fn events(&self, id: ThreadId) -> broadcast::Receiver<Arc<ThreadEvent>> {
+        self.hub
+            .load(ALICE, id, &EncryptionKey::from_header_value(KEY_A).unwrap())
+            .await
+            .unwrap()
+            .events
+            .subscribe()
+    }
+
+    fn workspace(&self, id: ThreadId) -> std::path::PathBuf {
+        self.dir
+            .path()
+            .join("workspaces")
+            .join(ALICE)
+            .join(id.to_string())
+    }
+}
+
+fn assert_error(result: &(StatusCode, Value), status: StatusCode, error: &str) {
+    assert_eq!(result.0, status, "{}", result.1);
+    assert_eq!(result.1["error"], error, "{}", result.1);
+}
+
+#[tokio::test]
+async fn attach_push_and_open_a_pull_request() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "non_private").await;
+    let connection = setup.token_connection(&alice).await;
+    let mut events = setup.events(id).await;
+
+    let (status, attached) = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":connection,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{attached}");
+    let branch = attached["repository"]["branch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(branch.starts_with("agent/"), "{attached}");
+    assert_eq!(attached["repository"]["base_branch"], "main");
+    assert_eq!(attached["repository"]["private"], true);
+    let workspace = setup.workspace(id);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    match &events.recv().await.unwrap().body {
+        EventBody::RepositoryAttached { repository } => {
+            assert_eq!(
+                (repository.owner.as_str(), repository.name.as_str()),
+                ("octo", "repo")
+            );
+            assert_eq!(repository.branch, branch);
+        }
+        other => panic!("expected repository_attached, got {other:?}"),
+    }
+
+    let again = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":connection,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_error(&again, StatusCode::CONFLICT, "repository_already_attached");
+
+    std::fs::write(workspace.join("CHANGE.md"), "agent work\n").unwrap();
+    git(&workspace, &["add", "CHANGE.md"]);
+    git(&workspace, &["commit", "-q", "-m", "agent change"]);
+    let head = git(&workspace, &["rev-parse", "HEAD"]);
+
+    let (status, pushed) = setup.post(&alice, &format!("{path}/push"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{pushed}");
+    assert_eq!(pushed["branch"], branch);
+    let bare = setup.dir.path().join("remotes/octo/repo.git");
+    assert_eq!(
+        git(&bare, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head
+    );
+
+    let (status, created) = setup
+        .post(
+            &alice,
+            &format!("{path}/pull_request"),
+            json!({"title":"Agent change","body":"Made by the agent","draft":true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created,
+        json!({"number":7,"url":"https://github.com/octo/repo/pull/7"})
+    );
+    let requests = setup.github.requests.lock().unwrap().clone();
+    let (_, _, bearer, body) = requests
+        .iter()
+        .find(|(method, url, _, _)| method == "POST" && url.ends_with("/repos/octo/repo/pulls"))
+        .expect("pull request created");
+    assert_eq!(bearer, TOKEN);
+    assert_eq!(
+        body,
+        &json!({"title":"Agent change","body":"Made by the agent","head":branch,"base":"main","draft":true})
+    );
+    match &events.recv().await.unwrap().body {
+        EventBody::PullRequestCreated {
+            number, head, base, ..
+        } => {
+            assert_eq!(
+                (*number, head.as_str(), base.as_str()),
+                (7, branch.as_str(), "main")
+            );
+        }
+        other => panic!("expected pull_request_created, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn repository_routes_check_runner_attachment_credentials_and_privacy() {
+    let _guard = serial();
+    let without_runner = Setup::new(false);
+    let alice = without_runner.actor();
+    let (path, _) = without_runner.thread(&alice, "non_private").await;
+    let connection = without_runner.token_connection(&alice).await;
+    let result = without_runner
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":connection,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_error(&result, StatusCode::FORBIDDEN, "agent_runner_unavailable");
+
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, _) = setup.thread(&alice, "non_private").await;
+    let result = setup.post(&alice, &format!("{path}/push"), json!({})).await;
+    assert_error(&result, StatusCode::CONFLICT, "repository_not_attached");
+
+    let token = setup.token_connection(&alice).await;
+    let result = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":token,"owner":"../etc","name":"repo"}),
+        )
+        .await;
+    assert_error(&result, StatusCode::BAD_REQUEST, "invalid_repository");
+    let result = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":token,"owner":"octo","name":"missing"}),
+        )
+        .await;
+    assert_error(&result, StatusCode::NOT_FOUND, "repository_not_found");
+
+    let installation = setup
+        .connection(
+            &alice,
+            json!({"name":"app","kind":"app","account_login":"octo","installation_id":42}),
+        )
+        .await;
+    let result = setup
+        .post(
+            &alice,
+            &format!("{path}/repository"),
+            json!({"connection_id":installation,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_error(&result, StatusCode::CONFLICT, "github_app_not_configured");
+
+    let (private_path, _) = setup.thread(&alice, "private").await;
+    let (status, attached) = setup
+        .post(
+            &alice,
+            &format!("{private_path}/repository"),
+            json!({"connection_id":token,"owner":"octo","name":"public"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{attached}");
+    let result = setup
+        .post(&alice, &format!("{private_path}/push"), json!({}))
+        .await;
+    assert_error(&result, StatusCode::FORBIDDEN, "privacy_denied");
+    let result = setup
+        .post(
+            &alice,
+            &format!("{private_path}/pull_request"),
+            json!({"title":"Leak"}),
+        )
+        .await;
+    assert_error(&result, StatusCode::FORBIDDEN, "privacy_denied");
+}

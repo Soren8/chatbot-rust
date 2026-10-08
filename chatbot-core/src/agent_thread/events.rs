@@ -6,8 +6,8 @@ use serde_json::Value;
 use crate::agent_log::{RequestId, ThreadId, ThreadStatus, TurnId};
 
 use super::{
-    ApprovalRequest, ItemId, Question, ReviewDecision, ThreadItem, ThreadSettings, ThreadSummary,
-    TokenUsage, TurnError, TurnSummary,
+    ApprovalRequest, ItemId, Question, ReviewDecision, ThreadItem, ThreadRepository,
+    ThreadSettings, ThreadSummary, TokenUsage, TurnError, TurnSummary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +172,17 @@ pub enum EventBody {
         harness: String,
         session: String,
     },
+    /// GitHub repository cloned into the thread workspace.
+    RepositoryAttached {
+        repository: ThreadRepository,
+    },
+    /// Pull request opened from the thread's branch.
+    PullRequestCreated {
+        number: u64,
+        url: String,
+        head: String,
+        base: String,
+    },
     Heartbeat,
 }
 
@@ -202,6 +213,8 @@ impl EventBody {
                 | Self::ClientToolCall { .. }
                 | Self::Error { .. }
                 | Self::EventsLost { .. }
+                | Self::RepositoryAttached { .. }
+                | Self::PullRequestCreated { .. }
         )
     }
 }

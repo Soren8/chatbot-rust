@@ -344,8 +344,40 @@ fn event_variants() -> Vec<EventBody> {
             harness: "claude".into(),
             session: "s".into(),
         },
+        EventBody::RepositoryAttached {
+            repository: ThreadRepository {
+                connection_id: uuid::Uuid::nil(),
+                owner: "octo".into(),
+                name: "repo".into(),
+                base_branch: "main".into(),
+                branch: "agent/1".into(),
+                private: true,
+            },
+        },
+        EventBody::PullRequestCreated {
+            number: 7,
+            url: "https://github.com/octo/repo/pull/7".into(),
+            head: "agent/1".into(),
+            base: "main".into(),
+        },
         EventBody::Heartbeat,
     ]
+}
+
+#[test]
+fn repository_events_are_durable_and_visible() {
+    let body = EventBody::PullRequestCreated {
+        number: 7,
+        url: "https://github.com/octo/repo/pull/7".into(),
+        head: "agent/1".into(),
+        base: "main".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({"type":"pull_request_created","number":7,"url":"https://github.com/octo/repo/pull/7","head":"agent/1","base":"main"})
+    );
+    assert!(body.is_client_visible());
+    assert!(body.is_lifecycle());
 }
 
 #[test]

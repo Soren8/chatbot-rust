@@ -43,6 +43,18 @@ pub struct ThreadSummary {
     pub updated_at_ms: u64,
 }
 
+/// A GitHub repository cloned into a thread's workspace. Agent work is pushed
+/// to `branch` and proposed against `base_branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRepository {
+    pub connection_id: uuid::Uuid,
+    pub owner: String,
+    pub name: String,
+    pub base_branch: String,
+    pub branch: String,
+    pub private: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input: u64,

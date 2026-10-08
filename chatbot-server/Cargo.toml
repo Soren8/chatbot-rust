@@ -10,6 +10,7 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1.0.99"
 agent-runner-client = { path = "../agent-runner-client" }
+agent-runner-protocol = { path = "../agent-runner-protocol" }
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
 uuid = { version = "1", features = ["v7"] }
 chatbot-core = { path = "../chatbot-core" }
