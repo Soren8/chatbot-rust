@@ -451,9 +451,10 @@ async fn run_opencode_start(
             }
         };
         let stderr = Arc::new(StdMutex::new(Vec::new()));
-        if let Some(stream) = child.stderr.take() {
-            tokio::spawn(drain_stderr(stream, stderr.clone()));
-        }
+        let mut stderr_drain = child
+            .stderr
+            .take()
+            .map(|stream| tokio::spawn(drain_stderr(stream, stderr.clone())));
         // stdout must be drained as well, otherwise the server can block on a full pipe.
         if let Some(mut stream) = child.stdout.take() {
             tokio::spawn(async move {
@@ -467,6 +468,9 @@ async fn run_opencode_start(
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(status) = server.child.try_wait().ok().flatten() {
+                if let Some(drain) = stderr_drain.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), drain).await;
+                }
                 let message = format!(
                     "OpenCode server exited with {}: {}",
                     status,
