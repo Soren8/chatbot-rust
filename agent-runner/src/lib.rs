@@ -1,3 +1,4 @@
+pub mod git;
 pub mod harness;
 mod pty;
 pub mod server;
