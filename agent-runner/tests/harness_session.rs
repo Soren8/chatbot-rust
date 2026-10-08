@@ -342,7 +342,7 @@ async fn opencode_base_url_emits_session_then_turn_events_and_exit() {
                     .await
                     .unwrap();
             } else if path == "/session" {
-                write.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"id\":\"s1\"}").await.unwrap();
+                write.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"s1\"}").await.unwrap();
             } else if path == "/event" {
                 write.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
                 let connected = b"data: {\"type\":\"server.connected\",\"properties\":{}}\n\n";
