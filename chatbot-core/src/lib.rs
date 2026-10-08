@@ -3,6 +3,7 @@ pub mod agent_connections;
 pub mod connection_receipts;
 pub mod agent_egress;
 pub mod agent_log;
+pub mod agent_thread;
 pub mod chat;
 pub mod chat_images;
 pub mod config;

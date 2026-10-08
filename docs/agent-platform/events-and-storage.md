@@ -228,7 +228,7 @@ this matches what the existing history store reveals about sets.
 
 ```text
 seal(event):
-    plaintext = canonical CBOR(event without seq/thread_id)
+    plaintext = JSON(event without seq/thread_id)
     aad = "agent-log/v1" || owner || thread_id || seq (u64 BE) || key_epoch || record_kind
     nonce = 96 random bits
     ciphertext = AES-256-GCM(subkey_events, nonce, plaintext, aad)
@@ -244,8 +244,8 @@ threads or reordered. A missing `seq` on read is corruption, except within a
 recorded `EventsLost` range.
 
 Durability: `redb` commits with `Durability::Immediate` for lifecycle events
-(turn started/completed, approvals, item completed) and `Durability::Eventual`
-for deltas, with a forced immediate commit at least every second while a turn
+(turn started/completed, approvals, item completed) and `Durability::None`
+(written, not fsynced) for deltas, with a forced immediate commit at least every second while a turn
 is active. A crash can lose at most the last second of deltas, never a
 completed item.
 
