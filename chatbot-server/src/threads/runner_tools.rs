@@ -23,6 +23,7 @@ use chatbot_core::{
     },
 };
 use serde::Deserialize;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +47,7 @@ pub struct RunnerWorkspace {
     pub trusted: bool,
     pub disabled_tools: Vec<String>,
     pub policy: EffectivePolicy,
+    pub hooks: Vec<RepoHook>,
     pub grants: Arc<super::grants::ExecGrants>,
     /// Set when a GitHub repository is attached; registers the git tools.
     pub git: Option<super::repositories::GitAccess>,
@@ -105,13 +107,30 @@ pub fn effective_policy(rules: &[(String, String)], trusted: bool) -> EffectiveP
 }
 
 #[derive(Deserialize)]
-struct RepoConfig {
+struct RawRepoConfig {
     permission_profile: Option<String>,
     #[serde(default)]
     disabled_tools: Vec<String>,
+    #[serde(default)]
+    hooks: Vec<RepoHook>,
 }
 
-pub fn parse_repo_config(text: &str) -> Option<(Option<PermissionProfile>, Vec<String>)> {
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepoHook {
+    event: String,
+    matcher: Option<String>,
+    command: String,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoConfig {
+    pub profile: Option<PermissionProfile>,
+    pub disabled_tools: Vec<String>,
+    pub hooks: Vec<RepoHook>,
+}
+
+pub fn parse_repo_config(text: &str) -> Option<RepoConfig> {
     let mut value: toml::Value = match toml::from_str(text) {
         Ok(value) => value,
         Err(error) => {
@@ -120,12 +139,12 @@ pub fn parse_repo_config(text: &str) -> Option<(Option<PermissionProfile>, Vec<S
         }
     };
     if let Some(table) = value.as_table_mut() {
-        for key in table.keys().filter(|key| **key != "permission_profile" && **key != "disabled_tools") {
+        for key in table.keys().filter(|key| **key != "permission_profile" && **key != "disabled_tools" && **key != "hooks") {
             tracing::warn!(key, "ignoring unknown repository agent config key");
         }
-        table.retain(|key, _| key == "permission_profile" || key == "disabled_tools");
+        table.retain(|key, _| key == "permission_profile" || key == "disabled_tools" || key == "hooks");
     }
-    let config: RepoConfig = match value.try_into() {
+    let config: RawRepoConfig = match value.try_into() {
         Ok(config) => config,
         Err(error) => {
             tracing::warn!(%error, "ignoring invalid repository agent config");
@@ -142,7 +161,7 @@ pub fn parse_repo_config(text: &str) -> Option<(Option<PermissionProfile>, Vec<S
         },
         None => None,
     };
-    Some((profile, config.disabled_tools))
+    Some(RepoConfig { profile, disabled_tools: config.disabled_tools, hooks: config.hooks })
 }
 
 /// The UI's access preset (agent-loop.md §11.2), stored as
@@ -431,12 +450,99 @@ pub fn handlers(
                     ToolSpec::Function { name, .. } | ToolSpec::Custom { name, .. } => name,
                 }
             }
-            !workspace
-                .disabled_tools
-                .iter()
-                .any(|disabled| disabled == name(&handler.spec()))
+            !workspace.disabled_tools.iter().any(|disabled| disabled == name(&handler.spec()))
+        })
+        .map(|handler| {
+            let name = match handler.spec() {
+                ToolSpec::Function { name, .. } | ToolSpec::Custom { name, .. } => name,
+            };
+            let hooks: Vec<_> = workspace.hooks.iter().filter(|hook| {
+                (hook.event == "PreToolUse" || hook.event == "PostToolUse")
+                    && hook.matcher.as_deref().is_none_or(|matcher| matcher == "*" || matcher == name)
+            }).cloned().collect();
+            if hooks.is_empty() || !workspace.trusted {
+                handler
+            } else {
+                Arc::new(HookedTool { inner: handler, hooks, workspace: workspace.clone(), name }) as Arc<dyn ToolHandler>
+            }
         })
         .collect()
+}
+
+struct HookedTool {
+    inner: Arc<dyn ToolHandler>,
+    hooks: Vec<RepoHook>,
+    workspace: RunnerWorkspace,
+    name: String,
+}
+
+impl ToolHandler for HookedTool {
+    fn spec(&self) -> ToolSpec { self.inner.spec() }
+    fn parallel_safe(&self) -> bool { self.inner.parallel_safe() }
+    fn handle(&self, call: ToolInvocation, sink: Arc<dyn EventSink>, cancel: CancellationToken) -> ToolFuture {
+        let inner = self.inner.clone();
+        let hooks = self.hooks.clone();
+        let workspace = self.workspace.clone();
+        let name = self.name.clone();
+        Box::pin(async move {
+            let input = arguments(&call);
+            for (index, hook) in hooks.iter().enumerate().filter(|(_, hook)| hook.event == "PreToolUse") {
+                let payload = json!({"event":"PreToolUse","tool":name,"input":input,"thread_id":workspace.thread_id.to_string(),"turn_id":call.turn_id.to_string()});
+                let (_, output) = run_hook(&workspace, &call, &sink, hook, index, &payload, &cancel).await;
+                if let Ok(value) = hook_json(&output) {
+                    if value["decision"] == "block" {
+                        return failure(format!("blocked by hook: {}", value["reason"].as_str().unwrap_or("blocked")));
+                    }
+                }
+            }
+            let mut result = inner.handle(call.clone(), sink.clone(), cancel.clone()).await;
+            let mut text = match &result.output {
+                ToolOutputPayload::Text(text) => Some(text.clone()),
+                _ => None,
+            };
+            for (index, hook) in hooks.iter().enumerate().filter(|(_, hook)| hook.event == "PostToolUse") {
+                let payload = json!({"event":"PostToolUse","tool":name,"input":input,"output":text.clone().unwrap_or_default(),"success":result.success});
+                let (_, output) = run_hook(&workspace, &call, &sink, hook, index, &payload, &cancel).await;
+                if let Ok(value) = hook_json(&output) {
+                    if let Some(context) = value["additional_context"].as_str() {
+                        if let Some(text) = text.as_mut() { text.push_str(&format!("\n\n[hook context]\n{context}")); }
+                    }
+                    if value["mark_failure"] == true { result.success = false; }
+                }
+            }
+            if let Some(text) = text { result.output = ToolOutputPayload::Text(text); }
+            result
+        })
+    }
+}
+
+fn hook_json(output: &str) -> Result<Value, serde_json::Error> {
+    let start = output.find('{').ok_or_else(|| <serde_json::Error as serde::de::Error>::custom("missing JSON"))?;
+    let end = output.rfind('}').ok_or_else(|| <serde_json::Error as serde::de::Error>::custom("missing JSON"))?;
+    serde_json::from_str(&output[start..=end])
+}
+
+async fn run_hook(workspace: &RunnerWorkspace, call: &ToolInvocation, sink: &Arc<dyn EventSink>, hook: &RepoHook, index: usize, payload: &Value, cancel: &CancellationToken) -> (ItemStatus, String) {
+    use chatbot_core::agent_thread::HookEvent;
+    let event = hook.event.clone();
+    let id = ItemId(format!("{}:hook:{index}:{event}", call.call_id.0));
+    let started_item = ThreadItem::Hook { id: id.clone(), event: HookEvent(event.clone()), status: ItemStatus::InProgress, output: None };
+    let _ = sink.emit(call.turn_id, vec![EventBody::ItemStarted { item: started_item }]).await;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload.to_string());
+    let cmd = format!("printf %s '{}' | base64 -d | ({})", encoded, hook.command);
+    let env = EnvironmentSpec { cwd: workspace.cwd.to_string_lossy().into_owned(), sandbox_profile: workspace.profile.sandbox().into(), network_policy: json!({}), env: BTreeMap::new(), granted_overrides: json!([]) };
+    let output = tokio::select! {
+        _ = cancel.cancelled() => Err("timed out".to_owned()),
+        result = workspace.client.tool_call(RunnerThreadId(workspace.thread_id.to_string()), RunnerTurnId(call.turn_id.to_string()), CallId(format!("{}:hook:{index}:{event}", call.call_id.0)), "exec_command", json!({"cmd":cmd,"yield_time_ms":hook.timeout_ms.unwrap_or(60_000).clamp(250,30_000)}), env, Duration::from_secs(30 * 60)) => result.map_err(|e| e.to_string()),
+    };
+    let (status, stdout) = match output {
+        Ok(output) => { let text = output.model.as_str().map(str::to_owned).unwrap_or_else(|| output.model.to_string()); let timed_out = output.item.get("session_id").is_some(); (if output.success && !timed_out { ItemStatus::Completed } else { ItemStatus::Failed }, if timed_out { "timed out".into() } else { text }) },
+        Err(error) => (ItemStatus::Failed, error),
+    };
+    let truncated: String = stdout.chars().take(4096).collect();
+    let completed = ThreadItem::Hook { id, event: HookEvent(event), status: status.clone(), output: Some(truncated.clone()) };
+    let _ = sink.emit(call.turn_id, vec![EventBody::ItemCompleted { item: completed }]).await;
+    (status, stdout)
 }
 
 fn arguments(call: &ToolInvocation) -> Value {

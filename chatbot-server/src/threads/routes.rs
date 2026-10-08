@@ -972,6 +972,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                 let mut effective_profile = profile;
                 let mut disabled_tools = Vec::new();
                 let mut policy = super::runner_tools::effective_policy(&[], false);
+                let mut hooks = Vec::new();
                 if trusted {
                     match client
                         .read_context_files(cwd.to_string_lossy(), 32 * 1024)
@@ -979,13 +980,14 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     {
                         Ok((_, _, _, config, rules)) => {
                             if let Some(config) = config {
-                                if let Some((repo_profile, disabled)) =
+                                if let Some(repo_config) =
                                     super::runner_tools::parse_repo_config(&config)
                                 {
-                                    if let Some(repo_profile) = repo_profile {
+                                    if let Some(repo_profile) = repo_config.profile {
                                         effective_profile = super::runner_tools::stricter_profile(profile, repo_profile);
                                     }
-                                    disabled_tools = disabled;
+                                    disabled_tools = repo_config.disabled_tools;
+                                    hooks = repo_config.hooks;
                                 }
                             }
                             policy = super::runner_tools::effective_policy(&rules, true);
@@ -1001,6 +1003,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     trusted,
                     disabled_tools,
                     policy,
+                    hooks,
                     grants: loaded.grants.clone(),
                     git: attached.then(|| super::repositories::GitAccess {
                         services: services.clone(),
@@ -1136,6 +1139,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         trusted,
         disabled_tools: Vec::new(),
         policy: super::runner_tools::effective_policy(&[], false),
+        hooks: Vec::new(),
         grants: loaded.grants.clone(),
         git: None,
     };
@@ -1239,6 +1243,7 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
         trusted,
         disabled_tools: Vec::new(),
         policy: super::runner_tools::effective_policy(&[], false),
+        hooks: Vec::new(),
         grants: loaded.grants.clone(),
         git: None,
     };

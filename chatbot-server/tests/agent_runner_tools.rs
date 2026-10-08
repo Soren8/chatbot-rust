@@ -980,8 +980,8 @@ permission_profile = "read-only"
 disabled_tools = ["exec_command", "load_skill", "repo_status"]
 "#;
     let parsed = runner_tools::parse_repo_config(config).unwrap();
-    assert_eq!(parsed.0, Some(PermissionProfile::ReadOnly));
-    assert_eq!(parsed.1, vec!["exec_command", "load_skill", "repo_status"]);
+    assert_eq!(parsed.profile, Some(PermissionProfile::ReadOnly));
+    assert_eq!(parsed.disabled_tools, vec!["exec_command", "load_skill", "repo_status"]);
     assert_eq!(
         runner_tools::stricter_profile(PermissionProfile::FullAuto, PermissionProfile::Auto),
         PermissionProfile::Auto
@@ -1424,4 +1424,60 @@ async fn untrusted_repositories_load_no_project_context_and_default_to_read_only
     let last = requests.lock().unwrap()[3].to_string();
     assert!(last.contains("Use tabs."), "{last}");
     assert!(last.contains("Release the crate"), "{last}");
+}
+
+#[tokio::test]
+async fn pre_tool_hook_can_block_a_tool() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("apply_patch", json!({"input":"*** Begin Patch\\n*** Add File: patched.txt\\n+hi\\n*** End Patch\\n"})),
+        message("stopped"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "PreToolUse"
+matcher = "apply_patch"
+command = "echo '{\"decision\":\"block\",\"reason\":\"no patches\"}'"
+"#).unwrap();
+    let (status, body) = setup.post(&alice, &format!("{path}/turns"), json!({"input":[{"type":"text","text":"patch it"}],"settings":{"model":"local","permission_profile":"full-auto"}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+    assert!(!workspace.join("patched.txt").exists());
+    assert!(tool_outputs(&requests.lock().unwrap()[1]).iter().any(|output| output.contains("blocked by hook: no patches")));
+    assert!(seen.iter().any(|event| matches!(event.body, EventBody::ItemCompleted { item: ThreadItem::Hook { .. } })));
+}
+
+#[tokio::test]
+async fn post_tool_hook_adds_context() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("read_file", json!({"path":"seed.txt"})),
+        message("done"),
+    ]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join("seed.txt"), "seed").unwrap();
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "PostToolUse"
+matcher = "read_file"
+command = "echo '{\"additional_context\":\"remember X\"}'"
+"#).unwrap();
+    let (status, body) = setup.post(&alice, &format!("{path}/turns"), json!({"input":[{"type":"text","text":"read it"}],"settings":{"model":"local","permission_profile":"full-auto"}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+    assert!(tool_outputs(&requests.lock().unwrap()[1]).iter().any(|output| output.contains("remember X")));
 }

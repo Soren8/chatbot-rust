@@ -636,6 +636,14 @@ only in trusted workspaces). Input is JSON on stdin; output is JSON on stdout.
 Hooks have a 60 s default timeout and are events in the log (`HookStarted`,
 `HookCompleted`).
 
+The first native-turn slice reads `[[hooks]]` from `.agents/config.toml` in a
+trusted repository. Each entry has `event` (`PreToolUse` or `PostToolUse`), an
+optional exact `matcher` tool name (`*` or absent matches all), `command`, and
+optional `timeout_ms`. Pre hooks can block a tool with a JSON `decision: "block"`
+and reason; Post hooks can append `additional_context` or set `mark_failure`.
+Hook execution is recorded as `ThreadItem::Hook` items. Review turns and
+untrusted workspaces do not run repository hooks.
+
 ## 11. Configuration
 
 ### 11.1 Layers
