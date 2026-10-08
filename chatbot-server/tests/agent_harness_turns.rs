@@ -179,6 +179,12 @@ while IFS= read -r line; do
       echo '{"id":9,"method":"item/permissions/requestApproval","params":{"threadId":"cx-thread","turnId":"cx-turn","itemId":"n1","environmentId":null,"startedAtMs":1,"cwd":"/work","reason":"fetch crates","permissions":{"network":{"enabled":true},"fileSystem":null}}}' ;;
     *'"id":9'*)
       echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
+    *'turn/start'*question*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"id":10,"method":"item/tool/requestUserInput","params":{"threadId":"cx-thread","turnId":"cx-turn","itemId":"q","isBlocking":true,"questions":[{"id":"q1","header":"Mode","question":"Which mode?","isOther":true,"options":[{"label":"A","description":"first"}]}]}}' ;;
+    *'"id":10'*)
+      echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
     *'turn/start'*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
@@ -665,6 +671,57 @@ async fn codex_permission_requests_wait_for_the_user_decision() {
         reply["result"],
         json!({"permissions":{"network":{"enabled":true}},"scope":"session"})
     );
+}
+
+#[tokio::test]
+async fn codex_user_input_requests_wait_for_the_answers() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "ask a question").await;
+
+    let (request_id, questions) = timeout(Duration::from_secs(15), async {
+        loop {
+            if let EventBody::UserInputRequested { request_id, questions } =
+                &events.recv().await.unwrap().body
+            {
+                return (*request_id, questions.clone());
+            }
+        }
+    })
+    .await
+    .expect("user input requested");
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].id, "q1");
+    assert_eq!(questions[0].header.as_deref(), Some("Mode"));
+    assert_eq!(questions[0].question, "Which mode?");
+    assert_eq!(questions[0].options[0].label, "A");
+    assert_eq!(questions[0].allow_free_text, Some(true));
+    assert!(!setup.codex_calls().iter().any(|line| line["id"] == 10));
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/user_input/{request_id}"),
+            json!({"answers":[{"question_id":"q1","selected":["A"],"text":"quickly"}]}),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let seen = turn_events(&mut events).await;
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
+    assert!(seen.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCompleted { item: ThreadItem::UserInputRequest { answers: Some(answers), .. } }
+            if answers[0].selected == ["A"]
+    )));
+    let reply = setup
+        .codex_calls()
+        .into_iter()
+        .find(|line| line["id"] == 10)
+        .expect("user input request answered");
+    assert_eq!(reply["result"], json!({"answers":{"q1":{"answers":["A","quickly"]}}}));
 }
 
 #[tokio::test]

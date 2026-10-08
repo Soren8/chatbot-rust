@@ -1,12 +1,12 @@
 use std::{path::PathBuf, sync::Arc};
 
 use agent_runner_client::RunnerClient;
-use chatbot_agent::requests::ApprovalBroker;
+use chatbot_agent::requests::{ApprovalBroker, UserInputBroker, UserInputRequest};
 use chatbot_core::{
     agent_log::{AgentLog, RequestId, RuntimeKind, TurnId},
     agent_thread::{
-        ApprovalKind, ApprovalRequest, EventBody, EventOrigin, ItemId, ReviewDecision, ThreadItem,
-        TokenUsage, TurnError, TurnStatus, TurnSummary, UserInput, UserMessageKind,
+        Answer, ApprovalKind, ApprovalRequest, EventBody, EventOrigin, ItemId, Question,
+        QuestionOption, ReviewDecision, ThreadItem, TokenUsage, TurnError, TurnStatus, TurnSummary, UserInput, UserMessageKind,
     },
 };
 use serde_json::{json, Value};
@@ -220,6 +220,22 @@ pub async fn run_harness_turn(
                         ));
                     }
                 }
+                Some("user_input_requested") => {
+                    let runner_request = body["request_id"].as_str().unwrap_or_default();
+                    let questions = questions(&body["params"]["questions"]);
+                    if !runner_request.is_empty() && !questions.is_empty() {
+                        approvals.spawn(bridge_user_input(
+                            log.clone(),
+                            thread.clone(),
+                            target.client.clone(),
+                            harness_id.clone(),
+                            runner_request.to_owned(),
+                            turn_id,
+                            questions,
+                            approvals_done.clone(),
+                        ));
+                    }
+                }
                 Some("turn_completed") => {
                     approvals_done.cancel();
                     while approvals.join_next().await.is_some() {}
@@ -361,6 +377,111 @@ async fn bridge_approval(
         .await;
     let _ = client
         .harness_answer(harness_id, &runner_request, json!({"decision": answer}))
+        .await;
+}
+
+/// Codex `ToolRequestUserInputQuestion`s as thread questions. Questions with
+/// `isOther` or without options also take free text.
+fn questions(questions: &Value) -> Vec<Question> {
+    questions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|question| {
+            let options: Vec<QuestionOption> = question["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    Some(QuestionOption {
+                        label: option["label"].as_str()?.to_owned(),
+                        description: option["description"].as_str().map(str::to_owned),
+                    })
+                })
+                .collect();
+            let free_text = question["isOther"].as_bool().unwrap_or(false) || options.is_empty();
+            Some(Question {
+                id: question["id"].as_str()?.to_owned(),
+                header: question["header"].as_str().map(str::to_owned),
+                question: question["question"].as_str()?.to_owned(),
+                options,
+                multi_select: false,
+                allow_free_text: Some(free_text),
+            })
+        })
+        .collect()
+}
+
+/// Asks the user the harness's questions, records the answers and returns
+/// them to the harness as `{answers: {question_id: {answers: [..]}}}`. When the
+/// turn ends first the harness gets no answers.
+#[allow(clippy::too_many_arguments)]
+async fn bridge_user_input(
+    log: Arc<AgentLog>,
+    thread: Arc<LoadedThread>,
+    client: RunnerClient,
+    harness_id: String,
+    runner_request: String,
+    turn_id: TurnId,
+    questions: Vec<Question>,
+    done: CancellationToken,
+) {
+    let request_id = RequestId::new();
+    let item_id = ItemId(format!("{turn_id}:user_input:{runner_request}"));
+    let _ = thread
+        .emit_many(
+            log.clone(),
+            Some(turn_id),
+            EventOrigin::Native,
+            vec![
+                EventBody::UserInputRequested {
+                    request_id,
+                    questions: questions.clone(),
+                },
+                EventBody::ItemStarted {
+                    item: ThreadItem::UserInputRequest {
+                        id: item_id.clone(),
+                        questions: questions.clone(),
+                        answers: None,
+                    },
+                },
+            ],
+            now_ms(),
+        )
+        .await;
+    let answers: Option<Vec<Answer>> = tokio::select! {
+        _ = done.cancelled() => None,
+        result = thread.requests.ask(turn_id, UserInputRequest { request_id, questions: questions.clone() }) => result.ok(),
+    };
+    let _ = thread
+        .emit_many(
+            log,
+            Some(turn_id),
+            EventOrigin::Native,
+            vec![
+                EventBody::UserInputAnswered { request_id },
+                EventBody::ItemCompleted {
+                    item: ThreadItem::UserInputRequest {
+                        id: item_id,
+                        questions,
+                        answers: answers.clone(),
+                    },
+                },
+            ],
+            now_ms(),
+        )
+        .await;
+    let reply: serde_json::Map<String, Value> = answers
+        .unwrap_or_default()
+        .into_iter()
+        .map(|answer| {
+            let mut values = answer.selected;
+            values.extend(answer.text.filter(|text| !text.is_empty()));
+            (answer.question_id, json!({"answers": values}))
+        })
+        .collect();
+    let _ = client
+        .harness_answer(harness_id, &runner_request, json!({"answers": reply}))
         .await;
 }
 

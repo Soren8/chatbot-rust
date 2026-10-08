@@ -414,3 +414,42 @@ async fn permission_request_waits_for_the_answer() {
     );
     process.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_input_request_waits_for_the_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.jsonl");
+    let script = format!(
+        "LOG='{}'\n{}",
+        log.display(),
+        FAKE_SERVER.replace(
+            r#"'{"id":"srv-1","method":"weird/request","params":{}}'"#,
+            r#"'{"id":8,"method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"cx-turn","itemId":"i1","isBlocking":true,"questions":[{"id":"q1","header":"Mode","question":"Which?","options":[{"label":"A","description":"first"}]}]}}'"#,
+        )
+    );
+    let mut process = CodexProcess::spawn("/bin/sh", vec!["-c".into(), script], turn())
+        .await
+        .unwrap();
+    let request = next_of_type(&mut process, "user_input_requested").await;
+    assert_eq!(request["request_id"], "8");
+    assert_eq!(request["params"]["questions"][0]["id"], "q1");
+    next_of_type(&mut process, "turn_started").await;
+    assert!(!logged(&log).iter().any(|line| line["id"] == 8));
+
+    process
+        .answer("8".into(), json!({"answers":{"q1":{"answers":["A"]}}}))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(reply) = logged(&log).into_iter().find(|line| line["id"] == 8) {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("user input request was answered");
+    assert_eq!(reply["result"], json!({"answers":{"q1":{"answers":["A"]}}}));
+    process.shutdown().await.unwrap();
+}

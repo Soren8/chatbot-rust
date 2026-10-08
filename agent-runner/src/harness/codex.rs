@@ -450,6 +450,8 @@ async fn run_protocol(
                             let decision = answer.get("decision").and_then(Value::as_str).unwrap_or("decline");
                             let result = if method == "item/permissions/requestApproval" {
                                 permissions_response(&requested, decision)
+                            } else if method == "item/tool/requestUserInput" {
+                                json!({"answers": answer.get("answers").cloned().unwrap_or_else(|| json!({}))})
                             } else {
                                 approval_response(&method, decision)
                             };
@@ -563,7 +565,7 @@ async fn run_protocol(
                     Some(value.clone()),
                 );
                 let _ = tx.send(ev).await;
-                if matches!(kind, "exec" | "patch" | "permissions") {
+                if matches!(kind, "exec" | "patch" | "permissions" | "user_input") {
                     let requested = value.pointer("/params/permissions").cloned().unwrap_or(Value::Null);
                     awaiting.insert(request_id, (id, method.to_owned(), requested));
                     continue;

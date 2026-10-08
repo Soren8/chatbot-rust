@@ -259,6 +259,13 @@ Decisions map 1:1 to Codex `ReviewDecision` (`accept`, `acceptForSession`,
 `decline`, `cancel`, amendments) because our `ReviewDecision` was modeled on it
 (tools.md §6.1).
 
+`item/tool/requestUserInput` waits for the user's answers. Each Codex question
+keeps its `id`, `header`, `question` and option labels and descriptions, and
+takes free text when it has `isOther` or no options. The server records
+`UserInputRequested` and a `UserInputRequest` item, and answers Codex with
+`{"answers":{question_id:{"answers":[selected…, text]}}}`. A request still open
+when the turn ends is answered with no answers.
+
 ### 3.3 Item mapping
 
 | Codex notification / `ThreadItem` | Our item / event |
