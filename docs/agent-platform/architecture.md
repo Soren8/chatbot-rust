@@ -28,6 +28,7 @@ receives container-engine authority.
 | `chatbot-agent` | Native loop: session, task, turn, sampling, tool router, context assembly, compaction, subagents, hooks | protocol |
 | `chatbot-providers` | Extracted provider layer with Chat Completions, Responses and Anthropic Messages tool-calling shapes and streaming parsers | protocol |
 | `agent-runner` | Binary inside the user container: tool executors, PTY manager, sandbox launcher, harness adapters, git operations | protocol |
+| `agent-runner-client` | Control-plane connection to a runner: handshake, request correlation, PTY streams, heartbeat watchdog (§3.3.2) | protocol |
 | `workspace-manager` | Privileged allocator for runner containers and volumes | protocol |
 | `apply-patch` | Parser and applier for the patch grammar (`tools.md` §5), shared by runner and tests | none |
 | `execpolicy` | Rule engine for command decisions (`tools.md` §8) | none |
@@ -136,6 +137,33 @@ struct RunnerFrame {
   matching Codex's unified-exec output buffer) and rate-limited per call.
 - The runner never sees conversation history. It receives exactly the inputs a
   tool needs.
+
+### 3.3.1 Snapshot, restore and git replies
+
+- `Snapshot { worktree, ref_name }` answers `SnapshotTaken { commit,
+  not_restorable }`; `not_restorable` lists untracked paths over 10 MiB that
+  the snapshot excluded.
+- `Restore { worktree, snapshot, keep }` answers `Restored { restored,
+  deleted, skipped }`. Paths in `keep` are left untouched and reported in
+  `skipped`. Restore writes files only; it never moves `HEAD` or the user's
+  index.
+- `GitOp { op, token_ref }` answers `GitOpDone` or `Error { code:
+  "git_failed" }`. `token_ref` carries the broker-minted token itself; an
+  empty string means anonymous. The runner exposes the token to git only
+  through a host-scoped credential helper that reads it from the child
+  environment, never through argv, and drops it when the operation ends.
+
+### 3.3.2 Control-plane client
+
+`agent-runner-client` is the control plane's side of the connection. It
+performs the `Hello` handshake, correlates replies to requests by
+`reply_to`, validates every inbound frame against the ids it issued, and
+routes `PtyOutput`/`PtyExited` to per-session streams. Replies to
+fire-and-forget frames (`PtyWrite`, `PtyResize`, `PtyKill`) that carry an
+`Error` go to a broadcast error channel. Dropping a PTY stream unsubscribes
+that session only; the connection stays up. A watchdog closes the
+connection and fails every pending request when no frame arrives within the
+heartbeat timeout (15 s by default, three runner heartbeats).
 
 ### 3.4 Runner restart
 
