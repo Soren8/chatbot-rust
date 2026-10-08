@@ -379,7 +379,10 @@ async fn harness_start_error_is_delivered_to_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn harness_stop_ends_a_running_session() {
-    let (client, _dir) = runner_with_claude("sleep 30").await;
+    let (client, _dir) = runner_with_claude(
+        r#"printf '%s\n' '{"type":"system","subtype":"init","model":"sonnet"}'; sleep 30"#,
+    )
+    .await;
     let mut stream = client
         .harness_start("h1", "claude", claude_payload())
         .await
