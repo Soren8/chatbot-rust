@@ -185,6 +185,12 @@ while IFS= read -r line; do
       echo '{"id":10,"method":"item/tool/requestUserInput","params":{"threadId":"cx-thread","turnId":"cx-turn","itemId":"q","isBlocking":true,"questions":[{"id":"q1","header":"Mode","question":"Which mode?","isOther":true,"options":[{"label":"A","description":"first"}]}]}}' ;;
     *'"id":10'*)
       echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
+    *'turn/start'*elicit*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"id":11,"method":"mcpServer/elicitation/request","params":{"threadId":"cx-thread","turnId":"cx-turn","serverName":"jira","mode":"form","message":"File the ticket?","requestedSchema":{"type":"object","properties":{"project":{"type":"string","title":"Project","oneOf":[{"const":"ops","title":"Operations"},{"const":"web","title":"Website"}]},"points":{"type":"integer","title":"Points"},"urgent":{"type":"boolean","title":"Urgent"},"note":{"type":"string","description":"Anything else?"}}}}}' ;;
+    *'"id":11'*)
+      echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
     *'turn/start'*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
@@ -722,6 +728,67 @@ async fn codex_user_input_requests_wait_for_the_answers() {
         .find(|line| line["id"] == 10)
         .expect("user input request answered");
     assert_eq!(reply["result"], json!({"answers":{"q1":{"answers":["A","quickly"]}}}));
+}
+
+#[tokio::test]
+async fn codex_mcp_elicitation_forms_are_asked_as_questions() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "elicit a ticket").await;
+
+    let (request_id, questions) = timeout(Duration::from_secs(15), async {
+        loop {
+            if let EventBody::UserInputRequested { request_id, questions } =
+                &events.recv().await.unwrap().body
+            {
+                return (*request_id, questions.clone());
+            }
+        }
+    })
+    .await
+    .expect("elicitation asked");
+    let ids: Vec<&str> = questions.iter().map(|question| question.id.as_str()).collect();
+    assert_eq!(ids, ["_action", "note", "points", "project", "urgent"]);
+    assert_eq!(questions[0].header.as_deref(), Some("jira"));
+    assert_eq!(questions[0].question, "File the ticket?");
+    let labels = |index: usize| -> Vec<String> {
+        questions[index].options.iter().map(|option| option.label.clone()).collect()
+    };
+    assert_eq!(labels(0), ["Accept", "Decline"]);
+    assert_eq!(questions[1].question, "Anything else?");
+    assert_eq!(questions[2].allow_free_text, Some(true));
+    assert_eq!(labels(3), ["Operations", "Website"]);
+    assert_eq!(labels(4), ["true", "false"]);
+    assert!(!setup.codex_calls().iter().any(|line| line["id"] == 11));
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/user_input/{request_id}"),
+            json!({"answers":[
+                {"question_id":"_action","selected":["Accept"]},
+                {"question_id":"project","selected":["Website"]},
+                {"question_id":"points","selected":[],"text":"3"},
+                {"question_id":"urgent","selected":["false"]},
+                {"question_id":"note","selected":[],"text":""}
+            ]}),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let seen = turn_events(&mut events).await;
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
+    let reply = setup
+        .codex_calls()
+        .into_iter()
+        .find(|line| line["id"] == 11)
+        .expect("elicitation answered");
+    assert_eq!(
+        reply["result"],
+        json!({"action":"accept","content":{"project":"web","points":3,"urgent":false}})
+    );
 }
 
 #[tokio::test]

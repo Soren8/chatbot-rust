@@ -253,7 +253,7 @@ ignoring unknown fields.
 | `item/permissions/requestApproval` | `ApprovalRequested { kind: Network or Other }` |
 | `item/tool/requestUserInput` | `UserInputRequested` |
 | `item/tool/call` (dynamic tools) | `ClientToolCall` when the tool was registered by our client; otherwise error |
-| `mcpServer/elicitation/request` | `ApprovalRequested { kind: McpElicitation }` |
+| `mcpServer/elicitation/request` | `UserInputRequested` (form questions, below) |
 
 Decisions map 1:1 to Codex `ReviewDecision` (`accept`, `acceptForSession`,
 `decline`, `cancel`, amendments) because our `ReviewDecision` was modeled on it
@@ -265,6 +265,18 @@ takes free text when it has `isOther` or no options. The server records
 `UserInputRequested` and a `UserInputRequest` item, and answers Codex with
 `{"answers":{question_id:{"answers":[selected…, text]}}}`. A request still open
 when the turn ends is answered with no answers.
+
+`mcpServer/elicitation/request` is asked the same way. The first question,
+`_action`, carries the server name as header and the elicitation message (plus
+the URL in `url` mode) with `Accept` and `Decline` options. Each
+`requestedSchema` property follows in name order, titled by its `title` and
+asked by its `description`: booleans offer `true`/`false`, enums offer their
+titles (`oneOf`/`anyOf` titles or `enumNames`), arrays are multi-select, and
+other fields take free text. Accepting answers Codex with `{"action":"accept",
+"content":{..}}`, converting titles back to their values and integer or number
+text to JSON numbers and leaving empty fields out; `url` mode accepts without
+content. Declining answers `decline`, and a request still open when the turn
+ends is answered `cancel`.
 
 ### 3.3 Item mapping
 

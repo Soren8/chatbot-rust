@@ -6,7 +6,8 @@ use chatbot_core::{
     agent_log::{AgentLog, RequestId, RuntimeKind, TurnId},
     agent_thread::{
         Answer, ApprovalKind, ApprovalRequest, EventBody, EventOrigin, ItemId, Question,
-        QuestionOption, ReviewDecision, ThreadItem, TokenUsage, TurnError, TurnStatus, TurnSummary, UserInput, UserMessageKind,
+        QuestionOption, ReviewDecision, ThreadItem, TokenUsage, TurnError, TurnStatus, TurnSummary,
+        UserInput, UserMessageKind,
     },
 };
 use serde_json::{json, Value};
@@ -222,7 +223,18 @@ pub async fn run_harness_turn(
                 }
                 Some("user_input_requested") => {
                     let runner_request = body["request_id"].as_str().unwrap_or_default();
-                    let questions = questions(&body["params"]["questions"]);
+                    let (questions, reply): (Vec<Question>, Reply) = if body["kind"] == "mcp" {
+                        let params = body["params"].clone();
+                        (
+                            elicitation_questions(&params),
+                            Box::new(move |answers| elicitation_reply(&params, answers)),
+                        )
+                    } else {
+                        (
+                            questions(&body["params"]["questions"]),
+                            Box::new(question_reply),
+                        )
+                    };
                     if !runner_request.is_empty() && !questions.is_empty() {
                         approvals.spawn(bridge_user_input(
                             log.clone(),
@@ -232,6 +244,7 @@ pub async fn run_harness_turn(
                             runner_request.to_owned(),
                             turn_id,
                             questions,
+                            reply,
                             approvals_done.clone(),
                         ));
                     }
@@ -412,9 +425,162 @@ fn questions(questions: &Value) -> Vec<Question> {
         .collect()
 }
 
+/// Builds the harness's answer from the user's answers, or from `None` when
+/// the turn ended first.
+type Reply = Box<dyn FnOnce(Option<Vec<Answer>>) -> Value + Send>;
+
+/// `requestUserInput` answers as `{answers: {question_id: {answers: [..]}}}`.
+fn question_reply(answers: Option<Vec<Answer>>) -> Value {
+    let reply: serde_json::Map<String, Value> = answers
+        .unwrap_or_default()
+        .into_iter()
+        .map(|answer| {
+            let mut values = answer.selected;
+            values.extend(answer.text.filter(|text| !text.is_empty()));
+            (answer.question_id, json!({"answers": values}))
+        })
+        .collect();
+    json!({"answers": reply})
+}
+
+const ELICITATION_ACTION: &str = "_action";
+
+/// An MCP elicitation as questions: first whether to accept, then one per
+/// `requestedSchema` property in name order. Booleans and enums become
+/// options, arrays multi-select options, and other fields free text. URL
+/// elicitations show the URL with the accept question.
+fn elicitation_questions(params: &Value) -> Vec<Question> {
+    let mut message = params["message"].as_str().unwrap_or_default().to_owned();
+    if let Some(url) = params["url"].as_str() {
+        message = format!("{message}\n{url}");
+    }
+    let option = |label: &str| QuestionOption {
+        label: label.to_owned(),
+        description: None,
+    };
+    let mut questions = vec![Question {
+        id: ELICITATION_ACTION.to_owned(),
+        header: params["serverName"].as_str().map(str::to_owned),
+        question: message,
+        options: vec![option("Accept"), option("Decline")],
+        multi_select: false,
+        allow_free_text: Some(false),
+    }];
+    let properties = params["requestedSchema"]["properties"].as_object();
+    for (name, schema) in properties.into_iter().flatten() {
+        let choices = schema_choices(schema);
+        let options: Vec<QuestionOption> = if schema["type"] == "boolean" {
+            vec![option("true"), option("false")]
+        } else {
+            choices.iter().map(|(_, label)| option(label)).collect()
+        };
+        let title = schema["title"].as_str();
+        questions.push(Question {
+            id: name.clone(),
+            header: title.map(str::to_owned),
+            question: schema["description"]
+                .as_str()
+                .or(title)
+                .unwrap_or(name)
+                .to_owned(),
+            allow_free_text: Some(options.is_empty()),
+            options,
+            multi_select: schema["type"] == "array",
+        });
+    }
+    questions
+}
+
+/// `(value, label)` pairs of an elicitation enum field, single or multi-select.
+fn schema_choices(schema: &Value) -> Vec<(String, String)> {
+    let schema = if schema["type"] == "array" {
+        &schema["items"]
+    } else {
+        schema
+    };
+    let titled = schema["oneOf"].as_array().or(schema["anyOf"].as_array());
+    if let Some(options) = titled {
+        return options
+            .iter()
+            .filter_map(|option| {
+                let value = option["const"].as_str()?;
+                let label = option["title"].as_str().unwrap_or(value);
+                Some((value.to_owned(), label.to_owned()))
+            })
+            .collect();
+    }
+    let names = schema["enumNames"].as_array();
+    schema["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let value = value.as_str()?;
+            let label = names
+                .and_then(|names| names.get(index)?.as_str())
+                .unwrap_or(value);
+            Some((value.to_owned(), label.to_owned()))
+        })
+        .collect()
+}
+
+/// The elicitation result: `accept` with typed form content, `decline`, or
+/// `cancel` when the turn ended unanswered. Empty fields are left out.
+fn elicitation_reply(params: &Value, answers: Option<Vec<Answer>>) -> Value {
+    let Some(answers) = answers else {
+        return json!({"action": "cancel"});
+    };
+    let accepted = answers.iter().any(|answer| {
+        answer.question_id == ELICITATION_ACTION && answer.selected.iter().any(|v| v == "Accept")
+    });
+    if !accepted {
+        return json!({"action": "decline"});
+    }
+    let mut content = serde_json::Map::new();
+    let properties = &params["requestedSchema"]["properties"];
+    for answer in answers {
+        let Some(schema) = properties.get(&answer.question_id) else {
+            continue;
+        };
+        let choices = schema_choices(schema);
+        let value_of = |label: &String| {
+            choices
+                .iter()
+                .find(|(_, choice)| choice == label)
+                .map_or_else(|| label.clone(), |(value, _)| value.clone())
+        };
+        let text = answer.text.filter(|text| !text.is_empty());
+        let first = answer.selected.first().map(value_of).or(text.clone());
+        let value = match schema["type"].as_str() {
+            Some("boolean") => first.map(|value| json!(value == "true")),
+            Some("integer") => first
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .map(Value::from),
+            Some("number") => first
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .map(Value::from),
+            Some("array") => Some(json!(answer
+                .selected
+                .iter()
+                .map(value_of)
+                .collect::<Vec<_>>())),
+            _ => first.map(Value::from),
+        };
+        if let Some(value) = value {
+            content.insert(answer.question_id, value);
+        }
+    }
+    if params["mode"] == "url" {
+        json!({"action": "accept"})
+    } else {
+        json!({"action": "accept", "content": content})
+    }
+}
+
 /// Asks the user the harness's questions, records the answers and returns
-/// them to the harness as `{answers: {question_id: {answers: [..]}}}`. When the
-/// turn ends first the harness gets no answers.
+/// `reply`'s shape of them to the harness. When the turn ends first the reply
+/// is built from no answers.
 #[allow(clippy::too_many_arguments)]
 async fn bridge_user_input(
     log: Arc<AgentLog>,
@@ -424,6 +590,7 @@ async fn bridge_user_input(
     runner_request: String,
     turn_id: TurnId,
     questions: Vec<Question>,
+    reply: Reply,
     done: CancellationToken,
 ) {
     let request_id = RequestId::new();
@@ -471,17 +638,8 @@ async fn bridge_user_input(
             now_ms(),
         )
         .await;
-    let reply: serde_json::Map<String, Value> = answers
-        .unwrap_or_default()
-        .into_iter()
-        .map(|answer| {
-            let mut values = answer.selected;
-            values.extend(answer.text.filter(|text| !text.is_empty()));
-            (answer.question_id, json!({"answers": values}))
-        })
-        .collect();
     let _ = client
-        .harness_answer(harness_id, &runner_request, json!({"answers": reply}))
+        .harness_answer(harness_id, &runner_request, reply(answers))
         .await;
 }
 

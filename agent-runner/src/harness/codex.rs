@@ -62,6 +62,19 @@ pub fn turn_start_request(turn: &CodexTurn, thread_id: &str) -> Value {
     json!({"id":3,"method":"turn/start","params":params})
 }
 
+/// `{"action": "accept" | "decline" | "cancel", "content"?: {..}}`; content
+/// only accompanies an accepted form.
+fn elicitation_response(answer: &Value) -> Value {
+    match answer["action"].as_str() {
+        Some("accept") => match answer.get("content").filter(|content| content.is_object()) {
+            Some(content) => json!({"action":"accept","content":content}),
+            None => json!({"action":"accept"}),
+        },
+        Some("cancel") => json!({"action":"cancel"}),
+        _ => json!({"action":"decline"}),
+    }
+}
+
 pub fn approval_response(method: &str, decision: &str) -> Value {
     let response = match method {
         "item/commandExecution/requestApproval" => json!({"decision":decision}),
@@ -452,6 +465,8 @@ async fn run_protocol(
                                 permissions_response(&requested, decision)
                             } else if method == "item/tool/requestUserInput" {
                                 json!({"answers": answer.get("answers").cloned().unwrap_or_else(|| json!({}))})
+                            } else if method == "mcpServer/elicitation/request" {
+                                elicitation_response(&answer)
                             } else {
                                 approval_response(&method, decision)
                             };
@@ -554,7 +569,7 @@ async fn run_protocol(
                 let request_id = id
                     .as_str()
                     .map_or_else(|| id.to_string(), str::to_owned);
-                let mut body = json!({"type":if kind=="user_input" {"user_input_requested"} else {"approval_requested"},"kind":kind,"request_id":request_id,"method":method,"params":value["params"]});
+                let mut body = json!({"type":if matches!(kind, "user_input" | "mcp") {"user_input_requested"} else {"approval_requested"},"kind":kind,"request_id":request_id,"method":method,"params":value["params"]});
                 if kind == "patch" {
                     body["changes"] = mapper
                         .pending_changes(value.pointer("/params/itemId").and_then(Value::as_str).unwrap_or(""));
@@ -565,7 +580,7 @@ async fn run_protocol(
                     Some(value.clone()),
                 );
                 let _ = tx.send(ev).await;
-                if matches!(kind, "exec" | "patch" | "permissions" | "user_input") {
+                if matches!(kind, "exec" | "patch" | "permissions" | "user_input" | "mcp") {
                     let requested = value.pointer("/params/permissions").cloned().unwrap_or(Value::Null);
                     awaiting.insert(request_id, (id, method.to_owned(), requested));
                     continue;

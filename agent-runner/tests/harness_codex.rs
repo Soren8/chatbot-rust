@@ -453,3 +453,45 @@ async fn user_input_request_waits_for_the_answers() {
     assert_eq!(reply["result"], json!({"answers":{"q1":{"answers":["A"]}}}));
     process.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_elicitation_waits_for_the_users_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.jsonl");
+    let script = format!(
+        "LOG='{}'\n{}",
+        log.display(),
+        FAKE_SERVER.replace(
+            r#"'{"id":"srv-1","method":"weird/request","params":{}}'"#,
+            r#"'{"id":9,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"cx-turn","serverName":"jira","mode":"form","message":"Pick a project","requestedSchema":{"type":"object","properties":{"project":{"type":"string","enum":["A","B"]}}}}}'"#,
+        )
+    );
+    let mut process = CodexProcess::spawn("/bin/sh", vec!["-c".into(), script], turn())
+        .await
+        .unwrap();
+    let request = next_of_type(&mut process, "user_input_requested").await;
+    assert_eq!(request["kind"], "mcp");
+    assert_eq!(request["params"]["serverName"], "jira");
+    next_of_type(&mut process, "turn_started").await;
+    assert!(!logged(&log).iter().any(|line| line["id"] == 9));
+
+    process
+        .answer("9".into(), json!({"action":"accept","content":{"project":"B"}}))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(reply) = logged(&log).into_iter().find(|line| line["id"] == 9) {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("elicitation was answered");
+    assert_eq!(
+        reply["result"],
+        json!({"action":"accept","content":{"project":"B"}})
+    );
+    process.shutdown().await.unwrap();
+}
