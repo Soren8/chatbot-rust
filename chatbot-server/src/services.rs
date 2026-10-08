@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::Extensions;
 
 use crate::threads::hub::ThreadHub;
+use crate::runners::RunnerRegistry;
 use chatbot_core::account_service::AccountService;
 use chatbot_core::agent_connections::ConnectionService;
 use chatbot_core::config_source::ConfigSource;
@@ -80,6 +81,7 @@ pub struct AppServices {
     github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
     github_api_base: String,
     thread_hub: Option<Arc<ThreadHub>>,
+    runner_registry: Option<Arc<RunnerRegistry>>,
     connection_operations: Option<Arc<crate::agent_connections::ConnectionOperations>>,
     generation: GenerationDeps,
     rate_policy: RatePolicy,
@@ -106,6 +108,7 @@ impl AppServices {
             github_http: None,
             github_api_base: "https://api.github.com".into(),
             thread_hub: None,
+            runner_registry: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
             rate_policy: RatePolicy::global(),
@@ -137,6 +140,7 @@ impl AppServices {
             github_http: None,
             github_api_base: "https://api.github.com".into(),
             thread_hub: None,
+            runner_registry: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
             rate_policy: RatePolicy::global(),
@@ -173,6 +177,7 @@ impl AppServices {
             github_http: None,
             github_api_base: "https://api.github.com".into(),
             thread_hub: None,
+            runner_registry: None,
             connection_operations: None,
             generation: GenerationDeps::global(),
             rate_policy: RatePolicy::global(),
@@ -221,6 +226,15 @@ impl AppServices {
 
     pub(crate) fn thread_hub(&self) -> Option<&Arc<ThreadHub>> {
         self.thread_hub.as_ref()
+    }
+
+    pub fn with_runner_registry(mut self, registry: Arc<RunnerRegistry>) -> Self {
+        self.runner_registry = Some(registry);
+        self
+    }
+
+    pub fn runner_registry(&self) -> Option<&Arc<RunnerRegistry>> {
+        self.runner_registry.as_ref()
     }
 
     /// Back this router with an owned connection store; compatibility contexts

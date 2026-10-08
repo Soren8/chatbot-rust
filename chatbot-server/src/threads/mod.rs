@@ -4,6 +4,7 @@ pub mod provider;
 pub mod requests;
 mod routes;
 pub mod sink;
+pub mod terminals;
 
 pub use routes::{
     compact_thread, create, decide_approval, delete, events, get, interrupt_turn, list, patch, pending_requests,

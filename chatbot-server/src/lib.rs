@@ -40,6 +40,7 @@ pub mod policy;
 mod preferences;
 mod providers;
 mod rate_limit_middleware;
+pub mod runners;
 mod regenerate;
 pub mod request_context;
 mod reset_chat;
@@ -103,7 +104,7 @@ pub fn compose_services(
         app_config.host_data_dir.clone(),
         accounts.clone(),
     );
-    Ok(services::AppServices::with_owned_stores(identity)
+    let mut services = services::AppServices::with_owned_stores(identity)
         .with_chat_service(chat)
         .with_account_service(accounts.clone())
         .with_connection_service(
@@ -123,7 +124,24 @@ pub fn compose_services(
         .with_thread_hub(Arc::new(threads::hub::ThreadHub::new(Arc::new(
             chatbot_core::agent_log::AgentLog::open(&app_config.host_data_dir)
                 .map_err(|err| anyhow::anyhow!("Unable to open agent thread storage: {err}"))?,
-        )))))
+        ))));
+    if app_config.agent_runner.enabled {
+        let runner = &app_config.agent_runner;
+        let credential = runner.credential_env.as_deref().and_then(|name| env::var(name).ok());
+        if let Some(credential) = credential {
+            services = services.with_runner_registry(Arc::new(runners::RunnerRegistry::new(
+                Arc::new(runners::UnixConnector {
+                    path: runner.socket_path.clone().expect("validated runner socket path"),
+                    credential,
+                }),
+                runner.workspace_root.clone().expect("validated workspace root"),
+                runner.allowed_users.clone(),
+            )));
+        } else {
+            tracing::warn!("agent runner enabled but credential environment variable is missing");
+        }
+    }
+    Ok(services)
 }
 
 async fn set_cross_origin_isolation_headers(
@@ -448,6 +466,9 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
                 .delete(threads::delete),
         )
         .route("/threads/{id}/events", get(threads::events))
+        .route("/threads/{id}/terminals", post(threads::terminals::create))
+        .route("/threads/{id}/terminals/{tid}/kill", post(threads::terminals::kill))
+        .route("/threads/{id}/terminals/{tid}", get(threads::terminals::websocket))
         .route(
             "/threads/{id}/approvals/{request_id}",
             post(threads::decide_approval),

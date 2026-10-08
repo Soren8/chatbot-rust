@@ -14,6 +14,30 @@ use tracing::{debug, info, warn};
 pub mod agent_egress;
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentRunnerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub socket_path: Option<PathBuf>,
+    pub credential_env: Option<String>,
+    pub workspace_root: Option<PathBuf>,
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+}
+
+impl AgentRunnerConfig {
+    pub fn validate(self) -> Result<Self, &'static str> {
+        if self.enabled
+            && (self.socket_path.is_none()
+                || self.credential_env.is_none()
+                || self.workspace_root.is_none())
+        {
+            return Err("agent_runner requires socket_path, credential_env and workspace_root");
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExternalConnectionsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -261,6 +285,7 @@ impl TtsAccess {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub external_connections: ExternalConnectionsConfig,
+    pub agent_runner: AgentRunnerConfig,
     pub secret_key: String,
     pub host_data_dir: PathBuf,
     pub log_level: String,
@@ -357,6 +382,8 @@ pub fn reset() {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct RawConfig {
+    #[serde(default)]
+    agent_runner: AgentRunnerConfig,
     #[serde(default)]
     external_connections: ExternalConnectionsConfig,
     #[serde(default)]
@@ -634,6 +661,7 @@ fn load_app_config() -> AppConfig {
 
     AppConfig {
         external_connections: raw_config.external_connections.validate().unwrap_or_else(|e| panic!("{e}")),
+        agent_runner: raw_config.agent_runner.validate().unwrap_or_else(|e| panic!("{e}")),
         secret_key,
         host_data_dir,
         log_level,
@@ -1790,5 +1818,23 @@ mod tests {
         assert_eq!(config.session_timeout, 120);
         assert_eq!(config.default_provider().request_timeout, Some(30.5));
         reset();
+    }
+
+    #[test]
+    fn agent_runner_requires_socket_credential_and_workspace_when_enabled() {
+        let disabled: AgentRunnerConfig = serde_yaml::from_str("enabled: false").unwrap();
+        assert!(disabled.validate().is_ok());
+
+        let partial: AgentRunnerConfig =
+            serde_yaml::from_str("enabled: true\nsocket_path: /run/runner.sock").unwrap();
+        assert!(partial.validate().is_err());
+
+        let complete: AgentRunnerConfig = serde_yaml::from_str(
+            "enabled: true\nsocket_path: /run/runner.sock\ncredential_env: RUNNER_TOKEN\nworkspace_root: /srv/work\nallowed_users: [alice]",
+        )
+        .unwrap();
+        let complete = complete.validate().unwrap();
+        assert_eq!(complete.allowed_users, ["alice"]);
+        assert_eq!(complete.credential_env.as_deref(), Some("RUNNER_TOKEN"));
     }
 }
