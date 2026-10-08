@@ -20,8 +20,8 @@ use chatbot_core::{
     account_service::AccountService,
     agent_log::{AgentLog, ThreadId},
     agent_thread::{
-        ApprovalKind, EventBody, FileChangeEntry, FileChangeKind, ItemStatus, ReviewDecision,
-        ThreadEvent, ThreadItem, TurnStatus,
+        ApprovalKind, CompactionPhase, EventBody, FileChangeEntry, FileChangeKind, ItemStatus,
+        PlanStep, PlanStepStatus, ReviewDecision, ThreadEvent, ThreadItem, TurnStatus,
     },
     enc_key::EncryptionKey,
     session::{ChatService, ChatSessionStore},
@@ -112,13 +112,31 @@ printf '%s\n' '{"type":"result","subtype":"success","usage":{"input_tokens":3,"o
 
 /// Speaks the Codex app-server protocol: every turn asks to run a command,
 /// or to apply a patch when the prompt contains "edit", and completes once the
-/// approval is answered.
+/// approval is answered. Prompts containing "items" emit one of each item
+/// kind and complete without an approval.
 const FAKE_CODEX: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$(dirname "$0")/codex.log"
   case "$line" in
     *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
     *'thread/start'*) echo '{"id":2,"result":{"thread":{"id":"cx-thread"}}}' ;;
+    *'turn/start'*items*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"userMessage","id":"u1","content":[{"type":"text","text":"show items","text_elements":[]}]}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"reasoning","id":"r1","summary":["thinking"],"content":[]}}}'
+      printf '%s\n' '{"method":"item/started","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"commandExecution","id":"c1","command":"ls","commandActions":[],"cwd":"/work","source":"agent","status":"inProgress"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"commandExecution","id":"c1","command":"ls","commandActions":[],"cwd":"/work","source":"agent","status":"completed","aggregatedOutput":"a.png","exitCode":0,"durationMs":5}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"mcpToolCall","id":"m1","server":"docs","tool":"search","arguments":{},"status":"failed","error":{"message":"boom"}}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"dynamicToolCall","id":"d1","tool":"lookup","namespace":"ns","arguments":{},"status":"completed"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"webSearch","id":"w1","query":"rust"}}}'
+      printf '%s\n' '{"method":"item/started","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"contextCompaction","id":"k1"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"contextCompaction","id":"k1"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"enteredReviewMode","id":"v1","review":"current changes"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"imageView","id":"g1","path":"/work/a.png"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"collabAgentToolCall","id":"a1","tool":"spawnAgent","status":"completed","agentsStates":{},"receiverThreadIds":[],"senderThreadId":"cx-thread"}}}'
+      printf '%s\n' '{"method":"turn/plan/updated","params":{"threadId":"cx-thread","turnId":"cx-turn","explanation":"why","plan":[{"step":"read","status":"inProgress"}]}}'
+      echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
     *'turn/start'*edit*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
@@ -583,6 +601,106 @@ async fn codex_file_changes_reach_the_thread_and_patch_approvals() {
         } if *changes == expected
     )), "{seen:#?}");
     assert_eq!(completed(&seen).status, TurnStatus::Completed);
+}
+
+#[tokio::test]
+async fn codex_items_are_normalized_into_thread_items() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+    setup.start(&alice, &path, "show items").await;
+    let seen = turn_events(&mut events).await;
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
+    let items = seen
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemStarted { item }
+            | EventBody::ItemUpdated { item }
+            | EventBody::ItemCompleted { item } => Some(item.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let has = |check: &dyn Fn(&ThreadItem) -> bool| items.iter().any(check);
+    let user_messages = items
+        .iter()
+        .filter(|item| matches!(item, ThreadItem::UserMessage { .. }))
+        .count();
+    assert_eq!(user_messages, 1, "{items:#?}");
+    assert!(
+        has(&|item| matches!(item, ThreadItem::Reasoning { summary, .. } if summary == &["thinking"])),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(
+            item,
+            ThreadItem::CommandExecution { status: ItemStatus::InProgress, .. }
+        )),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(
+            item,
+            ThreadItem::CommandExecution {
+                status: ItemStatus::Completed,
+                exit_code: Some(0),
+                duration_ms: Some(5),
+                ..
+            }
+        )),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(
+            item,
+            ThreadItem::McpToolCall { status: ItemStatus::Failed, error: Some(error), .. }
+                if error == "boom"
+        )),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(
+            item,
+            ThreadItem::ToolCall { tool, namespace: Some(namespace), status: ItemStatus::Completed, .. }
+                if tool == "lookup" && namespace == "ns"
+        )),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(item, ThreadItem::WebSearch { query, .. } if query == "rust")),
+        "{items:#?}"
+    );
+    for expected in [CompactionPhase::Started, CompactionPhase::Completed] {
+        assert!(
+            has(&|item| matches!(item, ThreadItem::ContextCompaction { phase, .. } if *phase == expected)),
+            "{items:#?}"
+        );
+    }
+    assert!(
+        has(&|item| matches!(item, ThreadItem::Review { entered: true, .. })),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(item, ThreadItem::ImageView { path, .. } if path == "/work/a.png")),
+        "{items:#?}"
+    );
+    assert!(
+        has(&|item| matches!(item, ThreadItem::Unknown { kind, .. } if kind == "collabAgentToolCall")),
+        "{items:#?}"
+    );
+    let plan = vec![PlanStep {
+        step: "read".into(),
+        status: PlanStepStatus::InProgress,
+    }];
+    assert!(
+        has(&|item| matches!(
+            item,
+            ThreadItem::Plan { explanation: Some(explanation), steps, .. }
+                if explanation == "why" && *steps == plan
+        )),
+        "{items:#?}"
+    );
 }
 
 #[tokio::test]

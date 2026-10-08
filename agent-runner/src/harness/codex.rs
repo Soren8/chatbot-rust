@@ -117,10 +117,14 @@ impl CodexMapper {
             }
             "item/started" | "item/completed" => {
                 let item = &params["item"];
+                // The server records the user's message itself.
+                if item["type"] == "userMessage" {
+                    return out;
+                }
                 let provider = item.get("id").and_then(Value::as_str).unwrap_or("");
                 let id = self.item_id(provider);
-                let normalized = self.map_item(item, &id);
                 let is_completed = method == "item/completed";
+                let normalized = self.map_item(item, &id, is_completed);
                 if is_completed {
                     self.started_items.remove(provider);
                 } else {
@@ -162,7 +166,7 @@ impl CodexMapper {
             )),
             "turn/plan/updated" => {
                 let id = self.item_id(params["turnId"].as_str().unwrap_or("plan"));
-                out.push(self.event(json!({"type":"item_updated","item":{"type":"plan","id":id,"steps":params["plan"]}}), json!({"thread":params["threadId"],"turn":params["turnId"]}), message));
+                out.push(self.event(json!({"type":"item_updated","item":{"type":"plan","id":id,"explanation":params["explanation"],"steps":plan_steps(&params["plan"])}}), json!({"thread":params["threadId"],"turn":params["turnId"]}), message));
             }
             "thread/tokenUsage/updated" => {
                 let last = &params["tokenUsage"]["last"];
@@ -197,37 +201,37 @@ impl CodexMapper {
         out
     }
 
-    fn map_item(&self, item: &Value, id: &str) -> Value {
-        match item["type"].as_str().unwrap_or_default() {
-            "userMessage" => json!({"type":"user_message","id":id,"content":item["content"]}),
+    fn map_item(&self, item: &Value, id: &str, completed: bool) -> Value {
+        let kind = item["type"].as_str().unwrap_or_default();
+        match kind {
             "agentMessage" => json!({"type":"agent_message","id":id,"text":item["text"]}),
             "reasoning" => {
                 json!({"type":"reasoning","id":id,"summary":item["summary"],"content":item["content"]})
             }
             "commandExecution" => {
-                json!({"type":"command_execution","id":id,"command":item["command"],"cwd":item["cwd"],"source":"agent","tty":false,"status":status(&item["status"]),"output":{"type":"inline","text":item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or("")},"exit_code":item.get("exitCode"),"sandbox":{"profile":"default","network":false}})
+                json!({"type":"command_execution","id":id,"command":item["command"],"cwd":item["cwd"],"source":"agent","tty":false,"status":status(&item["status"]),"output":{"type":"inline","text":item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or("")},"exit_code":item.get("exitCode"),"duration_ms":item.get("durationMs"),"sandbox":{"profile":"default","network":false}})
             }
             "fileChange" => {
                 json!({"type":"file_change","id":id,"changes":file_changes(&item["changes"]),"status":status(&item["status"])})
             }
-            "plan" => json!({"type":"plan","id":id,"steps":item["text"]}),
+            "plan" => json!({"type":"plan","id":id,"explanation":item["text"],"steps":[]}),
             "mcpToolCall" => {
-                json!({"type":"mcp_tool_call","id":id,"server":item["server"],"tool":item["tool"],"arguments":item["arguments"],"status":item["status"]})
+                json!({"type":"mcp_tool_call","id":id,"server":item["server"],"tool":item["tool"],"arguments":item["arguments"],"status":status(&item["status"]),"result":item.get("result"),"error":item["error"].get("message"),"duration_ms":item.get("durationMs")})
             }
             "dynamicToolCall" => {
-                json!({"type":"tool_call","id":id,"tool":item["tool"],"arguments":item["arguments"],"status":item["status"]})
+                json!({"type":"tool_call","id":id,"tool":item["tool"],"namespace":item.get("namespace"),"arguments":item["arguments"],"status":status(&item["status"]),"duration_ms":item.get("durationMs")})
             }
             "webSearch" => {
-                json!({"type":"web_search","id":id,"query":item.get("query").cloned().unwrap_or(Value::Null),"results":[],"status":item.get("status").cloned().unwrap_or(json!("completed"))})
+                json!({"type":"web_search","id":id,"query":item["query"].as_str().unwrap_or(""),"results":[],"status":if completed { "completed" } else { "in_progress" }})
             }
-            "collabAgentToolCall" | "subAgentActivity" => {
-                json!({"type":"subagent_call","id":id,"tool":item["tool"],"prompt":item["prompt"],"states":item["agentsStates"],"status":item["status"]})
+            "contextCompaction" => {
+                json!({"type":"context_compaction","id":id,"phase":if completed { "completed" } else { "started" },"tokens_before":0,"tokens_after":0})
             }
-            "contextCompaction" => json!({"type":"context_compaction","id":id}),
             "enteredReviewMode" | "exitedReviewMode" => {
-                json!({"type":"review","id":id,"status":item["type"]})
+                json!({"type":"review","id":id,"entered":kind == "enteredReviewMode"})
             }
-            _ => json!({"type":"unknown","id":id,"payload":item}),
+            "imageView" => json!({"type":"image_view","id":id,"path":item["path"]}),
+            _ => json!({"type":"unknown","id":id,"kind":kind,"payload":item}),
         }
     }
 
@@ -555,6 +559,18 @@ fn file_changes(changes: &Value) -> Value {
             changes
                 .iter()
                 .map(|change| json!({"path":change["path"],"kind":change["kind"],"unified_diff":change["diff"]}))
+                .collect::<Vec<_>>()
+        })
+        .map_or_else(|| json!([]), Value::from)
+}
+
+/// Codex `turn/plan/updated` steps with thread step statuses.
+fn plan_steps(plan: &Value) -> Value {
+    plan.as_array()
+        .map(|steps| {
+            steps
+                .iter()
+                .map(|step| json!({"step":step["step"],"status":status(&step["status"])}))
                 .collect::<Vec<_>>()
         })
         .map_or_else(|| json!([]), Value::from)

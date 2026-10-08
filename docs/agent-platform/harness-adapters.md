@@ -173,6 +173,12 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   are not bridged.
 - The runner renames Codex `FileUpdateChange.diff` to `unified_diff` and
   `inProgress` item statuses to `in_progress`.
+- Codex `userMessage` items are dropped; the server records the user's
+  message itself. `imageView` becomes `ImageView`. `contextCompaction`
+  becomes `ContextCompaction` with phase `started` on `item/started` and
+  `completed` on `item/completed`; Codex reports no token counts, so both are
+  0. `collabAgentToolCall` and `subAgentActivity` stay `Unknown { kind }`
+  until their agent states are mapped.
 - `POST /threads/{id}/compact` returns `400 unsupported_runtime` for harness
   threads; each harness manages its own context.
 
