@@ -159,7 +159,7 @@ enum EventBody {
     Warning { message: String },
     Error { error: TurnError },
     // Harness and repository
-    HarnessSession { harness: String, session: String },   // harness's own session id, resumed next turn; not forwarded from harnesses
+    HarnessSession { harness: String, session: String },   // harness's own session id, resumed next turn; not sent to clients
     RepositoryAttached { repository: ThreadRepository },   // workspaces-git.md §4.3.1
     PullRequestCreated { number: u64, url: String, head: String, base: String },
     // Storage
