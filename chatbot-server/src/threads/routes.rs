@@ -7,7 +7,7 @@ use chatbot_core::{
         CustodyMode, LogError, NewThread, RuntimeKind, ThreadId, ThreadIndex, ThreadStatus,
     },
     agent_thread::{self, AmendScope, Answer, EventBody, EventOrigin, ReviewDecision, ThreadSettings, ThreadSummary},
-    config::PrivacyLevel,
+    config::{destination_is_eligible, PrivacyLevel},
     enc_key::EncryptionKey,
 };
 use serde::Deserialize;
@@ -20,6 +20,7 @@ use crate::{
     http_error::{api_error, api_error_json, HttpError},
     request_context::{extract_cookie, extract_csrf, DataRequestContext, VerifiedDataContext},
     services::AppServices,
+    threads::harness::{HarnessTarget, TurnBackend},
 };
 
 const MAX_BODY: usize = 64 * 1024;
@@ -740,6 +741,28 @@ async fn thread_settings(
     .map_err(map_log)
 }
 
+async fn thread_runtime(
+    hub: &super::hub::ThreadHub,
+    owner: &str,
+    id: ThreadId,
+) -> Result<RuntimeKind, HttpError> {
+    let log = hub.log();
+    let owner = owner.to_owned();
+    tokio::task::spawn_blocking(move || {
+        log.get_thread(&owner, id)?
+            .map(|index| index.runtime)
+            .ok_or(LogError::NotFound)
+    })
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread_storage_unavailable",
+        )
+    })?
+    .map_err(map_log)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TurnInput {
@@ -785,21 +808,53 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     if let Some(next) = requested_settings.clone() {
         settings = next;
     }
-    let provider_config = services
-        .generation_deps()
-        .get_provider_config(Some(&settings.model))
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "provider_not_found"))?;
-    let provider =
-        super::provider::resolve(provider_config, &settings, privacy).map_err(|code| {
-            api_error(
-                if code == "privacy_denied" {
-                    StatusCode::FORBIDDEN
-                } else {
-                    StatusCode::BAD_REQUEST
-                },
-                code,
-            )
-        })?;
+    let backend = match thread_runtime(&hub, verified.username(), id).await? {
+        RuntimeKind::Native => {
+            let provider_config = services
+                .generation_deps()
+                .get_provider_config(Some(&settings.model))
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "provider_not_found"))?;
+            let provider =
+                super::provider::resolve(provider_config, &settings, privacy).map_err(|code| {
+                    api_error(
+                        if code == "privacy_denied" {
+                            StatusCode::FORBIDDEN
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        },
+                        code,
+                    )
+                })?;
+            TurnBackend::Native(provider)
+        }
+        runtime => {
+            let harness = HarnessTarget::harness_name(runtime)
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"))?;
+            // Harnesses send the thread to their vendor's cloud models.
+            if !destination_is_eligible(privacy, PrivacyLevel::NonPrivate) {
+                return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
+            }
+            let registry = services
+                .runner_registry()
+                .cloned()
+                .filter(|registry| registry.allows(verified.username()))
+                .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
+            let cwd = registry.workspace(verified.username(), id);
+            tokio::fs::create_dir_all(&cwd)
+                .await
+                .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+            let client = registry
+                .client()
+                .await
+                .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+            TurnBackend::Harness(HarnessTarget {
+                client,
+                harness,
+                cwd,
+                model: Some(settings.model.clone()).filter(|model| !model.is_empty()),
+            })
+        }
+    };
     if let Some(settings) = requested_settings {
         loaded
             .emit(
@@ -814,7 +869,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     }
     let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
     let Some((turn_id, queued)) = actor
-        .start_or_queue(input.input, provider, steer_if_active)
+        .start_or_queue(input.input, backend, steer_if_active)
         .await
     else {
         return Err(api_error(

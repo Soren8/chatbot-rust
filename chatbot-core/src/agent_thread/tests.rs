@@ -340,8 +340,27 @@ fn event_variants() -> Vec<EventBody> {
             }],
             reason: ReplaceReason::Compaction,
         },
+        EventBody::HarnessSession {
+            harness: "claude".into(),
+            session: "s".into(),
+        },
         EventBody::Heartbeat,
     ]
+}
+
+#[test]
+fn harness_session_is_persisted_but_hidden_from_clients() {
+    let body = EventBody::HarnessSession {
+        harness: "codex".into(),
+        session: "thread-9".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({"type":"harness_session","harness":"codex","session":"thread-9"})
+    );
+    assert!(body.is_persisted());
+    assert!(!body.is_client_visible());
+    assert!(!body.is_lifecycle());
 }
 
 #[test]

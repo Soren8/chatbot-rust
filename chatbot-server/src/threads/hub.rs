@@ -106,9 +106,8 @@ impl LoadedThread {
         if let Some(actor) = actor.as_ref() {
             return Ok(actor.clone());
         }
-        let (history, next_ordinal) =
-            super::actor::read_history(&log, &self.owner, self.id, &self.run_key)?;
-        let started = super::actor::ThreadActor::start(log, self.clone(), history, next_ordinal);
+        let replay = super::actor::read_history(&log, &self.owner, self.id, &self.run_key)?;
+        let started = super::actor::ThreadActor::start(log, self.clone(), replay);
         *actor = Some(started.clone());
         Ok(started)
     }

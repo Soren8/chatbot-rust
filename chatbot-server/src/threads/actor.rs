@@ -12,7 +12,12 @@ use chatbot_core::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::{hub::LoadedThread, provider::ResolvedProvider, sink::ThreadEventSink};
+use super::{
+    harness::{HarnessTarget, TurnBackend},
+    hub::LoadedThread,
+    provider::ResolvedProvider,
+    sink::ThreadEventSink,
+};
 
 #[derive(Clone)]
 pub struct ThreadActor {
@@ -23,7 +28,7 @@ enum Command {
     Start {
         turn_id: TurnId,
         input: Vec<UserInput>,
-        provider: ResolvedProvider,
+        backend: TurnBackend,
         steer_if_active: bool,
         queued: oneshot::Sender<(TurnId, bool)>,
     },
@@ -47,18 +52,17 @@ impl ThreadActor {
     pub fn start(
         log: Arc<AgentLog>,
         thread: Arc<LoadedThread>,
-        initial_history: Vec<HistoryEntry>,
-        next_ordinal: u32,
+        initial: ThreadReplay,
     ) -> Self {
         let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(run(log, thread, initial_history, next_ordinal, rx));
+        tokio::spawn(run(log, thread, initial, rx));
         Self { tx }
     }
 
     pub async fn start_or_queue(
         &self,
         input: Vec<UserInput>,
-        provider: ResolvedProvider,
+        backend: TurnBackend,
         steer_if_active: bool,
     ) -> Option<(TurnId, bool)> {
         let (tx, rx) = oneshot::channel();
@@ -67,7 +71,7 @@ impl ThreadActor {
             .send(Command::Start {
                 turn_id,
                 input,
-                provider,
+                backend,
                 steer_if_active,
                 queued: tx,
             })
@@ -120,15 +124,66 @@ impl ThreadActor {
 enum Completion {
     Turn(oneshot::Receiver<(ContextManager, chatbot_agent::turn::TurnOutcome)>),
     Compact(oneshot::Receiver<(ContextManager, bool)>),
+    Harness(oneshot::Receiver<Option<String>>),
+}
+
+enum Finished {
+    History(ContextManager),
+    Harness(Option<String>),
+}
+
+/// The running turn. Harness turns have no input queue because the external
+/// harness cannot accept steering mid-turn.
+struct ActiveRun {
+    turn_id: TurnId,
+    cancel: CancellationToken,
+    queue: Option<chatbot_agent::turn::TurnInputQueue>,
+}
+
+/// Thread state rebuilt from the log when the actor starts.
+pub struct ThreadReplay {
+    pub history: Vec<HistoryEntry>,
+    pub next_ordinal: u32,
+    pub harness_session: Option<String>,
+}
+
+fn start_harness_run(
+    active: &mut Option<ActiveRun>,
+    completion: &mut Option<Completion>,
+    turn_id: TurnId,
+    ordinal: u32,
+    input: Vec<UserInput>,
+    target: HarnessTarget,
+    session: Option<String>,
+    log: &Arc<AgentLog>,
+    thread: &Arc<LoadedThread>,
+) {
+    let cancel = CancellationToken::new();
+    let (done_tx, done_rx) = oneshot::channel();
+    let run = super::harness::run_harness_turn(
+        log.clone(),
+        thread.clone(),
+        target,
+        turn_id,
+        ordinal,
+        input,
+        session,
+        cancel.clone(),
+    );
+    tokio::spawn(async move {
+        let _ = done_tx.send(run.await);
+    });
+    *active = Some(ActiveRun {
+        turn_id,
+        cancel,
+        queue: None,
+    });
+    *completion = Some(Completion::Harness(done_rx));
 }
 
 fn start_run(
     history: &mut ContextManager,
-    active: &mut Option<(
-        TurnId,
-        CancellationToken,
-        chatbot_agent::turn::TurnInputQueue,
-    )>,
+    active: &mut Option<ActiveRun>,
     completion: &mut Option<Completion>,
     turn_id: TurnId,
     ordinal: u32,
@@ -187,40 +242,54 @@ fn start_run(
         .await;
         let _ = done_tx.send((history, result));
     });
-    *active = Some((turn_id, cancel, actor_queue));
+    *active = Some(ActiveRun {
+        turn_id,
+        cancel,
+        queue: Some(actor_queue),
+    });
     *completion = Some(Completion::Turn(done_rx));
 }
 
 async fn run(
     log: Arc<AgentLog>,
     thread: Arc<LoadedThread>,
-    history: Vec<HistoryEntry>,
-    mut next_ordinal: u32,
+    replay: ThreadReplay,
     mut rx: mpsc::Receiver<Command>,
 ) {
-    let mut history = ContextManager::from_items(history);
+    let mut history = ContextManager::from_items(replay.history);
+    let mut next_ordinal = replay.next_ordinal;
+    let mut harness_session = replay.harness_session;
     let mut pending = VecDeque::new();
-    let mut active: Option<(
-        TurnId,
-        CancellationToken,
-        chatbot_agent::turn::TurnInputQueue,
-    )> = None;
+    let mut active: Option<ActiveRun> = None;
     let mut completion: Option<Completion> = None;
     let mut shutting_down = false;
     loop {
         if active.is_none() && completion.is_none() {
-            if let Some((turn_id, input, provider)) = pending.pop_front() {
-                start_run(
-                    &mut history,
-                    &mut active,
-                    &mut completion,
-                    turn_id,
-                    next_ordinal,
-                    input,
-                    provider,
-                    &log,
-                    &thread,
-                );
+            if let Some((turn_id, input, backend)) = pending.pop_front() {
+                match backend {
+                    TurnBackend::Native(provider) => start_run(
+                        &mut history,
+                        &mut active,
+                        &mut completion,
+                        turn_id,
+                        next_ordinal,
+                        input,
+                        provider,
+                        &log,
+                        &thread,
+                    ),
+                    TurnBackend::Harness(target) => start_harness_run(
+                        &mut active,
+                        &mut completion,
+                        turn_id,
+                        next_ordinal,
+                        input,
+                        target,
+                        harness_session.clone(),
+                        &log,
+                        &thread,
+                    ),
+                }
                 next_ordinal += 1;
             }
         }
@@ -229,29 +298,35 @@ async fn run(
         }
         tokio::select! {
             command = rx.recv(), if !shutting_down => match command {
-                Some(Command::Start { turn_id, input, provider, steer_if_active, queued }) => {
-                    let steer_active = steer_if_active && active.is_some() && pending.is_empty();
+                Some(Command::Start { turn_id, input, backend, steer_if_active, queued }) => {
+                    let steer_queue = active
+                        .as_ref()
+                        .and_then(|run| run.queue.as_ref())
+                        .filter(|_| steer_if_active && pending.is_empty());
                     let is_queued = active.is_some() || completion.is_some() || !pending.is_empty();
-                    if steer_active {
-                        if let Some((_, _, queue)) = active.as_ref() {
-                            queue.push(input);
-                        }
+                    if let Some(queue) = steer_queue {
+                        queue.push(input);
                     } else {
-                        pending.push_back((turn_id, input, provider));
+                        pending.push_back((turn_id, input, backend));
                     }
                     let _ = queued.send((turn_id, is_queued));
                 }
                 Some(Command::Steer { turn_id, input, result }) => {
-                    let accepted = active.as_ref().is_some_and(|(id, _, _)| *id == turn_id);
-                    if let Some((_, _, queue)) = active.as_ref().filter(|(id, _, _)| *id == turn_id) {
+                    let queue = active
+                        .as_ref()
+                        .filter(|run| run.turn_id == turn_id)
+                        .and_then(|run| run.queue.as_ref());
+                    let accepted = queue.is_some();
+                    if let Some(queue) = queue {
                         queue.push(input);
                     }
                     let _ = result.send(accepted);
                 }
                 Some(Command::Interrupt { turn_id, result }) => {
-                    let matched = active.as_ref().is_some_and(|(id, _, _)| *id == turn_id);
-                    if let Some((_, cancel, _)) = active.as_ref().filter(|(id, _, _)| *id == turn_id) {
-                        cancel.cancel();
+                    let run = active.as_ref().filter(|run| run.turn_id == turn_id);
+                    let matched = run.is_some();
+                    if let Some(run) = run {
+                        run.cancel.cancel();
                     }
                     let _ = result.send(matched);
                 }
@@ -298,7 +373,11 @@ async fn run(
                             ).await.is_ok();
                             let _ = done_tx.send((compact_history, result));
                         });
-                        active = Some((turn_id, cancel, chatbot_agent::turn::TurnInputQueue::default()));
+                        active = Some(ActiveRun {
+                            turn_id,
+                            cancel,
+                            queue: Some(chatbot_agent::turn::TurnInputQueue::default()),
+                        });
                         completion = Some(Completion::Compact(done_rx));
                         let _ = result.send(true);
                     }
@@ -306,16 +385,21 @@ async fn run(
                 Some(Command::Shutdown) | None => {
                     shutting_down = true;
                     pending.clear();
-                    if let Some((_, cancel, _)) = &active { cancel.cancel(); }
+                    if let Some(run) = &active { run.cancel.cancel(); }
                 }
             },
             result = async {
                 match completion.as_mut().expect("completion is set") {
-                    Completion::Turn(receiver) => receiver.await.map(|(history, _)| (history, false)),
-                    Completion::Compact(receiver) => receiver.await.map(|(history, success)| (history, success)),
+                    Completion::Turn(receiver) => receiver.await.map(|(history, _)| Finished::History(history)),
+                    Completion::Compact(receiver) => receiver.await.map(|(history, _)| Finished::History(history)),
+                    Completion::Harness(receiver) => receiver.await.map(Finished::Harness),
                 }
             }, if completion.is_some() => {
-                if let Ok((next_history, _)) = result { history = next_history; }
+                match result {
+                    Ok(Finished::History(next_history)) => history = next_history,
+                    Ok(Finished::Harness(session)) => harness_session = session,
+                    Err(_) => {}
+                }
                 completion = None;
                 active = None;
             }
@@ -328,10 +412,11 @@ pub fn read_history(
     owner: &str,
     id: ThreadId,
     run_key: &chatbot_core::agent_log::RunKey,
-) -> Result<(Vec<HistoryEntry>, u32), chatbot_core::agent_log::LogError> {
+) -> Result<ThreadReplay, chatbot_core::agent_log::LogError> {
     let records = log.read(owner, id, run_key, 0, usize::MAX)?;
     let mut history = Vec::new();
     let mut next_ordinal = 0;
+    let mut harness_session = None;
     for record in records {
         let event = chatbot_core::agent_thread::decode(id, &record)
             .map_err(|_| chatbot_core::agent_log::LogError::Corrupt)?;
@@ -354,10 +439,15 @@ pub fn read_history(
                     .collect::<Result<_, _>>()?
             }
             EventBody::TurnStarted { turn } => next_ordinal = next_ordinal.max(turn.ordinal + 1),
+            EventBody::HarnessSession { session, .. } => harness_session = Some(session),
             _ => {}
         }
     }
-    Ok((history, next_ordinal))
+    Ok(ThreadReplay {
+        history,
+        next_ordinal,
+        harness_session,
+    })
 }
 
 fn now_ms() -> u64 {

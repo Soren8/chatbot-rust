@@ -166,6 +166,12 @@ pub enum EventBody {
         items: Vec<HistoryRecord>,
         reason: ReplaceReason,
     },
+    /// Native session of the external harness that ran the turn, kept so the
+    /// next turn resumes it.
+    HarnessSession {
+        harness: String,
+        session: String,
+    },
     Heartbeat,
 }
 
@@ -174,7 +180,10 @@ impl EventBody {
         !matches!(self, Self::Heartbeat)
     }
     pub fn is_client_visible(&self) -> bool {
-        !matches!(self, Self::HistoryAppend { .. } | Self::HistoryReplace { .. })
+        !matches!(
+            self,
+            Self::HistoryAppend { .. } | Self::HistoryReplace { .. } | Self::HarnessSession { .. }
+        )
     }
 
     pub fn is_lifecycle(&self) -> bool {
