@@ -1101,6 +1101,200 @@ pub async fn undo_turn(request: Request<Body>) -> Result<Response<Body>, HttpErr
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkInput {
+    at_turn: chatbot_core::agent_log::TurnId,
+}
+
+/// What a fork copies from its source: the state just before `at_turn` started.
+struct ForkPoint {
+    index: ThreadIndex,
+    settings: ThreadSettings,
+    history: Vec<agent_thread::HistoryRecord>,
+    workspace_id: Option<uuid::Uuid>,
+    repository: Option<ThreadRepository>,
+}
+
+/// `POST /threads/{id}/fork`: a new thread with the model history before
+/// `at_turn`, and a new worktree from that turn's start snapshot.
+pub async fn fork(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let input: ForkInput = parse(body).await?;
+    let id = parse_id(&parts.uri)?;
+    let source = hub
+        .load(verified.username(), id, verified.key())
+        .await
+        .map_err(map_log)?;
+    let log = hub.log();
+    let owner = verified.username().to_owned();
+    let run_key = source.run_key.clone();
+    let at_turn = input.at_turn;
+    let point = tokio::task::spawn_blocking(move || {
+        let index = log.get_thread(&owner, id)?.ok_or(LogError::NotFound)?;
+        let mut point = ForkPoint {
+            index,
+            settings: ThreadSettings {
+                model: String::new(),
+                reasoning_effort: None,
+                collaboration_mode: None,
+            },
+            history: Vec::new(),
+            workspace_id: None,
+            repository: None,
+        };
+        for record in log.read(&owner, id, &run_key, 0, usize::MAX)? {
+            let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
+            match event.body {
+                EventBody::TurnStarted { turn } if turn.id == at_turn => return Ok(point),
+                EventBody::ThreadStarted { thread } => point.settings = thread.settings,
+                EventBody::ThreadSettingsChanged { settings } => point.settings = settings,
+                EventBody::WorkspaceAttached { workspace_id } => {
+                    point.workspace_id = Some(workspace_id)
+                }
+                EventBody::RepositoryAttached { repository } => {
+                    point.repository = Some(repository)
+                }
+                EventBody::HistoryAppend { items } => point.history.extend(items),
+                EventBody::HistoryReplace { items, .. } => point.history = items,
+                _ => {}
+            }
+        }
+        Err(LogError::NotFound)
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable"))?
+    .map_err(map_log)?;
+
+    let log = hub.log();
+    let owner = verified.username().to_owned();
+    let key = verified.key().clone();
+    let new_thread = NewThread {
+        owner: owner.clone(),
+        conversation_id: None,
+        runtime: point.index.runtime,
+        privacy: point.index.privacy,
+        custody: point.index.custody,
+    };
+    let now = now_ms();
+    let (index, _run_key) =
+        tokio::task::spawn_blocking(move || log.create_thread(new_thread, &key, now))
+            .await
+            .map_err(|_| {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable")
+            })?
+            .map_err(map_log)?;
+    let fork_id = index.id;
+    let repository = point.repository.clone().map(|repository| ThreadRepository {
+        branch: format!("agent/{}", short_id(fork_id)),
+        ..repository
+    });
+    let mut events = vec![EventBody::ThreadStarted {
+        thread: summary(&index, point.settings),
+    }];
+    if let Some(workspace_id) = point.workspace_id {
+        events.push(EventBody::WorkspaceAttached { workspace_id });
+    }
+    if !point.history.is_empty() {
+        events.push(EventBody::HistoryAppend {
+            items: point.history,
+        });
+    }
+    if let Some(registry) = services
+        .runner_registry()
+        .filter(|registry| registry.allows(verified.username()))
+    {
+        let source_dir = thread_dir(
+            registry,
+            verified.username(),
+            id,
+            point.workspace_id,
+            point.repository.as_ref(),
+        );
+        let fork_dir = thread_dir(
+            registry,
+            verified.username(),
+            fork_id,
+            point.workspace_id,
+            repository.as_ref(),
+        );
+        let forked = fork_dir != source_dir
+            && fork_workspace(
+                registry,
+                &source_dir,
+                &fork_dir,
+                &format!("agent/{}", short_id(fork_id)),
+                &super::snapshots::snapshot_ref(id, at_turn),
+            )
+            .await;
+        if forked {
+            if let Some(repository) = repository {
+                events.push(EventBody::RepositoryAttached { repository });
+            }
+        }
+    }
+    let loaded = hub
+        .load(verified.username(), fork_id, verified.key())
+        .await
+        .map_err(map_log)?;
+    loaded
+        .emit_many(hub.log(), None, EventOrigin::Control, events, now)
+        .await
+        .map_err(map_log)?;
+    let result = view_blocking(
+        hub.log(),
+        verified.username().to_owned(),
+        fork_id,
+        verified.key().clone(),
+    )
+    .await?;
+    json_response(StatusCode::CREATED, result)
+}
+
+/// Adds a worktree at `fork_dir` on a new branch from the snapshot's parent
+/// commit and restores the snapshot's content into it. `false` when the
+/// source has no such snapshot or the runner refuses.
+async fn fork_workspace(
+    registry: &crate::runners::RunnerRegistry,
+    source_dir: &std::path::Path,
+    fork_dir: &std::path::Path,
+    branch: &str,
+    snapshot: &str,
+) -> bool {
+    let Ok(client) = registry.client().await else {
+        return false;
+    };
+    let worktree = client
+        .git_op(
+            agent_runner_protocol::GitOpKind::Worktree {
+                repo: source_dir.to_string_lossy().into_owned(),
+                dest: fork_dir.to_string_lossy().into_owned(),
+                branch: branch.to_owned(),
+                base: format!("{snapshot}^"),
+            },
+            "",
+        )
+        .await;
+    if let Err(error) = worktree {
+        tracing::info!(%error, "fork has no workspace snapshot to branch from");
+        return false;
+    }
+    match client
+        .restore(fork_dir.to_string_lossy().into_owned(), snapshot, Vec::new())
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "restoring the fork snapshot failed");
+            false
+        }
+    }
+}
+
 pub async fn compact_thread(request: Request<Body>) -> Result<Response<Body>, HttpError> {
     let services = AppServices::from_extensions(request.extensions());
     let hub = hub(&services)?;

@@ -290,6 +290,14 @@ Forking a thread at a turn (`events-and-storage.md` §6.1) creates a new
 worktree from that turn's start snapshot, on a new branch, so the fork can
 diverge without affecting the original.
 
+The fork's branch (`agent/<short id>` of the new thread) starts at the
+snapshot's parent commit, and the snapshot's content is then restored into the
+new worktree, so uncommitted and untracked files carry over without a snapshot
+commit entering the branch. The fork copies the thread's settings, workspace
+attachment and model history from before `at_turn` started. A thread that
+shares its workspace's scratch directory, or whose turn has no snapshot, forks
+history only.
+
 ### 5.4 Turn diff
 
 The final turn diff (agent-loop.md §2.5) is `git diff <turn-start snapshot>`

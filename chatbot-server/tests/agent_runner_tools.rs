@@ -706,3 +706,84 @@ async fn turns_report_their_diff_and_can_be_undone() {
         .count();
     assert_eq!(reverted, 1, "{:#}", requests[2]);
 }
+
+#[tokio::test]
+async fn forks_copy_history_and_the_workspace_at_a_turn() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"echo changed > tracked.txt"})),
+        message("edited"),
+        tool_call("exec_command", json!({"cmd":"echo later > tracked.txt"})),
+        message("second"),
+        message("forked"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join("tracked.txt"), "original\n").unwrap();
+    git(&workspace, &["add", "tracked.txt"]);
+    git(&workspace, &["commit", "-q", "-m", "init"]);
+    std::fs::write(workspace.join("draft.txt"), "untracked\n").unwrap();
+
+    setup.start(&alice, &path, "edit").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+    setup.start(&alice, &path, "again").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| json!("approved")).await;
+    let second = seen
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::TurnStarted { turn } => Some(turn.id),
+            _ => None,
+        })
+        .unwrap();
+
+    let (status, body) = setup
+        .post(&alice, &format!("{path}/fork"), json!({"at_turn": second}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let fork: ThreadId = serde_json::from_value(body["thread"]["id"].clone()).unwrap();
+    assert_ne!(fork, id);
+    let forked = setup.workspace(fork);
+    assert_eq!(
+        std::fs::read_to_string(forked.join("tracked.txt")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(forked.join("draft.txt")).unwrap(),
+        "untracked\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+        "later\n"
+    );
+
+    let fork_path = format!("/threads/{fork}");
+    let mut fork_events = setup.events(fork).await;
+    setup.start(&alice, &fork_path, "branch off").await;
+    run_turn(&setup, &alice, &fork_path, &mut fork_events, |_| json!("approved")).await;
+    let requests = requests.lock().unwrap().clone();
+    let texts: Vec<String> = requests[4]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str().map(str::to_owned))
+        .collect();
+    assert!(texts.iter().any(|text| text == "edit"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "edited"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "again"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "branch off"), "{texts:?}");
+
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/fork"),
+            json!({"at_turn": "00000000-0000-7000-8000-000000000000"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
