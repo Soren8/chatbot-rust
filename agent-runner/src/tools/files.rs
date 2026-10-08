@@ -8,6 +8,7 @@ use tokio::process::Command;
 
 pub async fn view_image(input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
     const MAX_IMAGE_BYTES: usize = 700 * 1024;
+    const MAX_INPUT_BYTES: usize = 20 * 1024 * 1024;
 
     let parsed = match object_args(&input, &["path", "detail"]) {
         Ok(v) => v,
@@ -31,9 +32,9 @@ pub async fn view_image(input: Value, root: &Path, default_cwd: &Path) -> ToolOu
         Ok(bytes) => bytes,
         Err(e) => return ToolOutcome::new(format!("read failed: {e}"), false),
     };
-    if bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.len() > MAX_INPUT_BYTES {
         return ToolOutcome::new(
-            format!("image is {} bytes; limit is {} bytes (700 KiB)", bytes.len(), MAX_IMAGE_BYTES),
+            format!("image is {} bytes; input limit is 20 MiB", bytes.len()),
             false,
         );
     }
@@ -48,15 +49,65 @@ pub async fn view_image(input: Value, root: &Path, default_cwd: &Path) -> ToolOu
     } else {
         return ToolOutcome::new("not a supported image (png, jpeg, gif, webp)", false);
     };
+    let needs_decode = bytes.len() > MAX_IMAGE_BYTES;
+    let source_mime = mime.to_owned();
+    let source_bytes = bytes.clone();
+    let processed = match tokio::task::spawn_blocking(move || {
+        let image = image::load_from_memory(&source_bytes).map_err(|error| error.to_string())?;
+        let (width, height) = image::GenericImageView::dimensions(&image);
+        if width <= 2048 && height <= 2048 && !needs_decode {
+            return Ok((source_bytes, None));
+        }
+        let mut bound = 2048u32;
+        loop {
+            let resized = image.resize(bound, bound, image::imageops::FilterType::Triangle);
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            if source_mime == "image/jpeg" {
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 85)
+                    .encode_image(&resized)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                resized
+                    .write_to(&mut encoded, image::ImageFormat::Png)
+                    .map_err(|error| error.to_string())?;
+            }
+            let output = encoded.into_inner();
+            if output.len() <= MAX_IMAGE_BYTES {
+                return Ok((output, Some((width, height))));
+            }
+            if bound <= 256 {
+                return Err("resized image still exceeds 700 KiB".to_owned());
+            }
+            bound = (bound / 2).max(256);
+        }
+    })
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => return ToolOutcome::new(format!("image processing failed: {error}"), false),
+        Err(error) => return ToolOutcome::new(format!("image processing failed: {error}"), false),
+    };
+    let (output_bytes, original_dimensions) = processed;
+    let output_mime = if original_dimensions.is_some() && mime != "image/jpeg" {
+        "image/png"
+    } else {
+        mime
+    };
+    let mut item = json!({
+        "path": path_value,
+        "mime": output_mime,
+        "data": STANDARD.encode(&output_bytes),
+        "detail": detail,
+    });
+    if let Some((width, height)) = original_dimensions {
+        item["resized"] = json!(true);
+        item["width"] = json!(width);
+        item["height"] = json!(height);
+    }
     ToolOutcome {
-        model: format!("image {path_value} ({mime}, {} bytes)", bytes.len()),
+        model: format!("image {path_value} ({output_mime}, {} bytes)", output_bytes.len()),
         success: true,
-        item: json!({
-            "path": path_value,
-            "mime": mime,
-            "data": STANDARD.encode(bytes),
-            "detail": detail,
-        }),
+        item,
     }
 }
 

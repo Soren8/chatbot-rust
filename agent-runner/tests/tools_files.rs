@@ -1,5 +1,6 @@
 use agent_runner::tools::files::{grep_files, list_dir, read_file, view_image};
 use base64::Engine;
+use image::GenericImageView;
 use serde_json::json;
 use std::fs;
 use tempfile::tempdir;
@@ -58,8 +59,11 @@ async fn grep_finds_matches() {
 #[tokio::test]
 async fn view_image_returns_png_data() {
     let dir = tempdir().unwrap();
-    let bytes = b"\x89PNG\r\n\x1a\nimage bytes";
-    fs::write(dir.path().join("pixel.png"), bytes).unwrap();
+    let image = image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3]));
+    image
+        .save(dir.path().join("pixel.png"))
+        .expect("save generated image");
+    let bytes = fs::read(dir.path().join("pixel.png")).unwrap();
 
     let result = view_image(json!({"path":"pixel.png"}), dir.path(), dir.path()).await;
 
@@ -84,14 +88,34 @@ async fn view_image_rejects_text_files() {
 }
 
 #[tokio::test]
-async fn view_image_rejects_oversized_files() {
+async fn view_image_resizes_large_dimensions() {
     let dir = tempdir().unwrap();
-    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-    bytes.resize(700 * 1024 + 1, 0);
+    let image = image::RgbImage::from_pixel(3000, 1500, image::Rgb([12, 34, 56]));
+    image
+        .save(dir.path().join("large.png"))
+        .expect("save generated image");
+
+    let result = view_image(json!({"path":"large.png"}), dir.path(), dir.path()).await;
+
+    assert!(result.success, "{}", result.model);
+    assert_eq!(result.item["resized"], true);
+    assert_eq!(result.item["width"], 3000);
+    assert_eq!(result.item["height"], 1500);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(result.item["data"].as_str().unwrap())
+        .unwrap();
+    let resized = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(resized.dimensions(), (2048, 1024));
+}
+
+#[tokio::test]
+async fn view_image_rejects_input_over_20_mib() {
+    let dir = tempdir().unwrap();
+    let bytes = vec![0; 20 * 1024 * 1024 + 1];
     fs::write(dir.path().join("large.png"), bytes).unwrap();
     let result = view_image(json!({"path":"large.png"}), dir.path(), dir.path()).await;
     assert!(!result.success);
-    assert!(result.model.contains("700"));
+    assert!(result.model.contains("20 MiB"));
 }
 
 #[tokio::test]

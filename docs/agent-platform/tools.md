@@ -222,7 +222,7 @@ with the nearest matching context.
 | `read_file` | `path`, `offset?` (1-based line), `limit?` (default 2000 lines) | Lines are numbered; binary files return a type summary |
 | `list_dir` | `path`, `depth?` (default 2, max 5), `limit?` (default 500 entries) | Gitignored entries hidden unless `include_ignored` |
 | `grep_files` | `pattern` (regex), `path?`, `glob?`, `limit?` (default 200) | ripgrep in the runner; returns `path:line:text` |
-| `view_image` | `path`, `detail?` (`high` \| `original`) | Returns an `InputImage` content item; PNG/JPEG/GIF/WebP, max 700 KiB, not downscaled |
+| `view_image` | `path`, `detail?` (`high` \| `original`) | Returns an `InputImage` content item; PNG/JPEG/GIF/WebP, max 700 KiB after downscaling to at most 2048×2048 |
 
 These are not in Codex's default set (Codex relies on the shell). They exist
 because local models in the provider list are much weaker at shell quoting.
@@ -231,7 +231,7 @@ policy.
 
 These tools are available to native turns when an agent runner is configured. `exec_command` and `write_stdin` run in the runner's per-thread workspace; file reads, directory listing, and grep use that same workspace. `apply_patch` accepts `{"input": string}` and applies the patch through the runner.
 
-`view_image` reads the file inside the workspace and detects PNG, JPEG, GIF, or WebP from its magic bytes. Until downscaling is available, images are limited to 700 KiB because runner protocol frames are capped at 1 MiB. The tool emits an `ImageView` item; Chat Completions providers receive `[image omitted]` in tool output, while Responses and Messages providers receive the image.
+`view_image` reads the file inside the workspace and detects PNG, JPEG, GIF, or WebP from its magic bytes. Inputs over 20 MiB are rejected; larger images are downscaled to fit within 2048×2048 and re-encoded to stay within 700 KiB because runner protocol frames are capped at 1 MiB. The tool emits an `ImageView` item; Chat Completions providers receive `[image omitted]` in tool output, while Responses and Messages providers receive the image.
 
 ### 3.5 `update_plan`
 

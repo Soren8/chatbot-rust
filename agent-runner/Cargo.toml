@@ -16,6 +16,7 @@ futures-util = "0.3.31"
 bytes = "1"
 agent-runner-protocol = { path = "../agent-runner-protocol" }
 apply-patch = { path = "../apply-patch" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
 tempfile = "3"
