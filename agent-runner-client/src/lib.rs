@@ -370,6 +370,64 @@ impl RunnerClient {
         }
     }
 
+    /// `(paths, patch)` between two snapshot commits.
+    pub async fn snapshot_diff(
+        &self,
+        worktree: impl Into<String>,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Result<(Vec<String>, String), ClientError> {
+        match self
+            .request(RunnerBody::SnapshotDiff {
+                worktree: worktree.into(),
+                from: from.into(),
+                to: to.into(),
+            })
+            .await?
+        {
+            RunnerBody::SnapshotDiffReport { paths, patch } => Ok((paths, patch)),
+            _ => Err(ClientError::Frame("unexpected snapshot diff reply".to_owned())),
+        }
+    }
+
+    pub async fn snapshot_changes(
+        &self,
+        worktree: impl Into<String>,
+        snapshot: impl Into<String>,
+    ) -> Result<Vec<String>, ClientError> {
+        match self
+            .request(RunnerBody::SnapshotChanges {
+                worktree: worktree.into(),
+                snapshot: snapshot.into(),
+            })
+            .await?
+        {
+            RunnerBody::SnapshotChangesReport { paths } => Ok(paths),
+            _ => Err(ClientError::Frame("unexpected snapshot changes reply".to_owned())),
+        }
+    }
+
+    pub async fn prune_snapshots(
+        &self,
+        worktree: impl Into<String>,
+        prefix: impl Into<String>,
+        keep_latest: u32,
+        max_age_secs: u64,
+    ) -> Result<Vec<String>, ClientError> {
+        match self
+            .request(RunnerBody::PruneSnapshots {
+                worktree: worktree.into(),
+                prefix: prefix.into(),
+                keep_latest,
+                max_age_secs,
+            })
+            .await?
+        {
+            RunnerBody::SnapshotsPruned { deleted } => Ok(deleted),
+            _ => Err(ClientError::Frame("unexpected prune reply".to_owned())),
+        }
+    }
+
     /// `(branch, ahead, behind, changed)` for a worktree; see
     /// [`RunnerBody::GitStatusReport`].
     pub async fn git_status(

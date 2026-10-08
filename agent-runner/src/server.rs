@@ -368,6 +368,52 @@ async fn handle_frame(
                 let _ = send(&tx, reply_to, body).await;
             });
         }
+        RunnerBody::SnapshotDiff { worktree, from, to } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let worktree = Path::new(&worktree);
+                let body = match git::diff_paths(worktree, &from, &to).await {
+                    Ok(paths) => match git::diff(worktree, &from, &to).await {
+                        Ok(patch) => RunnerBody::SnapshotDiffReport { paths, patch },
+                        Err(error) => git_error(error),
+                    },
+                    Err(error) => git_error(error),
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
+        RunnerBody::SnapshotChanges { worktree, snapshot } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let body = match git::changed_paths(Path::new(&worktree), &snapshot).await {
+                    Ok(paths) => RunnerBody::SnapshotChangesReport { paths },
+                    Err(error) => git_error(error),
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
+        RunnerBody::PruneSnapshots {
+            worktree,
+            prefix,
+            keep_latest,
+            max_age_secs,
+        } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let body = match git::prune_snapshots(
+                    Path::new(&worktree),
+                    &prefix,
+                    keep_latest as usize,
+                    Duration::from_secs(max_age_secs),
+                )
+                .await
+                {
+                    Ok(deleted) => RunnerBody::SnapshotsPruned { deleted },
+                    Err(error) => git_error(error),
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
         RunnerBody::GitStatus { worktree, base } => {
             let tx = tx.clone();
             tokio::spawn(async move {

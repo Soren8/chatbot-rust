@@ -395,6 +395,32 @@ pub async fn restore(
     Ok(report)
 }
 
+pub async fn diff_paths(
+    worktree: &Path,
+    from_commit: &str,
+    to_commit: &str,
+) -> Result<Vec<String>, GitError> {
+    let output = run(
+        worktree,
+        &[
+            "diff".into(),
+            "--name-only".into(),
+            "-z".into(),
+            from_commit.into(),
+            to_commit.into(),
+        ],
+        None,
+    )
+    .await?;
+    let mut paths: Vec<String> = output
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
 pub async fn diff(worktree: &Path, from_commit: &str, to_commit: &str) -> Result<String, GitError> {
     let output = run(
         worktree,

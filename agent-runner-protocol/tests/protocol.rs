@@ -70,9 +70,34 @@ fn serde_round_trip_every_variant_and_tool_call_shape() {
             snapshot: "s".into(),
             keep: vec!["big.bin".into()],
         },
+        RunnerBody::SnapshotDiff {
+            worktree: "w".into(),
+            from: "a".into(),
+            to: "b".into(),
+        },
+        RunnerBody::SnapshotChanges {
+            worktree: "w".into(),
+            snapshot: "a".into(),
+        },
+        RunnerBody::PruneSnapshots {
+            worktree: "w".into(),
+            prefix: "refs/agent/snapshots/t/".into(),
+            keep_latest: 50,
+            max_age_secs: 1_209_600,
+        },
         RunnerBody::SnapshotTaken {
             commit: "c".into(),
             not_restorable: vec![],
+        },
+        RunnerBody::SnapshotDiffReport {
+            paths: vec!["a".into()],
+            patch: "diff".into(),
+        },
+        RunnerBody::SnapshotChangesReport {
+            paths: vec!["a".into()],
+        },
+        RunnerBody::SnapshotsPruned {
+            deleted: vec!["refs/agent/snapshots/t/u".into()],
         },
         RunnerBody::Restored {
             restored: vec!["a".into()],

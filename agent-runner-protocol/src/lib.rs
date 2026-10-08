@@ -84,6 +84,25 @@ pub enum RunnerBody {
         #[serde(default)]
         keep: Vec<String>,
     },
+    /// Paths changed and the binary patch between two snapshot commits.
+    SnapshotDiff {
+        worktree: String,
+        from: String,
+        to: String,
+    },
+    /// Paths that differ between a snapshot and the current working tree.
+    SnapshotChanges {
+        worktree: String,
+        snapshot: String,
+    },
+    /// Deletes refs under `prefix` beyond the newest `keep_latest` or older
+    /// than `max_age_secs`.
+    PruneSnapshots {
+        worktree: String,
+        prefix: String,
+        keep_latest: u32,
+        max_age_secs: u64,
+    },
     HarnessStart {
         harness_session_id: HarnessSessionId,
         harness: String,
@@ -162,6 +181,16 @@ pub enum RunnerBody {
         restored: Vec<String>,
         deleted: Vec<String>,
         skipped: Vec<String>,
+    },
+    SnapshotDiffReport {
+        paths: Vec<String>,
+        patch: String,
+    },
+    SnapshotChangesReport {
+        paths: Vec<String>,
+    },
+    SnapshotsPruned {
+        deleted: Vec<String>,
     },
     GitOpDone,
     /// `branch` is `None` on a detached HEAD; `ahead`/`behind` are `None`
@@ -368,6 +397,9 @@ impl IssuedIds {
             RunnerBody::HelloReply { .. }
             | RunnerBody::SnapshotTaken { .. }
             | RunnerBody::Restored { .. }
+            | RunnerBody::SnapshotDiffReport { .. }
+            | RunnerBody::SnapshotChangesReport { .. }
+            | RunnerBody::SnapshotsPruned { .. }
             | RunnerBody::GitOpDone
             | RunnerBody::GitStatusReport { .. }
             | RunnerBody::Error { .. } => Ok(()),

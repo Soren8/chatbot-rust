@@ -189,6 +189,49 @@ async fn snapshot_restore_and_git_op_round_trip() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn snapshot_diff_changes_and_prune_round_trip() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
+    git(repo.path(), &["add", "a.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    let (client, _task) = real_runner("secret").await;
+    let worktree = repo.path().to_string_lossy().into_owned();
+    let (start, _) = client
+        .snapshot(&worktree, "refs/agent/snapshots/thread/turn-1")
+        .await
+        .unwrap();
+    std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+    std::fs::write(repo.path().join("new.txt"), "x\n").unwrap();
+
+    let changes = client.snapshot_changes(&worktree, &start).await.unwrap();
+    assert_eq!(changes, vec!["a.txt", "new.txt"]);
+
+    let (end, _) = client
+        .snapshot(&worktree, "refs/agent/snapshots/thread/turn-2")
+        .await
+        .unwrap();
+    let (paths, patch) = client.snapshot_diff(&worktree, &start, &end).await.unwrap();
+    assert_eq!(paths, vec!["a.txt", "new.txt"]);
+    assert!(patch.contains("-one"), "{patch}");
+    assert!(patch.contains("+two"), "{patch}");
+    assert!(patch.contains("new.txt"), "{patch}");
+
+    let deleted = client
+        .prune_snapshots(&worktree, "refs/agent/snapshots/thread/", 1, 14 * 24 * 3600)
+        .await
+        .unwrap();
+    assert_eq!(deleted.len(), 1);
+
+    let error = client
+        .snapshot_diff(&worktree, "not-a-commit", &end)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Runner { code, .. } if code == "git_failed"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn fire_and_forget_errors_are_broadcast() {
     let (client, _task) = real_runner("secret").await;
     let mut errors = client.errors();

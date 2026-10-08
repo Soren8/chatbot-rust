@@ -289,6 +289,11 @@ The final turn diff (agent-loop.md §2.5) is `git diff <turn-start snapshot>`
 against a fresh snapshot at turn end, which captures edits made by shell
 commands as well as by `apply_patch`.
 
+The runner protocol carries these operations as `Snapshot`, `Restore`,
+`SnapshotDiff` (paths and binary patch between two snapshot commits),
+`SnapshotChanges` (paths differing from the current working tree, for the undo
+confirmation) and `PruneSnapshots`.
+
 ## 6. Context files from the workspace
 
 `ReadContextFiles` (architecture.md §3.1) returns for the cwd:
