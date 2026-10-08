@@ -103,6 +103,41 @@ fn fake_claude() -> (tempfile::TempDir, HarnessPrograms) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn claude_first_envelope_reports_session_and_runs_in_cwd() {
+    let (dir, programs) = fake_claude();
+    let (mut client, mut decoder, task) = connect(programs).await;
+    let mut payload = claude_payload();
+    payload.as_object_mut().unwrap().remove("mcp_config");
+    payload["cwd"] = json!(dir.path().to_string_lossy());
+    write_frame(
+        &mut client,
+        RunnerFrame {
+            id: FrameId(2),
+            reply_to: None,
+            body: RunnerBody::HarnessStart {
+                harness_session_id: HarnessSessionId("h1".into()),
+                harness: "claude".into(),
+                payload,
+            },
+        },
+    )
+    .await;
+    let first = read_frame(&mut client, &mut decoder).await;
+    let RunnerBody::HarnessEvent { envelope, .. } = first.body else {
+        panic!("expected harness event, got {:?}", first.body);
+    };
+    assert_eq!(envelope["body"], json!({"type":"harness_session","session":"session-1"}));
+    loop {
+        let event = read_frame(&mut client, &mut decoder).await;
+        if matches!(event.body, RunnerBody::HarnessEvent { ref envelope, .. } if envelope.get("exited").is_some()) {
+            break;
+        }
+    }
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn start_forwards_events_correlated_to_start_and_exit() {
     let (_dir, programs) = fake_claude();
     let (mut client, mut decoder, task) = connect(programs).await;

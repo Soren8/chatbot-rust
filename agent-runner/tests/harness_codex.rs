@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use agent_runner::harness::codex::{
     CodexMapper, CodexProcess, CodexTurn, approval_response, initialize_request,
-    initialized_notification, turn_start_request,
+    initialized_notification, thread_resume_request, turn_start_request,
 };
 use agent_runner::harness::jsonl::{JsonlDecoder, JsonlError, MAX_JSONL_LINE};
 use serde_json::{Value, json};
@@ -149,6 +149,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
     *'thread/start'*) echo '{"id":2,"result":{"thread":{"id":"thread-1"}}}' ;;
+    *'thread/resume'*) echo '{"id":2,"result":{"thread":{"id":"thread-1"}}}' ;;
     *'turn/interrupt'*)
       echo '{"id":4,"result":{}}'
       echo '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"cx-turn","status":"interrupted"}}}' ;;
@@ -230,5 +231,43 @@ async fn startup_error_fails_turn_without_waiting_for_exit() {
     assert!(error["message"].as_str().unwrap().contains("bad sandbox"));
     let completed = next_of_type(&mut process, "turn_completed").await;
     assert_eq!(completed["turn"]["status"]["status"], "failed");
+    process.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_thread_is_resumed_and_reported_as_harness_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.jsonl");
+    let script = format!("LOG='{}'\n{FAKE_SERVER}", log.display());
+    let mut process = CodexProcess::spawn("/bin/sh", vec!["-c".into(), script], turn())
+        .await
+        .unwrap();
+    let session = next_of_type(&mut process, "harness_session").await;
+    assert_eq!(session["session"], "thread-1");
+    next_of_type(&mut process, "turn_started").await;
+    let methods: Vec<Value> = logged(&log).into_iter().map(|line| line["method"].clone()).collect();
+    assert!(methods.contains(&json!("initialized")));
+    assert!(methods.contains(&json!("thread/resume")));
+    assert!(!methods.contains(&json!("thread/start")));
+    assert_eq!(thread_resume_request(&turn())["params"]["threadId"], "thread-1");
+    process.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_thread_id_starts_a_new_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.jsonl");
+    let script = format!("LOG='{}'\n{FAKE_SERVER}", log.display());
+    let mut fresh = turn();
+    fresh.thread_id = String::new();
+    let mut process = CodexProcess::spawn("/bin/sh", vec!["-c".into(), script], fresh)
+        .await
+        .unwrap();
+    let session = next_of_type(&mut process, "harness_session").await;
+    assert_eq!(session["session"], "thread-1");
+    next_of_type(&mut process, "turn_started").await;
+    let methods: Vec<Value> = logged(&log).into_iter().map(|line| line["method"].clone()).collect();
+    assert!(methods.contains(&json!("thread/start")));
+    assert!(!methods.contains(&json!("thread/resume")));
     process.shutdown().await.unwrap();
 }

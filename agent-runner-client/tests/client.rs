@@ -300,3 +300,100 @@ async fn closed_resolves_after_runner_goes_away() {
         .await
         .unwrap();
 }
+
+async fn runner_with_claude(script: &str) -> (RunnerClient, tempfile::TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fake-claude");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (client_stream, server_stream) = duplex(128 * 1024);
+    let config = RunnerConfig {
+        credential: "secret".into(),
+        heartbeat: Duration::from_millis(100),
+        harnesses: agent_runner::harness::session::HarnessPrograms {
+            claude: path.to_string_lossy().into_owned(),
+            codex: "codex-not-installed".into(),
+            opencode: "opencode-not-installed".into(),
+        },
+        ..RunnerConfig::default()
+    };
+    tokio::spawn(async move {
+        let _ = serve(server_stream, config, PtyManager::new(PtyLimits::default())).await;
+    });
+    let (client, _) = RunnerClient::connect(client_stream, "secret", client_options())
+        .await
+        .unwrap();
+    (client, dir)
+}
+
+fn claude_payload() -> serde_json::Value {
+    serde_json::json!({
+        "turn_id":"turn-1","session_id":"session-1","first_turn":true,
+        "permission_mode":"default","text":"hello"
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_stream_yields_envelopes_until_exit() {
+    let (client, _dir) = runner_with_claude(
+        r#"printf '%s\n' '{"type":"result","subtype":"success","usage":{}}'"#,
+    )
+    .await;
+    let mut stream = client
+        .harness_start("h1", "claude", claude_payload())
+        .await
+        .unwrap();
+    let mut bodies = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.recv().await {
+            let envelope = event.unwrap();
+            if envelope.get("exited").is_some() {
+                break;
+            }
+            bodies.push(envelope["body"]["type"].as_str().unwrap_or("").to_owned());
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bodies.first().map(String::as_str), Some("harness_session"));
+    assert!(bodies.iter().any(|kind| kind == "turn_completed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_start_error_is_delivered_to_stream() {
+    let (client, _dir) = runner_with_claude("true").await;
+    let mut stream = client
+        .harness_start("h1", "nonexistent", serde_json::json!({}))
+        .await
+        .unwrap();
+    let first = timeout(Duration::from_secs(5), stream.recv())
+        .await
+        .unwrap()
+        .expect("stream yields the start error");
+    assert!(matches!(first, Err(ClientError::Runner { .. })));
+    assert!(timeout(Duration::from_secs(5), stream.recv()).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_stop_ends_a_running_session() {
+    let (client, _dir) = runner_with_claude("sleep 30").await;
+    let mut stream = client
+        .harness_start("h1", "claude", claude_payload())
+        .await
+        .unwrap();
+    let first = timeout(Duration::from_secs(5), stream.recv()).await.unwrap().unwrap().unwrap();
+    assert_eq!(first["body"]["type"], "harness_session");
+    client.harness_stop("h1").await.unwrap();
+    let exited = timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.recv().await {
+            if event.unwrap().get("exited").is_some() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(exited);
+}

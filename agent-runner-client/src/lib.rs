@@ -75,6 +75,16 @@ pub enum PtyEvent {
     Exited(Option<i32>),
 }
 
+pub struct HarnessStream {
+    receiver: mpsc::Receiver<Result<Value, ClientError>>,
+}
+
+impl HarnessStream {
+    pub async fn recv(&mut self) -> Option<Result<Value, ClientError>> {
+        self.receiver.recv().await
+    }
+}
+
 pub struct PtyStream {
     receiver: mpsc::Receiver<PtyEvent>,
 }
@@ -95,6 +105,8 @@ struct Inner {
     last_frame: Mutex<Instant>,
     pending: AsyncMutex<HashMap<FrameId, oneshot::Sender<Result<RunnerBody, ClientError>>>>,
     ptys: AsyncMutex<HashMap<PtySessionId, mpsc::Sender<PtyEvent>>>,
+    harnesses: AsyncMutex<HashMap<agent_runner_protocol::HarnessSessionId, mpsc::Sender<Result<Value, ClientError>>>>,
+    harness_starts: Mutex<HashMap<FrameId, agent_runner_protocol::HarnessSessionId>>,
     issued: Mutex<IssuedIds>,
     writer: mpsc::Sender<Outbound>,
     errors: broadcast::Sender<ClientError>,
@@ -182,6 +194,8 @@ impl RunnerClient {
             last_frame: Mutex::new(Instant::now()),
             pending: AsyncMutex::new(HashMap::new()),
             ptys: AsyncMutex::new(HashMap::new()),
+            harnesses: AsyncMutex::new(HashMap::new()),
+            harness_starts: Mutex::new(HashMap::new()),
             issued: Mutex::new(IssuedIds::default()),
             writer: writer_tx,
             errors,
@@ -353,6 +367,46 @@ impl RunnerClient {
         Ok(PtyStream { receiver: rx })
     }
 
+    pub async fn harness_start(
+        &self,
+        id: impl Into<String>,
+        harness: &str,
+        payload: Value,
+    ) -> Result<HarnessStream, ClientError> {
+        self.ensure_connected()?;
+        let session_id = agent_runner_protocol::HarnessSessionId(id.into());
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        self.inner.issued.lock().unwrap().issue_harness(session_id.clone());
+        self.inner.harnesses.lock().await.insert(session_id.clone(), tx);
+        let frame_id = self.next_id();
+        self.inner.harness_starts.lock().unwrap().insert(frame_id, session_id.clone());
+        if let Err(error) = self.send(frame_id, RunnerBody::HarnessStart {
+            harness_session_id: session_id.clone(),
+            harness: harness.to_owned(),
+            payload,
+        }).await {
+            self.inner.harnesses.lock().await.remove(&session_id);
+            self.inner.harness_starts.lock().unwrap().remove(&frame_id);
+            self.inner.issued.lock().unwrap().close_harness(&session_id);
+            return Err(error);
+        }
+        Ok(HarnessStream { receiver: rx })
+    }
+
+    pub async fn harness_answer(&self, id: impl Into<String>, request_id: &str, answer: Value) -> Result<(), ClientError> {
+        self.fire_and_forget_body(RunnerBody::HarnessAnswer {
+            harness_session_id: agent_runner_protocol::HarnessSessionId(id.into()),
+            request_id: request_id.to_owned(),
+            answer,
+        }).await
+    }
+
+    pub async fn harness_stop(&self, id: impl Into<String>) -> Result<(), ClientError> {
+        self.fire_and_forget_body(RunnerBody::HarnessStop {
+            harness_session_id: agent_runner_protocol::HarnessSessionId(id.into()),
+        }).await
+    }
+
     pub async fn pty_write(
         &self,
         session_id: impl Into<String>,
@@ -456,7 +510,37 @@ async fn reader_loop<R: AsyncRead + Unpin>(
             .validate_inbound(&frame.body)
             .map_err(|error| ClientError::Protocol(Arc::new(error)))?;
 
+        if let RunnerBody::HarnessEvent { harness_session_id, envelope } = &frame.body {
+            let session_id = harness_session_id.clone();
+            let exited = envelope.get("exited").is_some();
+            let sender = inner.harnesses.lock().await.get(&session_id).cloned();
+            if let Some(sender) = sender {
+                if sender.send(Ok(envelope.clone())).await.is_err() {
+                    inner.harnesses.lock().await.remove(&session_id);
+                    inner.issued.lock().unwrap().close_harness(&session_id);
+                }
+            }
+            if let Some(reply_to) = frame.reply_to {
+                inner.harness_starts.lock().unwrap().remove(&reply_to);
+            }
+            if exited {
+                inner.harnesses.lock().await.remove(&session_id);
+                inner.issued.lock().unwrap().close_harness(&session_id);
+            }
+            continue;
+        }
+
         if let Some(reply_to) = frame.reply_to {
+            if let RunnerBody::Error { code, message } = &frame.body {
+                let session_id = inner.harness_starts.lock().unwrap().remove(&reply_to);
+                if let Some(session_id) = session_id {
+                    let sender = inner.harnesses.lock().await.remove(&session_id);
+                    inner.issued.lock().unwrap().close_harness(&session_id);
+                    if let Some(sender) = sender {
+                        let _ = sender.send(Err(ClientError::Runner { code: code.clone(), message: message.clone() })).await;
+                    }
+                }
+            }
             let pending = inner.pending.lock().await.remove(&reply_to);
             let result = match frame.body {
                 RunnerBody::Error { code, message } => Err(ClientError::Runner { code, message }),
@@ -511,6 +595,11 @@ async fn disconnect(inner: &Arc<Inner>, error: ClientError) {
         let _ = tx.send(Err(ClientError::Disconnected));
     }
     inner.ptys.lock().await.clear();
+    let mut harnesses = inner.harnesses.lock().await;
+    for (_, sender) in harnesses.drain() {
+        let _ = sender.send(Err(ClientError::Disconnected)).await;
+    }
+    inner.harness_starts.lock().unwrap().clear();
     inner.closed.notify_waiters();
     let _ = inner.errors.send(error);
 }

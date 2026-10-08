@@ -22,7 +22,8 @@ pub struct ClaudeTurn {
     pub permission_mode: String,
     pub model: Option<String>,
     pub append_system_prompt: Option<String>,
-    pub mcp_config: String,
+    pub mcp_config: Option<String>,
+    pub cwd: Option<String>,
 }
 
 pub fn claude_args(req: &ClaudeTurn) -> Vec<String> {
@@ -39,10 +40,15 @@ pub fn claude_args(req: &ClaudeTurn) -> Vec<String> {
     if let Some(prompt) = &req.append_system_prompt {
         args.extend(["--append-system-prompt".into(), prompt.clone()]);
     }
-    args.extend(["--mcp-config".into(), req.mcp_config.clone()]);
+    if let Some(config) = &req.mcp_config {
+        args.extend([
+            "--mcp-config".into(),
+            config.clone(),
+            "--permission-prompt-tool".into(),
+            "mcp__chatbot__approve".into(),
+        ]);
+    }
     args.extend([
-        "--permission-prompt-tool".into(),
-        "mcp__chatbot__approve".into(),
         "--output-format".into(),
         "stream-json".into(),
         "--input-format".into(),
@@ -357,12 +363,15 @@ impl ClaudeProcess {
         turn: ClaudeTurn,
         text: &str,
     ) -> io::Result<Self> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        let mut child = command
+            .current_dir(turn.cwd.as_deref().unwrap_or("."))
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             let written = match stdin.write_all(user_message_line(text).as_bytes()).await {

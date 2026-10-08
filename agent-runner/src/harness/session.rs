@@ -54,7 +54,8 @@ struct ClaudePayload {
     permission_mode: String,
     model: Option<String>,
     append_system_prompt: Option<String>,
-    mcp_config: String,
+    mcp_config: Option<String>,
+    cwd: Option<String>,
     text: String,
 }
 
@@ -81,7 +82,7 @@ struct OpenCodePayload {
 }
 
 enum Process {
-    Claude(ClaudeProcess),
+    Claude(ClaudeProcess, String),
     Codex(CodexProcess),
     OpenCode {
         server: Option<OpenCodeServer>,
@@ -174,22 +175,26 @@ impl HarnessSessions {
 
         let process = match harness.as_str() {
             "claude" => match serde_json::from_value::<ClaudePayload>(payload) {
-                Ok(payload) => ClaudeProcess::spawn(
-                    &programs.claude,
-                    ClaudeTurn {
-                        turn_id: payload.turn_id,
-                        session_id: payload.session_id,
-                        first_turn: payload.first_turn,
-                        permission_mode: payload.permission_mode,
-                        model: payload.model,
-                        append_system_prompt: payload.append_system_prompt,
-                        mcp_config: payload.mcp_config,
-                    },
-                    &payload.text,
-                )
-                .await
-                .map(Process::Claude)
-                .map_err(PayloadError::Spawn),
+                Ok(payload) => {
+                    let session_id = payload.session_id.clone();
+                    ClaudeProcess::spawn(
+                        &programs.claude,
+                        ClaudeTurn {
+                            turn_id: payload.turn_id,
+                            session_id: session_id.clone(),
+                            first_turn: payload.first_turn,
+                            permission_mode: payload.permission_mode,
+                            model: payload.model,
+                            append_system_prompt: payload.append_system_prompt,
+                            mcp_config: payload.mcp_config,
+                            cwd: payload.cwd,
+                        },
+                        &payload.text,
+                    )
+                    .await
+                    .map(|process| Process::Claude(process, session_id))
+                    .map_err(PayloadError::Spawn)
+                }
                 Err(err) => Err(PayloadError::Invalid(err.to_string())),
             },
             "codex" => match serde_json::from_value::<CodexPayload>(payload) {
@@ -526,8 +531,8 @@ async fn run_opencode_start(
         }
     };
     let first = super::NormalizedEvent::new(
-        json!({"type":"harness_session","opencode_session":session_id}),
-        json!({"opencode_session":session_id}),
+        json!({"type":"harness_session","session":session_id}),
+        json!({"session":session_id}),
         None,
     );
     let process = Process::OpenCode {
@@ -579,6 +584,16 @@ async fn run_session(
     sink: Sink,
     reply_to: FrameId,
 ) {
+    if let Process::Claude(_, session_id) = &process {
+        let _ = send(
+            &sink,
+            Some(reply_to),
+            RunnerBody::HarnessEvent {
+                harness_session_id: id.clone(),
+                envelope: serde_json::json!({"body":{"type":"harness_session","session":session_id},"provider_ids":{"session":session_id},"raw":null}),
+            },
+        ).await;
+    }
     loop {
         tokio::select! {
             event = recv(&mut process) => match event {
@@ -620,7 +635,7 @@ async fn run_session(
 
 async fn recv(process: &mut Process) -> Option<super::NormalizedEvent> {
     match process {
-        Process::Claude(process) => process.recv().await,
+        Process::Claude(process, _) => process.recv().await,
         Process::Codex(process) => process.recv().await,
         Process::OpenCode { session, .. } => session.recv().await,
     }
@@ -628,7 +643,7 @@ async fn recv(process: &mut Process) -> Option<super::NormalizedEvent> {
 
 async fn interrupt(process: &mut Process) {
     match process {
-        Process::Claude(process) => {
+        Process::Claude(process, _) => {
             let _ = process.interrupt().await;
         }
         Process::Codex(process) => {
@@ -642,7 +657,7 @@ async fn interrupt(process: &mut Process) {
 
 async fn shutdown(process: &mut Process) {
     match process {
-        Process::Claude(process) => {
+        Process::Claude(process, _) => {
             let _ = process.shutdown().await;
         }
         Process::Codex(process) => {
@@ -661,7 +676,7 @@ async fn shutdown(process: &mut Process) {
 
 async fn wait(process: &mut Process) -> Option<i32> {
     match process {
-        Process::Claude(process) => process.wait().await.ok().flatten(),
+        Process::Claude(process, _) => process.wait().await.ok().flatten(),
         Process::Codex(process) => process.wait().await.ok().flatten(),
         Process::OpenCode {
             server: Some(server),

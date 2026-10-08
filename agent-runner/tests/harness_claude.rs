@@ -93,7 +93,8 @@ fn request() -> ClaudeTurn {
         permission_mode: "default".into(),
         model: Some("claude-sonnet-4-6".into()),
         append_system_prompt: None,
-        mcp_config: "/tmp/mcp.json".into(),
+        mcp_config: Some("/tmp/mcp.json".into()),
+        cwd: None,
     }
 }
 
@@ -113,6 +114,18 @@ fn argv_and_user_line_use_stream_json_shapes() {
             [0]["text"],
         "hello"
     );
+}
+
+#[test]
+fn mcp_config_controls_permission_prompt_tool() {
+    let with = claude_args(&request());
+    assert!(with.windows(2).any(|pair| pair == ["--mcp-config", "/tmp/mcp.json"]));
+    assert!(with.iter().any(|arg| arg == "--permission-prompt-tool"));
+    let mut bare = request();
+    bare.mcp_config = None;
+    let without = claude_args(&bare);
+    assert!(!without.iter().any(|arg| arg == "--mcp-config"));
+    assert!(!without.iter().any(|arg| arg == "--permission-prompt-tool"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -42,6 +42,10 @@ pub fn thread_start_request(turn: &CodexTurn) -> Value {
     json!({"id":2,"method":"thread/start","params":params})
 }
 
+pub fn thread_resume_request(turn: &CodexTurn) -> Value {
+    json!({"id":2,"method":"thread/resume","params":{"threadId":turn.thread_id}})
+}
+
 pub fn turn_start_request(turn: &CodexTurn, thread_id: &str) -> Value {
     let mut params =
         json!({"threadId":thread_id,"input":[{"type":"text","text":turn.text,"textElements":[]} ]});
@@ -399,16 +403,27 @@ async fn run_protocol(
             if !initialized && value.get("id") == Some(&json!(1)) && value.get("result").is_some() {
                 initialized = true;
                 let _ = write_message(&mut input, &initialized_notification()).await;
-                let _ = write_message(&mut input, &thread_start_request(&turn)).await;
+                let request = if turn.thread_id.is_empty() {
+                    thread_start_request(&turn)
+                } else {
+                    thread_resume_request(&turn)
+                };
+                let _ = write_message(&mut input, &request).await;
                 continue;
             }
             if value.get("id") == Some(&json!(2)) && value.get("result").is_some() {
                 thread_id = value
                     .pointer("/result/thread/id")
                     .and_then(Value::as_str)
+                    .or_else(|| (!turn.thread_id.is_empty()).then_some(turn.thread_id.as_str()))
                     .unwrap_or("")
                     .to_owned();
                 if !thread_id.is_empty() {
+                    let _ = tx.send(NormalizedEvent::new(
+                        json!({"type":"harness_session","session":thread_id}),
+                        json!({"session":thread_id}),
+                        Some(value.clone()),
+                    )).await;
                     let _ = write_message(&mut input, &turn_start_request(&turn, &thread_id)).await;
                 }
                 continue;
