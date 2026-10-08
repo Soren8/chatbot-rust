@@ -1,4 +1,5 @@
-use agent_runner::tools::files::{grep_files, list_dir, read_file};
+use agent_runner::tools::files::{grep_files, list_dir, read_file, view_image};
+use base64::Engine;
 use serde_json::json;
 use std::fs;
 use tempfile::tempdir;
@@ -52,6 +53,53 @@ async fn grep_finds_matches() {
         "{}",
         result.model
     );
+}
+
+#[tokio::test]
+async fn view_image_returns_png_data() {
+    let dir = tempdir().unwrap();
+    let bytes = b"\x89PNG\r\n\x1a\nimage bytes";
+    fs::write(dir.path().join("pixel.png"), bytes).unwrap();
+
+    let result = view_image(json!({"path":"pixel.png"}), dir.path(), dir.path()).await;
+
+    assert!(result.success, "{}", result.model);
+    assert_eq!(result.item["mime"], "image/png");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(result.item["data"].as_str().unwrap())
+            .unwrap(),
+        bytes
+    );
+    assert_eq!(result.model, format!("image pixel.png (image/png, {} bytes)", bytes.len()));
+}
+
+#[tokio::test]
+async fn view_image_rejects_text_files() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("text.txt"), "not an image").unwrap();
+    let result = view_image(json!({"path":"text.txt"}), dir.path(), dir.path()).await;
+    assert!(!result.success);
+    assert!(result.model.contains("not a supported image (png, jpeg, gif, webp)"));
+}
+
+#[tokio::test]
+async fn view_image_rejects_oversized_files() {
+    let dir = tempdir().unwrap();
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(700 * 1024 + 1, 0);
+    fs::write(dir.path().join("large.png"), bytes).unwrap();
+    let result = view_image(json!({"path":"large.png"}), dir.path(), dir.path()).await;
+    assert!(!result.success);
+    assert!(result.model.contains("700"));
+}
+
+#[tokio::test]
+async fn view_image_rejects_paths_outside_workspace() {
+    let dir = tempdir().unwrap();
+    let result = view_image(json!({"path":"../outside.png"}), dir.path(), dir.path()).await;
+    assert!(!result.success);
+    assert!(result.model.contains("path outside workspace"));
 }
 
 #[tokio::test]

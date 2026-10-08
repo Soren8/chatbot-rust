@@ -1,8 +1,64 @@
 use super::ToolOutcome;
-use serde_json::Value;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+pub async fn view_image(input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
+    const MAX_IMAGE_BYTES: usize = 700 * 1024;
+
+    let parsed = match object_args(&input, &["path", "detail"]) {
+        Ok(v) => v,
+        Err(e) => return ToolOutcome::new(e, false),
+    };
+    let Some(path_value) = parsed.get("path").and_then(Value::as_str) else {
+        return ToolOutcome::new("path is required and must be a string", false);
+    };
+    let detail = match parsed.get("detail") {
+        None => None,
+        Some(Value::String(detail)) if matches!(detail.as_str(), "high" | "original") => {
+            Some(detail.clone())
+        }
+        Some(_) => return ToolOutcome::new("detail must be high or original", false),
+    };
+    let path = match resolve(path_value, default_cwd, root) {
+        Ok(p) => p,
+        Err(e) => return ToolOutcome::new(e, false),
+    };
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(e) => return ToolOutcome::new(format!("read failed: {e}"), false),
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return ToolOutcome::new(
+            format!("image is {} bytes; limit is {} bytes (700 KiB)", bytes.len(), MAX_IMAGE_BYTES),
+            false,
+        );
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        return ToolOutcome::new("not a supported image (png, jpeg, gif, webp)", false);
+    };
+    ToolOutcome {
+        model: format!("image {path_value} ({mime}, {} bytes)", bytes.len()),
+        success: true,
+        item: json!({
+            "path": path_value,
+            "mime": mime,
+            "data": STANDARD.encode(bytes),
+            "detail": detail,
+        }),
+    }
+}
 
 pub async fn read_file(input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
     let parsed = match object_args(&input, &["path", "offset", "limit"]) {

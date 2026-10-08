@@ -6,7 +6,7 @@ use agent_runner_client::{ThreadId as RunnerThreadId, TurnId as RunnerTurnId};
 use chatbot_agent::{
     approval::ApprovalGate,
     exec_policy::{exec_approval, parse_command, AskForApproval, Commands, ExecApproval, Policy},
-    model::{ContentItem, ResponseItem, Role, ToolOutputPayload, ToolSpec},
+    model::{ContentItem, ImageRef, ResponseItem, Role, ToolOutputPayload, ToolSpec},
     registry::ToolHandler,
     requests::ApprovalBroker,
     sink::EventSink,
@@ -22,12 +22,13 @@ use chatbot_core::{
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-const TOOL_NAMES: [&str; 6] = [
+const TOOL_NAMES: [&str; 7] = [
     "exec_command",
     "write_stdin",
     "read_file",
     "list_dir",
     "grep_files",
+    "view_image",
     "apply_patch",
 ];
 
@@ -444,6 +445,10 @@ impl ToolHandler for RunnerTool {
                 "Search files in the workspace",
                 json!({"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"limit":{"type":"integer"}},"additionalProperties":false}),
             ),
+            "view_image" => (
+                "View an image file from the workspace",
+                json!({"type":"object","required":["path"],"properties":{"path":{"type":"string"},"detail":{"type":"string","enum":["high","original"]}},"additionalProperties":false}),
+            ),
             _ => (
                 "Apply a patch to workspace files",
                 json!({"type":"object","required":["input"],"properties":{"input":{"type":"string"}},"additionalProperties":false}),
@@ -458,7 +463,7 @@ impl ToolHandler for RunnerTool {
     }
 
     fn parallel_safe(&self) -> bool {
-        matches!(self.name, "read_file" | "list_dir" | "grep_files")
+        matches!(self.name, "read_file" | "list_dir" | "grep_files" | "view_image")
     }
 
     fn handle(
@@ -577,7 +582,7 @@ impl ToolHandler for RunnerTool {
                     })
                     .unwrap_or((None, None));
                 let item = command_item(
-                    item_id,
+                    item_id.clone(),
                     command,
                     working_dir,
                     status,
@@ -591,7 +596,7 @@ impl ToolHandler for RunnerTool {
                     .await;
             } else if name == "apply_patch" {
                 let item = ThreadItem::FileChange {
-                    id: item_id,
+                    id: item_id.clone(),
                     changes: output
                         .as_ref()
                         .filter(|_| success)
@@ -606,6 +611,34 @@ impl ToolHandler for RunnerTool {
                 let _ = sink
                     .emit(call.turn_id, vec![EventBody::ItemCompleted { item }])
                     .await;
+            }
+            if name == "view_image" && success {
+                let output = output.as_ref().expect("successful tool has output");
+                let mime = output.item["mime"].as_str().unwrap_or_default();
+                let data = output.item["data"].as_str().unwrap_or_default();
+                let detail = output.item["detail"].as_str().map(str::to_owned);
+                let path = output.item["path"].as_str().unwrap_or_default().to_owned();
+                let _ = sink
+                    .emit(
+                        call.turn_id,
+                        vec![EventBody::ItemCompleted {
+                            item: ThreadItem::ImageView {
+                                id: item_id,
+                                path,
+                            },
+                        }],
+                    )
+                    .await;
+                return ToolResult {
+                    output: ToolOutputPayload::Items(vec![
+                        ContentItem::InputText(text.clone()),
+                        ContentItem::InputImage(ImageRef {
+                            url: format!("data:{mime};base64,{data}"),
+                            detail,
+                        }),
+                    ]),
+                    success,
+                };
             }
             ToolResult {
                 output: ToolOutputPayload::Text(text),

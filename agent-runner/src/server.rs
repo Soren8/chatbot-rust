@@ -252,6 +252,7 @@ async fn handle_frame(
                             },
                             "write_stdin" => sessions.write_stdin(input, &root, &root).await,
                             "read_file" => tools::files::read_file(input, &root, &root).await,
+                            "view_image" => tools::files::view_image(input, &root, &root).await,
                             "list_dir" => tools::files::list_dir(input, &root, &root).await,
                             "grep_files" => tools::files::grep_files(input, &root, &root).await,
                             "apply_patch" => tools::patch::apply_patch(input, &root, &env.sandbox_profile).await,

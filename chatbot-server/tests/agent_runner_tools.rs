@@ -401,6 +401,42 @@ fn commands(events: &[Arc<ThreadEvent>]) -> Vec<(String, ItemStatus, String)> {
 }
 
 #[tokio::test]
+async fn view_image_returns_the_image_to_the_model() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("view_image", json!({"path":"pixel.png"})),
+        message("seen"),
+    ])
+    .await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(&workspace).unwrap();
+    let bytes = b"\x89PNG\r\n\x1a\nimage bytes";
+    std::fs::write(workspace.join("pixel.png"), bytes).unwrap();
+
+    setup.start(&alice, &path, "look at this").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |kind| {
+        panic!("unexpected approval: {kind:?}")
+    })
+    .await;
+
+    assert!(seen.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCompleted {
+            item: ThreadItem::ImageView { path, .. }
+        } if path == "pixel.png"
+    )));
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(tool_outputs(&requests[1])
+        .iter()
+        .any(|output| output == &format!("image pixel.png (image/png, {} bytes)\n[image omitted]", bytes.len())));
+}
+
+#[tokio::test]
 async fn native_turns_run_workspace_tools_through_the_runner() {
     let _guard = serial();
     let (port, requests) = model_server(vec![
