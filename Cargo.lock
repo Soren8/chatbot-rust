@@ -336,6 +336,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chatbot-agent"
+version = "0.1.0"
+dependencies = [
+ "chatbot-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "chatbot-core"
 version = "0.1.0"
 dependencies = [
