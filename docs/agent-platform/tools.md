@@ -203,6 +203,11 @@ the approval policy can ask (not `Never`).
 Same output format. Empty `chars` waits at least 5 s for new output (Codex
 empty-poll floor) so the model cannot busy-loop.
 
+With `tty: true`, `exec_command` allocates an 80×24 PTY and combines terminal
+output in the bounded output buffer. `write_stdin` forwards `chars` as raw PTY
+input, including control bytes such as Ctrl-C; PTY sessions remain available for
+polling and input until they exit or are reaped.
+
 ### 3.3 `apply_patch`
 
 Freeform tool with the Lark grammar in §5.1, or the function form

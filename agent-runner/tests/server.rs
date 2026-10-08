@@ -1,12 +1,15 @@
 use std::time::Duration;
 
 use agent_runner::server::{serve, RunnerConfig};
+use agent_runner::sandbox::SandboxMode;
 use agent_runner::{PtyLimits, PtyManager};
 use agent_runner_protocol::{
-    encode_frame, FrameDecoder, FrameId, PtySessionId, RunnerBody, RunnerFrame, PROTOCOL_VERSION,
+    encode_frame, CallId, EnvironmentSpec, FrameDecoder, FrameId, PtySessionId, RunnerBody,
+    RunnerFrame, ThreadId, TurnId, PROTOCOL_VERSION,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use serde_json::{json, Value};
 use tokio::io::{duplex, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -56,6 +59,7 @@ async fn connect(
         credential: credential.to_owned(),
         shell: "/bin/sh".to_owned(),
         heartbeat: Duration::from_millis(100),
+        sandbox: SandboxMode::Disabled,
         ..RunnerConfig::default()
     };
     let task = tokio::spawn(serve(server, config, ptys));
@@ -204,6 +208,101 @@ async fn unknown_pty_session_returns_error() {
     .await;
     let response = recv_frame(&mut client, &mut decoder).await;
     assert!(matches!(response.body, RunnerBody::Error { ref code, .. } if code == "pty_not_found"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tty_exec_session_survives_tool_cancellation() {
+    let (mut client, task) = connect("secret").await;
+    let mut decoder = FrameDecoder::default();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    let request_id = FrameId(2);
+    send_frame(
+        &mut client,
+        &frame(
+            request_id.0,
+            RunnerBody::ToolCall {
+                thread_id: ThreadId("thread-a".to_owned()),
+                turn_id: TurnId("turn".to_owned()),
+                call_id: CallId("tty-call".to_owned()),
+                tool: "exec_command".to_owned(),
+                input: json!({
+                    "cmd":"read -r l; echo got:$l",
+                    "tty":true,
+                    "login":false,
+                    "yield_time_ms":1500
+                }),
+                env: EnvironmentSpec {
+                    cwd: cwd.clone(),
+                    sandbox_profile: "workspace_write".into(),
+                    network_policy: Value::Null,
+                    env: Default::default(),
+                    granted_overrides: Value::Null,
+                },
+                deadline: Value::Null,
+            },
+        ),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send_frame(
+        &mut client,
+        &frame(
+            3,
+            RunnerBody::ToolCancel {
+                call_id: CallId("tty-call".to_owned()),
+            },
+        ),
+    )
+    .await;
+
+    let RunnerBody::ToolResult { output, .. } = recv_reply(&mut client, &mut decoder, request_id.0).await else {
+        panic!("expected exec_command result");
+    };
+    assert!(output.success, "{:?}", output.model);
+    let model = output.model.as_str().unwrap();
+    assert!(model.contains("Process running with session ID "), "{model}");
+    let start = model.find("Process running with session ID ").unwrap()
+        + "Process running with session ID ".len();
+    let session_id = model[start..].split_whitespace().next().unwrap().parse::<u64>().unwrap();
+
+    send_frame(
+        &mut client,
+        &frame(
+            4,
+            RunnerBody::ToolCall {
+                thread_id: ThreadId("thread-a".to_owned()),
+                turn_id: TurnId("turn".to_owned()),
+                call_id: CallId("tty-stdin".to_owned()),
+                tool: "write_stdin".to_owned(),
+                input: json!({
+                    "session_id":session_id,
+                    "chars":"x\n",
+                    "yield_time_ms":2000
+                }),
+                env: EnvironmentSpec {
+                    cwd,
+                    sandbox_profile: "workspace_write".into(),
+                    network_policy: Value::Null,
+                    env: Default::default(),
+                    granted_overrides: Value::Null,
+                },
+                deadline: Value::Null,
+            },
+        ),
+    )
+    .await;
+    let RunnerBody::ToolResult { output, .. } = recv_reply(&mut client, &mut decoder, 4).await else {
+        panic!("expected write_stdin result");
+    };
+    assert!(output.model.as_str().unwrap().contains("got:x"), "{:?}", output.model);
+    drop(client);
+    assert!(timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_ok());
 }
 
 #[tokio::test(flavor = "current_thread")]

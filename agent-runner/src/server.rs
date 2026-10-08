@@ -225,6 +225,8 @@ async fn handle_frame(
                     .or_insert_with(|| Arc::new(ExecSessions::new()))
                     .clone()
             };
+            let preserve_session = tool == "exec_command"
+                && input.get("tty").and_then(Value::as_bool).unwrap_or(false);
             let (cancel_tx, mut cancel_rx) = watch::channel(false);
             tool_calls.cancellations.lock().await.insert(call_id.0.clone(), cancel_tx);
             let tool_calls_cancel = tool_calls.cancellations.clone();
@@ -232,33 +234,38 @@ async fn handle_frame(
             let reply_id = frame.id;
             tokio::spawn(async move {
                 let root = PathBuf::from(env.cwd);
-                let outcome = tokio::select! {
-                    _ = cancel_rx.changed() => ToolOutcome::new("cancelled", false),
-                    outcome = async {
-                        match tool.as_str() {
-                            "exec_command" => {
-                                let profile = match SandboxProfile::parse(&env.sandbox_profile) {
-                                    Ok(profile) => profile,
-                                    Err(error) => return ToolOutcome::new(format!("sandbox_unavailable: {error}"), false),
-                                };
-                                let network = match NetworkMode::parse(&env.network_policy) {
-                                    Ok(network) => network,
-                                    Err(error) => return ToolOutcome::new(format!("sandbox_unavailable: {error}"), false),
-                                };
-                                let policy = ShellEnvironmentPolicy { set: env.env.clone(), ..ShellEnvironmentPolicy::default() };
-                                let shell_env = sandbox::build_env(&policy, std::env::vars(), &env.sandbox_profile, &thread);
-                                let context = ExecContext { sandbox: sandbox_mode.clone(), profile, network, env: shell_env, hidden: hidden_paths.clone(), probe_error: sandbox_error.clone() };
-                                sessions.exec_command_with_context(input, &root, &root, &context).await
-                            },
-                            "write_stdin" => sessions.write_stdin(input, &root, &root).await,
-                            "read_file" => tools::files::read_file(input, &root, &root).await,
-                            "view_image" => tools::files::view_image(input, &root, &root).await,
-                            "list_dir" => tools::files::list_dir(input, &root, &root).await,
-                            "grep_files" => tools::files::grep_files(input, &root, &root).await,
-                            "apply_patch" => tools::patch::apply_patch(input, &root, &env.sandbox_profile).await,
-                            _ => ToolOutcome::new(format!("unknown tool {tool}"), false),
-                        }
-                    } => outcome,
+                let execution = async {
+                    match tool.as_str() {
+                        "exec_command" => {
+                            let profile = match SandboxProfile::parse(&env.sandbox_profile) {
+                                Ok(profile) => profile,
+                                Err(error) => return ToolOutcome::new(format!("sandbox_unavailable: {error}"), false),
+                            };
+                            let network = match NetworkMode::parse(&env.network_policy) {
+                                Ok(network) => network,
+                                Err(error) => return ToolOutcome::new(format!("sandbox_unavailable: {error}"), false),
+                            };
+                            let policy = ShellEnvironmentPolicy { set: env.env.clone(), ..ShellEnvironmentPolicy::default() };
+                            let shell_env = sandbox::build_env(&policy, std::env::vars(), &env.sandbox_profile, &thread);
+                            let context = ExecContext { sandbox: sandbox_mode.clone(), profile, network, env: shell_env, hidden: hidden_paths.clone(), probe_error: sandbox_error.clone() };
+                            sessions.exec_command_with_context(input, &root, &root, &context).await
+                        },
+                        "write_stdin" => sessions.write_stdin(input, &root, &root).await,
+                        "read_file" => tools::files::read_file(input, &root, &root).await,
+                        "view_image" => tools::files::view_image(input, &root, &root).await,
+                        "list_dir" => tools::files::list_dir(input, &root, &root).await,
+                        "grep_files" => tools::files::grep_files(input, &root, &root).await,
+                        "apply_patch" => tools::patch::apply_patch(input, &root, &env.sandbox_profile).await,
+                        _ => ToolOutcome::new(format!("unknown tool {tool}"), false),
+                    }
+                };
+                let outcome = if preserve_session {
+                    execution.await
+                } else {
+                    tokio::select! {
+                        _ = cancel_rx.changed() => ToolOutcome::new("cancelled", false),
+                        outcome = execution => outcome,
+                    }
                 };
                 tool_calls_cancel.lock().await.remove(&call_id.0);
                 let output = agent_runner_protocol::ToolOutput {

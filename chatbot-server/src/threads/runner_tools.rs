@@ -566,6 +566,7 @@ impl ToolHandler for RunnerTool {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let tty = input.get("tty").and_then(Value::as_bool).unwrap_or(false);
             let working_dir = input
                 .get("workdir")
                 .and_then(Value::as_str)
@@ -583,6 +584,7 @@ impl ToolHandler for RunnerTool {
                     None,
                     None,
                     workspace.profile.sandbox(),
+                    tty,
                 );
                 if let Err(error) = sink
                     .emit(call.turn_id, vec![EventBody::ItemStarted { item }])
@@ -666,6 +668,7 @@ impl ToolHandler for RunnerTool {
                     exit_code,
                     duration_ms.or_else(|| Some(started.elapsed().as_millis() as u64)),
                     workspace.profile.sandbox(),
+                    tty,
                 );
                 let _ = sink
                     .emit(call.turn_id, vec![EventBody::ItemCompleted { item }])
@@ -733,6 +736,7 @@ fn command_item(
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
     sandbox: &str,
+    tty: bool,
 ) -> ThreadItem {
     ThreadItem::CommandExecution {
         id,
@@ -740,7 +744,7 @@ fn command_item(
         cwd,
         source: CommandSource::Agent,
         session_id: None,
-        tty: false,
+        tty,
         status,
         output: OutputRef::Inline { text: output },
         exit_code,

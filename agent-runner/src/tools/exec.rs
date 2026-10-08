@@ -2,11 +2,13 @@ use super::ToolOutcome;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::{Duration, timeout};
@@ -25,9 +27,22 @@ pub struct ExecContext {
 const MAX_SESSIONS: usize = 64;
 const BUFFER_LIMIT: usize = 1024 * 1024;
 
+enum Process {
+    Pipe {
+        child: Child,
+        stdin: tokio::process::ChildStdin,
+    },
+    Pty {
+        writer: Box<dyn Write + Send>,
+        _master: Box<dyn MasterPty + Send>,
+        killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+        status: tokio::sync::oneshot::Receiver<Result<i32, String>>,
+        reader: Option<std::thread::JoinHandle<()>>,
+    },
+}
+
 struct Session {
-    child: Child,
-    stdin: tokio::process::ChildStdin,
+    process: Process,
     output: Arc<Mutex<VecDeque<u8>>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
     last_used: Instant,
@@ -87,9 +102,6 @@ impl ExecSessions {
             Ok(value) => value,
             Err(error) => return ToolOutcome::new(error, false),
         };
-        if parsed.tty {
-            return ToolOutcome::new("tty not supported yet", false);
-        }
         let cwd_input = parsed
             .workdir
             .as_deref()
@@ -108,17 +120,122 @@ impl ExecSessions {
             SandboxMode::Bwrap { program } if *profile != SandboxProfile::DangerFullAccess => {
                 let roots = if *profile == SandboxProfile::WorkspaceWrite { vec![cwd.clone()] } else { Vec::new() };
                 let mut args = sandbox::bwrap_args(*profile, *network, &cwd, &roots, hidden);
-                args.extend(["--".into(), "bash".into(), if parsed.login { "-lc".into() } else { "-c".into() }, parsed.cmd.into()]);
+                args.extend(["--".into(), "bash".into(), if parsed.login { "-lc".into() } else { "-c".into() }, parsed.cmd.clone().into()]);
                 (program.as_os_str().into(), args)
             }
             _ => (
                 "bash".into(),
                 vec![
                     if parsed.login { "-lc".into() } else { "-c".into() },
-                    parsed.cmd.into(),
+                    parsed.cmd.clone().into(),
                 ],
             ),
         };
+        if parsed.tty {
+            let pty_system = native_pty_system();
+            let pair = match pty_system.openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            }) {
+                Ok(pair) => pair,
+                Err(error) => return ToolOutcome::new(format!("failed to open PTY: {error}"), false),
+            };
+            let mut command = CommandBuilder::new(program.to_string_lossy().as_ref());
+            command.args(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
+            command.cwd(cwd.to_string_lossy().as_ref());
+            command.env_clear();
+            for (key, value) in env.iter() {
+                command.env(key, value);
+            }
+            command.env("TERM", "xterm-256color");
+            let child = match pair.slave.spawn_command(command) {
+                Ok(child) => child,
+                Err(error) => return ToolOutcome::new(format!("failed to spawn command: {error}"), false),
+            };
+            drop(pair.slave);
+            let master = pair.master;
+            let reader = match master.try_clone_reader() {
+                Ok(reader) => reader,
+                Err(error) => return ToolOutcome::new(format!("failed to open PTY reader: {error}"), false),
+            };
+            let writer = match master.take_writer() {
+                Ok(writer) => writer,
+                Err(error) => return ToolOutcome::new(format!("failed to open PTY writer: {error}"), false),
+            };
+            let output = Arc::new(Mutex::new(VecDeque::new()));
+            let reader_output = Arc::clone(&output);
+            let reader = std::thread::spawn(move || {
+                let mut reader = reader;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let mut out = reader_output.lock().unwrap();
+                            out.extend(&buffer[..count]);
+                            while out.len() > BUFFER_LIMIT {
+                                out.pop_front();
+                            }
+                        }
+                    }
+                }
+            });
+            let killer = child.clone_killer();
+            let (status_tx, status) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let mut child = child;
+                let result = child.wait().map(|status| status.exit_code() as i32).map_err(|error| error.to_string());
+                let _ = status_tx.send(result);
+            });
+            let mut process = Process::Pty {
+                writer,
+                _master: master,
+                killer,
+                status,
+                reader: Some(reader),
+            };
+            let started = Instant::now();
+            let status_result = match &mut process {
+                Process::Pty { status, .. } => timeout(Duration::from_millis(parsed.yield_ms), status).await,
+                _ => unreachable!(),
+            };
+            match status_result {
+                Ok(Ok(Ok(code))) => {
+                    if let Process::Pty { reader, .. } = &mut process {
+                        if let Some(reader) = reader.take() {
+                            let _ = reader.join();
+                        }
+                    }
+                    let text = drain(&output);
+                    return format_output(text, started.elapsed(), format!("Process exited with code {code}"), parsed.max_tokens, code == 0);
+                }
+                Ok(Ok(Err(error))) => return ToolOutcome::new(format!("failed waiting for command: {error}"), false),
+                Ok(Err(_)) => return ToolOutcome::new("failed waiting for command", false),
+                Err(_) => {
+                    let mut state = self.state.lock().await;
+                    if state.sessions.len() >= MAX_SESSIONS {
+                        let evictable = state.sessions.iter().min_by_key(|(_, session)| session.last_used).map(|(id, _)| *id);
+                        if let Some(id) = evictable {
+                            if let Some(mut old) = state.sessions.remove(&id) {
+                                terminate(&mut old.process).await;
+                            }
+                        }
+                    }
+                    let id = state.next_id;
+                    state.next_id = state.next_id.wrapping_add(1).max(1);
+                    state.sessions.insert(id, Session {
+                        process,
+                        output: Arc::clone(&output),
+                        readers: Vec::new(),
+                        last_used: Instant::now(),
+                        started,
+                    });
+                    return format_output(drain(&output), started.elapsed(), format!("Process running with session ID {id}"), parsed.max_tokens, true);
+                }
+            }
+        }
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
@@ -175,7 +292,7 @@ impl ExecSessions {
                         .map(|(id, _)| *id);
                     if let Some(id) = evictable {
                         if let Some(mut old) = state.sessions.remove(&id) {
-                            terminate(&mut old.child).await;
+                            terminate(&mut old.process).await;
                         }
                     }
                 }
@@ -184,8 +301,7 @@ impl ExecSessions {
                 state.sessions.insert(
                     id,
                     Session {
-                        child,
-                        stdin,
+                        process: Process::Pipe { child, stdin },
                         output: Arc::clone(&output),
                         readers,
                         last_used: Instant::now(),
@@ -221,7 +337,11 @@ impl ExecSessions {
         };
         session.last_used = Instant::now();
         if !parsed.chars.is_empty() {
-            if let Err(error) = session.stdin.write_all(parsed.chars.as_bytes()).await {
+            let write_result = match &mut session.process {
+                Process::Pipe { stdin, .. } => stdin.write_all(parsed.chars.as_bytes()).await.map_err(|error| error.to_string()),
+                Process::Pty { writer, .. } => writer.write_all(parsed.chars.as_bytes()).map_err(|error| error.to_string()),
+            };
+            if let Err(error) = write_result {
                 return ToolOutcome::new(format!("stdin write failed: {error}"), false);
             }
         }
@@ -230,22 +350,41 @@ impl ExecSessions {
         } else {
             parsed.yield_ms
         };
-        let status = timeout(Duration::from_millis(wait), session.child.wait()).await;
+        let status = match &mut session.process {
+            Process::Pipe { child, .. } => {
+                match timeout(Duration::from_millis(wait), child.wait()).await {
+                    Ok(Ok(status)) => Some(Ok((status.code().unwrap_or(1), status.success()))),
+                    Ok(Err(error)) => Some(Err(error.to_string())),
+                    Err(_) => None,
+                }
+            }
+            Process::Pty { status, .. } => {
+                match timeout(Duration::from_millis(wait), status).await {
+                    Ok(Ok(Ok(code))) => Some(Ok((code, code == 0))),
+                    Ok(Ok(Err(error))) => Some(Err(error)),
+                    Ok(Err(_)) => Some(Err("process status channel closed".into())),
+                    Err(_) => None,
+                }
+            }
+        };
         let (text, elapsed, message, success, remove) = match status {
-            Ok(Ok(code)) => {
+            Some(Ok((code, success))) => {
                 finish_readers(&mut session.readers).await;
+                if let Process::Pty { reader, .. } = &mut session.process {
+                    if let Some(reader) = reader.take() {
+                        let _ = reader.join();
+                    }
+                }
                 (
                     drain(&session.output),
                     session.started.elapsed(),
-                    format!("Process exited with code {}", code.code().unwrap_or(1)),
-                    code.success(),
+                    format!("Process exited with code {code}"),
+                    success,
                     true,
                 )
             }
-            Ok(Err(error)) => {
-                return ToolOutcome::new(format!("failed waiting for command: {error}"), false);
-            }
-            Err(_) => (
+            Some(Err(error)) => return ToolOutcome::new(format!("failed waiting for command: {error}"), false),
+            None => (
                 drain(&session.output),
                 session.started.elapsed(),
                 format!("Process running with session ID {}", parsed.id),
@@ -262,7 +401,7 @@ impl ExecSessions {
     pub async fn kill_all(&self) {
         let mut state = self.state.lock().await;
         for session in state.sessions.values_mut() {
-            terminate(&mut session.child).await;
+            terminate(&mut session.process).await;
         }
         state.sessions.clear();
     }
@@ -460,30 +599,37 @@ async fn reap_idle_locked(state: &mut State, idle: Duration) {
         .collect();
     for id in expired {
         if let Some(mut session) = state.sessions.remove(&id) {
-            terminate(&mut session.child).await;
+            terminate(&mut session.process).await;
         }
     }
 }
 
-async fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &format!("-{pid}")])
-                .status();
-        }
-    }
-    let _ = timeout(Duration::from_secs(2), child.wait()).await;
-    if child.try_wait().ok().flatten().is_none() {
-        #[cfg(unix)]
-        {
-            if let Some(pid) = child.id() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &format!("-{pid}")])
-                    .status();
+async fn terminate(process: &mut Process) {
+    match process {
+        Process::Pipe { child, .. } => {
+            #[cfg(unix)]
+            {
+                if let Some(pid) = child.id() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &format!("-{pid}")])
+                        .status();
+                }
+            }
+            let _ = timeout(Duration::from_secs(2), child.wait()).await;
+            if child.try_wait().ok().flatten().is_none() {
+                #[cfg(unix)]
+                {
+                    if let Some(pid) = child.id() {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-KILL", &format!("-{pid}")])
+                            .status();
+                    }
+                }
+                let _ = child.wait().await;
             }
         }
-        let _ = child.wait().await;
+        Process::Pty { killer, .. } => {
+            let _ = killer.kill();
+        }
     }
 }

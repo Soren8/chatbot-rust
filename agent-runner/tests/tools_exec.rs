@@ -233,6 +233,85 @@ async fn unknown_arguments_are_rejected() {
 }
 
 #[tokio::test]
+async fn tty_exec_reports_a_terminal() {
+    let dir = tempdir().unwrap();
+    let result = ExecSessions::new()
+        .exec_command(
+            json!({"cmd":"test -t 1 && echo is-tty", "tty":true, "login":false}),
+            dir.path(),
+            dir.path(),
+        )
+        .await;
+    assert!(result.success, "{}", result.model);
+    assert!(result.model.contains("is-tty"), "{}", result.model);
+}
+
+#[tokio::test]
+async fn tty_sessions_accept_interactive_input() {
+    let dir = tempdir().unwrap();
+    let sessions = ExecSessions::new();
+    let first = sessions
+        .exec_command(
+            json!({"cmd":"read -r line; echo got:$line", "tty":true, "login":false, "yield_time_ms":500}),
+            dir.path(),
+            dir.path(),
+        )
+        .await;
+    assert!(first.model.contains("Process running with session ID"), "{}", first.model);
+    let id: u64 = first
+        .model
+        .split("Process running with session ID ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let result = sessions
+        .write_stdin(
+            json!({"session_id":id, "chars":"hello\n", "yield_time_ms":2000}),
+            dir.path(),
+            dir.path(),
+        )
+        .await;
+    assert!(result.model.contains("got:hello"), "{}", result.model);
+    assert!(result.model.contains("Process exited with code 0"), "{}", result.model);
+}
+
+#[tokio::test]
+async fn tty_sessions_can_be_interrupted() {
+    let dir = tempdir().unwrap();
+    let sessions = ExecSessions::new();
+    let first = sessions
+        .exec_command(
+            json!({"cmd":"sleep 30", "tty":true, "login":false, "yield_time_ms":300}),
+            dir.path(),
+            dir.path(),
+        )
+        .await;
+    assert!(first.model.contains("Process running with session ID"), "{}", first.model);
+    let id: u64 = first
+        .model
+        .split("Process running with session ID ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let result = sessions
+        .write_stdin(
+            json!({"session_id":id, "chars":"\u{3}", "yield_time_ms":2000}),
+            dir.path(),
+            dir.path(),
+        )
+        .await;
+    assert!(result.model.contains("Process exited with code") || !result.model.contains("Process running with session ID"), "{}", result.model);
+}
+
+#[tokio::test]
 async fn process_output_is_bounded() {
     let dir = tempdir().unwrap();
     let sessions = ExecSessions::new();
