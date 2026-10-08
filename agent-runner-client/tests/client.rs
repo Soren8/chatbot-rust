@@ -1,0 +1,301 @@
+use std::path::Path;
+use std::time::Duration;
+
+use agent_runner::server::{RunnerConfig, serve};
+use agent_runner::{PtyLimits, PtyManager};
+use agent_runner_client::{ClientError, ClientOptions, PtyEvent, RunnerClient};
+use agent_runner_protocol::{
+    FrameDecoder, FrameId, GitOpKind, PROTOCOL_VERSION, RunnerBody, RunnerFrame, encode_frame,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
+use tokio::time::timeout;
+
+fn client_options() -> ClientOptions {
+    ClientOptions {
+        request_timeout: Duration::from_secs(5),
+        heartbeat_timeout: Duration::from_secs(1),
+    }
+}
+
+async fn real_runner(credential: &str) -> (RunnerClient, tokio::task::JoinHandle<()>) {
+    let (client_stream, server_stream) = duplex(128 * 1024);
+    let config = RunnerConfig {
+        credential: credential.into(),
+        shell: "/bin/sh".into(),
+        heartbeat: Duration::from_millis(100),
+    };
+    let task = tokio::spawn(async move {
+        let _ = serve(server_stream, config, PtyManager::new(PtyLimits::default())).await;
+    });
+    let (client, _) = RunnerClient::connect(client_stream, credential, client_options())
+        .await
+        .unwrap();
+    (client, task)
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(stream: &mut W, frame: RunnerFrame) {
+    stream
+        .write_all(&encode_frame(&frame).unwrap())
+        .await
+        .unwrap();
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    decoder: &mut FrameDecoder,
+) -> RunnerFrame {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(frame) = decoder.next().unwrap() {
+                return frame;
+            }
+            let mut bytes = [0; 4096];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            decoder.push(&bytes[..count]);
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn fake_handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> RunnerFrame {
+    let mut decoder = FrameDecoder::default();
+    let hello = read_frame(stream, &mut decoder).await;
+    assert!(matches!(hello.body, RunnerBody::Hello { .. }));
+    write_frame(
+        stream,
+        RunnerFrame {
+            id: FrameId(1),
+            reply_to: Some(hello.id),
+            body: RunnerBody::HelloReply {
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: serde_json::json!({}),
+                tools: serde_json::json!([]),
+                os: "test".into(),
+                sandboxes: serde_json::json!([]),
+                harnesses: serde_json::json!([]),
+                orphaned_calls: vec![],
+            },
+        },
+    )
+    .await;
+    hello
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn handshake_returns_runner_info_and_rejects_wrong_credential() {
+    let (client, task) = real_runner("secret").await;
+    assert_eq!(client.is_connected(), true);
+    assert_eq!(client.last_heartbeat().is_some(), true);
+    drop(client);
+    task.abort();
+
+    let (client_stream, server_stream) = duplex(4096);
+    let task = tokio::spawn(async move {
+        let _ = serve(
+            server_stream,
+            RunnerConfig::new("secret"),
+            PtyManager::new(PtyLimits::default()),
+        )
+        .await;
+    });
+    let error = match RunnerClient::connect(client_stream, "wrong", client_options()).await {
+        Ok(_) => panic!("wrong credential unexpectedly connected"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, ClientError::Handshake(_)));
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pty_open_write_output_and_exit() {
+    let (client, _task) = real_runner("secret").await;
+    let mut pty = client.pty_open("pty-1", "/tmp", 24, 80).await.unwrap();
+    client.pty_write("pty-1", b"echo hi\n").await.unwrap();
+    let output = timeout(Duration::from_secs(5), async {
+        loop {
+            match pty.recv().await.unwrap() {
+                PtyEvent::Output(bytes) if bytes.windows(2).any(|window| window == b"hi") => break,
+                PtyEvent::Exited(_) => panic!("PTY exited before output"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(output.is_ok());
+    client.pty_write("pty-1", b"exit\n").await.unwrap();
+    let exit = timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(pty.recv().await, Some(PtyEvent::Exited(_))) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(exit.is_ok());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn snapshot_restore_and_git_op_round_trip() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    std::fs::write(repo.path().join("a.txt"), "one").unwrap();
+    git(repo.path(), &["add", "a.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    let (client, _task) = real_runner("secret").await;
+    let worktree = repo.path().to_string_lossy().into_owned();
+    let (commit, _) = client
+        .snapshot(&worktree, "refs/agent/snapshots/thread/turn")
+        .await
+        .unwrap();
+    std::fs::write(repo.path().join("a.txt"), "two").unwrap();
+    std::fs::write(repo.path().join("new.txt"), "x").unwrap();
+    let (restored, deleted, skipped) = client.restore(&worktree, &commit, vec![]).await.unwrap();
+    assert_eq!(restored, vec!["a.txt"]);
+    assert_eq!(deleted, vec!["new.txt"]);
+    assert!(skipped.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "one"
+    );
+
+    let error = client
+        .git_op(
+            GitOpKind::Push {
+                worktree,
+                remote_branch: "missing-branch".into(),
+                force: false,
+            },
+            "",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Runner { code, .. } if code == "git_failed"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fire_and_forget_errors_are_broadcast() {
+    let (client, _task) = real_runner("secret").await;
+    let mut errors = client.errors();
+    client.pty_resize("missing-pty", 20, 80).await.unwrap();
+    let error = timeout(Duration::from_secs(3), errors.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(error, ClientError::Runner { code, .. } if code == "pty_not_found"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn heartbeat_watchdog_disconnects_and_fails_pending_requests() {
+    let (mut fake, client_stream) = duplex(4096);
+    let runner = tokio::spawn(async move {
+        let hello = fake_handshake(&mut fake).await;
+        let _ = read_frame(&mut fake, &mut FrameDecoder::default()).await;
+        // Keep the frame id observed so the test confirms a request was sent.
+        assert_eq!(hello.id, FrameId(1));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let (client, _) = RunnerClient::connect(
+        client_stream,
+        "ignored-by-fake",
+        ClientOptions {
+            request_timeout: Duration::from_secs(5),
+            heartbeat_timeout: Duration::from_millis(300),
+        },
+    )
+    .await
+    .unwrap();
+    let request_client = client.clone();
+    let pending = tokio::spawn(async move {
+        request_client
+            .request(RunnerBody::Snapshot {
+                worktree: "/tmp".into(),
+                ref_name: "refs/test".into(),
+            })
+            .await
+    });
+    timeout(Duration::from_secs(2), client.closed())
+        .await
+        .unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(ClientError::Disconnected)
+    ));
+    runner.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unissued_pty_output_is_a_protocol_violation() {
+    let (mut fake, client_stream) = duplex(4096);
+    let runner = tokio::spawn(async move {
+        let hello = fake_handshake(&mut fake).await;
+        write_frame(
+            &mut fake,
+            RunnerFrame {
+                id: FrameId(2),
+                reply_to: None,
+                body: RunnerBody::PtyOutput {
+                    session_id: agent_runner_protocol::PtySessionId("not-issued".into()),
+                    bytes: "aGk=".into(),
+                },
+            },
+        )
+        .await;
+        assert_eq!(hello.id, FrameId(1));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+    let (client, _) = RunnerClient::connect(client_stream, "ignored", client_options())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), client.closed())
+        .await
+        .unwrap();
+    assert!(!client.is_connected());
+    runner.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_pty_stream_keeps_connection_alive() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    let (client, _task) = real_runner("secret").await;
+    let pty = client.pty_open("pty-drop", "/tmp", 24, 80).await.unwrap();
+    drop(pty);
+    client
+        .pty_write("pty-drop", b"yes | head -c 200000\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(client.is_connected());
+    let worktree = repo.path().to_string_lossy().into_owned();
+    client
+        .snapshot(&worktree, "refs/agent/snapshots/t/1")
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_resolves_after_runner_goes_away() {
+    let (client, task) = real_runner("secret").await;
+    task.abort();
+    timeout(Duration::from_secs(3), client.closed())
+        .await
+        .unwrap();
+    assert!(!client.is_connected());
+    timeout(Duration::from_secs(1), client.closed())
+        .await
+        .unwrap();
+}

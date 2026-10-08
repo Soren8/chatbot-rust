@@ -24,10 +24,11 @@ COPY chatbot-agent/Cargo.toml ./chatbot-agent/
 COPY apply-patch/Cargo.toml ./apply-patch/
 COPY agent-runner-protocol/Cargo.toml ./agent-runner-protocol/
 COPY agent-runner/Cargo.toml ./agent-runner/
+COPY agent-runner-client/Cargo.toml ./agent-runner-client/
 
 # Create stub sources so cargo can parse manifests for fetch (some crates like
 # chatbot-test-support have no src/ until full copy later)
-RUN mkdir -p chatbot-core/src chatbot-server/src chatbot-test-support/src chatbot-agent/src apply-patch/src agent-runner-protocol/src agent-runner/src \
+RUN mkdir -p chatbot-core/src chatbot-server/src chatbot-test-support/src chatbot-agent/src apply-patch/src agent-runner-protocol/src agent-runner/src agent-runner-client/src \
     && printf 'fn main() {}\n' > chatbot-server/src/main.rs \
     && printf '' > chatbot-server/src/lib.rs \
     && touch chatbot-core/src/lib.rs \
@@ -35,7 +36,8 @@ RUN mkdir -p chatbot-core/src chatbot-server/src chatbot-test-support/src chatbo
     && touch chatbot-agent/src/lib.rs \
     && touch apply-patch/src/lib.rs \
     && touch agent-runner-protocol/src/lib.rs \
-    && touch agent-runner/src/lib.rs
+    && touch agent-runner/src/lib.rs \
+    && touch agent-runner-client/src/lib.rs
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -51,6 +53,7 @@ COPY chatbot-agent /build/chatbot-agent
 COPY apply-patch /build/apply-patch
 COPY agent-runner-protocol /build/agent-runner-protocol
 COPY agent-runner /build/agent-runner
+COPY agent-runner-client /build/agent-runner-client
 COPY static /build/static
 
 # `COPY` preserves source mtimes while the cache-mounted target dir persists
@@ -63,7 +66,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/usr/local/cargo/target \
     sh -ec '\
-      find chatbot-core chatbot-server chatbot-test-support chatbot-agent apply-patch agent-runner-protocol agent-runner -type f -exec touch {} +; \
+      find chatbot-core chatbot-server chatbot-test-support chatbot-agent apply-patch agent-runner-protocol agent-runner agent-runner-client -type f -exec touch {} +; \
       export CARGO_TARGET_DIR=/usr/local/cargo/target; \
       if [ "$RUST_BUILD_PROFILE" = "debug" ]; then \
         cargo build -p chatbot-server; \
@@ -96,6 +99,7 @@ COPY chatbot-agent/Cargo.toml /app/chatbot-agent/
 COPY apply-patch/Cargo.toml /app/apply-patch/
 COPY agent-runner-protocol/Cargo.toml /app/agent-runner-protocol/
 COPY agent-runner/Cargo.toml /app/agent-runner/
+COPY agent-runner-client/Cargo.toml /app/agent-runner-client/
 # Seed the run-phase cargo home (/opt/cargo) from the persistent build
 # caches. The executor prepare step runs `cargo fetch` with
 # CARGO_HOME=/opt/cargo and network; with a warm builder this is already
@@ -120,6 +124,7 @@ COPY chatbot-agent /app/chatbot-agent
 COPY apply-patch /app/apply-patch
 COPY agent-runner-protocol /app/agent-runner-protocol
 COPY agent-runner /app/agent-runner
+COPY agent-runner-client /app/agent-runner-client
 COPY chatbot-cuda /app/chatbot-cuda
 COPY static /app/static
 # Integration tests inspect Android sources with compile-time include_str! calls.
