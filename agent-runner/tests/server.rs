@@ -216,3 +216,106 @@ async fn runner_sends_heartbeat() {
     let response = recv_frame(&mut client, &mut decoder).await;
     assert!(matches!(response.body, RunnerBody::Heartbeat { .. }));
 }
+
+async fn recv_reply<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    decoder: &mut FrameDecoder,
+    id: u64,
+) -> RunnerBody {
+    loop {
+        let frame = recv_frame(stream, decoder).await;
+        if frame.reply_to == Some(FrameId(id)) {
+            return frame.body;
+        }
+    }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn snapshot_restore_and_git_op_frames_reply() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    std::fs::write(repo.path().join("a.txt"), "one").unwrap();
+    git(repo.path(), &["add", "a.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+    let worktree = repo.path().to_string_lossy().into_owned();
+
+    let (mut client, _task) = connect("secret").await;
+    let mut decoder = FrameDecoder::default();
+    recv_frame(&mut client, &mut decoder).await;
+
+    send_frame(
+        &mut client,
+        &frame(
+            2,
+            RunnerBody::Snapshot {
+                worktree: worktree.clone(),
+                ref_name: "refs/agent/snapshots/t/u1".into(),
+            },
+        ),
+    )
+    .await;
+    let RunnerBody::SnapshotTaken { commit, .. } = recv_reply(&mut client, &mut decoder, 2).await
+    else {
+        panic!("expected snapshot reply");
+    };
+
+    std::fs::write(repo.path().join("a.txt"), "two").unwrap();
+    std::fs::write(repo.path().join("new.txt"), "x").unwrap();
+    send_frame(
+        &mut client,
+        &frame(
+            3,
+            RunnerBody::Restore {
+                worktree: worktree.clone(),
+                snapshot: commit,
+                keep: vec![],
+            },
+        ),
+    )
+    .await;
+    let body = recv_reply(&mut client, &mut decoder, 3).await;
+    assert_eq!(
+        body,
+        RunnerBody::Restored {
+            restored: vec!["a.txt".into()],
+            deleted: vec!["new.txt".into()],
+            skipped: vec![],
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "one"
+    );
+
+    send_frame(
+        &mut client,
+        &frame(
+            4,
+            RunnerBody::GitOp {
+                op: agent_runner_protocol::GitOpKind::Push {
+                    worktree,
+                    remote_branch: "--upload-pack=x".into(),
+                    force: false,
+                },
+                token_ref: "secret-token".into(),
+            },
+        ),
+    )
+    .await;
+    let RunnerBody::Error { code, message } = recv_reply(&mut client, &mut decoder, 4).await else {
+        panic!("expected git error");
+    };
+    assert_eq!(code, "git_failed");
+    assert!(!message.contains("secret-token"));
+}

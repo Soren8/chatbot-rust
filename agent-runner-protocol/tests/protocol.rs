@@ -63,11 +63,23 @@ fn serde_round_trip_every_variant_and_tool_call_shape() {
         },
         RunnerBody::Snapshot {
             worktree: "w".into(),
+            ref_name: "refs/agent/snapshots/t/u".into(),
         },
         RunnerBody::Restore {
             worktree: "w".into(),
             snapshot: "s".into(),
+            keep: vec!["big.bin".into()],
         },
+        RunnerBody::SnapshotTaken {
+            commit: "c".into(),
+            not_restorable: vec![],
+        },
+        RunnerBody::Restored {
+            restored: vec!["a".into()],
+            deleted: vec![],
+            skipped: vec![],
+        },
+        RunnerBody::GitOpDone,
         RunnerBody::HarnessStart {
             harness_session_id: HarnessSessionId("h".into()),
             harness: "codex".into(),

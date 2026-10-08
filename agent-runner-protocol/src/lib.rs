@@ -76,10 +76,13 @@ pub enum RunnerBody {
     },
     Snapshot {
         worktree: String,
+        ref_name: String,
     },
     Restore {
         worktree: String,
         snapshot: String,
+        #[serde(default)]
+        keep: Vec<String>,
     },
     HarnessStart {
         harness_session_id: HarnessSessionId,
@@ -100,6 +103,8 @@ pub enum RunnerBody {
     },
     GitOp {
         op: GitOpKind,
+        /// The broker-minted token for this operation only; empty for anonymous access.
+        #[serde(default)]
         token_ref: String,
     },
     HelloReply {
@@ -144,6 +149,16 @@ pub enum RunnerBody {
         session_id: PtySessionId,
         exit_code: Option<i32>,
     },
+    SnapshotTaken {
+        commit: String,
+        not_restorable: Vec<String>,
+    },
+    Restored {
+        restored: Vec<String>,
+        deleted: Vec<String>,
+        skipped: Vec<String>,
+    },
+    GitOpDone,
     Error {
         code: String,
         message: String,
@@ -331,7 +346,11 @@ impl IssuedIds {
                 Ok(())
             }
             RunnerBody::PtyExited { session_id, .. } => self.require_pty(session_id),
-            RunnerBody::HelloReply { .. } | RunnerBody::Error { .. } => Ok(()),
+            RunnerBody::HelloReply { .. }
+            | RunnerBody::SnapshotTaken { .. }
+            | RunnerBody::Restored { .. }
+            | RunnerBody::GitOpDone
+            | RunnerBody::Error { .. } => Ok(()),
             _ => Err(ProtocolViolation::Direction),
         }
     }

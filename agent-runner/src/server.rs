@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::io;
+use std::path::Path;
 use std::time::Duration;
 
 use agent_runner_protocol::{
-    encode_frame, FrameDecoder, FrameError, FrameId, RunnerBody, RunnerFrame, PROTOCOL_VERSION,
+    encode_frame, FrameDecoder, FrameError, FrameId, GitOpKind, RunnerBody, RunnerFrame,
+    PROTOCOL_VERSION,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -13,7 +15,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time;
 
-use crate::{PtyEvent, PtyManager, PtySpawn};
+use zeroize::Zeroizing;
+
+use crate::{git, PtyEvent, PtyManager, PtySpawn};
 
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -257,6 +261,66 @@ async fn handle_frame(
         RunnerBody::PtyKill { session_id } => {
             pty_result(tx, reply_to, ptys.kill(&session_id)).await
         }
+        RunnerBody::Snapshot { worktree, ref_name } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let message = format!("agent snapshot {ref_name}");
+                let body = match git::snapshot(Path::new(&worktree), &ref_name, &message).await {
+                    Ok(snapshot) => RunnerBody::SnapshotTaken {
+                        commit: snapshot.commit,
+                        not_restorable: snapshot.not_restorable,
+                    },
+                    Err(error) => git_error(error),
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
+        RunnerBody::Restore {
+            worktree,
+            snapshot,
+            keep,
+        } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let body = match git::restore(Path::new(&worktree), &snapshot, &keep).await {
+                    Ok(report) => RunnerBody::Restored {
+                        restored: report.restored,
+                        deleted: report.deleted,
+                        skipped: report.skipped,
+                    },
+                    Err(error) => git_error(error),
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
+        RunnerBody::GitOp { op, token_ref } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let token = Zeroizing::new(token_ref);
+                let token = (!token.is_empty()).then_some(token.as_str());
+                let result = match op {
+                    GitOpKind::Clone {
+                        url,
+                        dest,
+                        branch,
+                        filter,
+                    } => {
+                        git::clone(&url, Path::new(&dest), branch.as_deref(), &filter, token).await
+                    }
+                    GitOpKind::Fetch { repo } => git::fetch(Path::new(&repo), token).await,
+                    GitOpKind::Push {
+                        worktree,
+                        remote_branch,
+                        force,
+                    } => git::push(Path::new(&worktree), &remote_branch, force, token).await,
+                };
+                let body = match result {
+                    Ok(()) => RunnerBody::GitOpDone,
+                    Err(error) => git_error(error),
+                };
+                let _ = send(&tx, reply_to, body).await;
+            });
+        }
         _ => {
             let _ = send(
                 tx,
@@ -268,6 +332,13 @@ async fn handle_frame(
             )
             .await;
         }
+    }
+}
+
+fn git_error(error: git::GitError) -> RunnerBody {
+    RunnerBody::Error {
+        code: "git_failed".to_owned(),
+        message: error.to_string(),
     }
 }
 
