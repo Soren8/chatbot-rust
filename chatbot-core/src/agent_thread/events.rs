@@ -172,6 +172,10 @@ pub enum EventBody {
         harness: String,
         session: String,
     },
+    /// Workspace selected for this thread.
+    WorkspaceAttached {
+        workspace_id: uuid::Uuid,
+    },
     /// GitHub repository cloned into the thread workspace.
     RepositoryAttached {
         repository: ThreadRepository,
@@ -213,6 +217,7 @@ impl EventBody {
                 | Self::ClientToolCall { .. }
                 | Self::Error { .. }
                 | Self::EventsLost { .. }
+                | Self::WorkspaceAttached { .. }
                 | Self::RepositoryAttached { .. }
                 | Self::PullRequestCreated { .. }
         )

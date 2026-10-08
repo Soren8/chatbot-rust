@@ -199,6 +199,12 @@ pub enum GitOpKind {
     Fetch {
         repo: String,
     },
+    Worktree {
+        repo: String,
+        dest: String,
+        branch: String,
+        base: String,
+    },
     Push {
         worktree: String,
         remote_branch: String,

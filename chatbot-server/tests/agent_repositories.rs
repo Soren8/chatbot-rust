@@ -24,6 +24,7 @@ use chatbot_core::{
     github_connections::GithubConnectionService,
     session::{ChatService, ChatSessionStore},
     session_identity::HttpSessionStore,
+    workspaces::WorkspaceService,
 };
 use chatbot_server::{
     build_router_with_services,
@@ -205,6 +206,7 @@ external_connections:
         )));
         let connections =
             GithubConnectionService::open(workspace.path(), accounts.clone()).unwrap();
+        let workspaces = WorkspaceService::open(workspace.path(), accounts.clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         remote(dir.path(), "repo");
         remote(dir.path(), "public");
@@ -217,6 +219,7 @@ external_connections:
         .with_account_service(accounts)
         .with_thread_hub(hub.clone())
         .with_github_connection_service(connections)
+        .with_workspace_service(workspaces)
         .with_github_http(Some(github.clone()), "https://github.test/api".into())
         .with_github_git_base(format!("file://{}/remotes", dir.path().display()));
         if with_runner {
@@ -292,19 +295,41 @@ external_connections:
     }
 
     async fn thread(&self, actor: &Actor, privacy: &str) -> (String, ThreadId) {
+        self.thread_in_workspace(actor, privacy, None).await
+    }
+
+    async fn thread_in_workspace(
+        &self,
+        actor: &Actor,
+        privacy: &str,
+        workspace_id: Option<uuid::Uuid>,
+    ) -> (String, ThreadId) {
         let (status, created) = self
             .post(
                 actor,
                 "/threads",
                 json!({
                     "runtime":"claude", "privacy":privacy, "custody":"attended",
-                    "title":"Repo", "settings":{"model":"sonnet"}
+                    "title":"Repo", "settings":{"model":"sonnet"},
+                    "workspace_id":workspace_id
                 }),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let id: ThreadId = serde_json::from_value(created["thread"]["id"].clone()).unwrap();
         (format!("/threads/{id}"), id)
+    }
+
+    async fn create_workspace(&self, actor: &Actor, privacy: &str) -> uuid::Uuid {
+        let (status, created) = self
+            .post(
+                actor,
+                "/workspaces",
+                json!({"name":"Repo workspace","privacy":privacy}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        serde_json::from_value(created["workspace"]["id"].clone()).unwrap()
     }
 
     async fn connection(&self, actor: &Actor, body: Value) -> String {
@@ -337,6 +362,18 @@ external_connections:
             .join(ALICE)
             .join(id.to_string())
     }
+}
+
+fn short_id(id: ThreadId) -> String {
+    id.to_string()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
 }
 
 fn assert_error(result: &(StatusCode, Value), status: StatusCode, error: &str) {
@@ -482,6 +519,119 @@ async fn repository_status_reports_branch_divergence_and_changes() {
         dirty["status"],
         json!({"branch":"main","ahead":1,"behind":0,"changed":2})
     );
+}
+
+#[tokio::test]
+async fn workspace_threads_share_clone_and_isolate_worktrees() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let token = setup.token_connection(&alice).await;
+    let workspace_id = setup.create_workspace(&alice, "non_private").await;
+
+    let (status, unknown) = setup
+        .post(
+            &alice,
+            "/threads",
+            json!({
+                "runtime":"claude", "privacy":"non_private", "custody":"attended",
+                "title":"Unknown workspace", "settings":{"model":"sonnet"},
+                "workspace_id":uuid::Uuid::new_v4()
+            }),
+        )
+        .await;
+    assert_error(& (status, unknown), StatusCode::NOT_FOUND, "workspace_not_found");
+
+    let private_workspace = setup.create_workspace(&alice, "private").await;
+    let (status, mismatch) = setup
+        .post(
+            &alice,
+            "/threads",
+            json!({
+                "runtime":"claude", "privacy":"non_private", "custody":"attended",
+                "title":"Privacy mismatch", "settings":{"model":"sonnet"},
+                "workspace_id":private_workspace
+            }),
+        )
+        .await;
+    assert_error(&(status, mismatch), StatusCode::FORBIDDEN, "privacy_denied");
+
+    let (path_a, id_a) = setup
+        .thread_in_workspace(&alice, "non_private", Some(workspace_id))
+        .await;
+    let (path_b, id_b) = setup
+        .thread_in_workspace(&alice, "non_private", Some(workspace_id))
+        .await;
+    let (status_a, attached_a) = setup
+        .post(
+            &alice,
+            &format!("{path_a}/repository"),
+            json!({"connection_id":token,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_eq!(status_a, StatusCode::CREATED, "{attached_a}");
+    let (status_b, attached_b) = setup
+        .post(
+            &alice,
+            &format!("{path_b}/repository"),
+            json!({"connection_id":token,"owner":"octo","name":"repo"}),
+        )
+        .await;
+    assert_eq!(status_b, StatusCode::CREATED, "{attached_b}");
+
+    let shared = setup
+        .dir
+        .path()
+        .join("workspaces")
+        .join(ALICE)
+        .join("workspaces")
+        .join(workspace_id.to_string())
+        .join("repos/octo__repo");
+    let worktree_a = setup
+        .dir
+        .path()
+        .join("workspaces")
+        .join(ALICE)
+        .join("workspaces")
+        .join(workspace_id.to_string())
+        .join("worktrees/octo__repo")
+        .join(short_id(id_a));
+    let worktree_b = setup
+        .dir
+        .path()
+        .join("workspaces")
+        .join(ALICE)
+        .join("workspaces")
+        .join(workspace_id.to_string())
+        .join("worktrees/octo__repo")
+        .join(short_id(id_b));
+    assert!(shared.join(".git").is_dir());
+    assert!(worktree_a.join(".git").exists());
+    assert!(worktree_b.join(".git").exists());
+    assert_ne!(worktree_a, worktree_b);
+    let branch_a = git(&worktree_a, &["branch", "--show-current"]);
+    let branch_b = git(&worktree_b, &["branch", "--show-current"]);
+    assert_ne!(branch_a, branch_b);
+    assert_eq!(branch_a, attached_a["repository"]["branch"]);
+    assert_eq!(branch_b, attached_b["repository"]["branch"]);
+
+    std::fs::write(worktree_a.join("CHANGE.md"), "thread A\n").unwrap();
+    git(&worktree_a, &["add", "CHANGE.md"]);
+    git(&worktree_a, &["commit", "-q", "-m", "thread A"]);
+    assert!(!worktree_b.join("CHANGE.md").exists());
+    let (status, pushed) = setup.post(&alice, &format!("{path_a}/push"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{pushed}");
+    assert_eq!(
+        git(&shared, &["rev-parse", &format!("refs/heads/{branch_a}")]),
+        git(&worktree_a, &["rev-parse", "HEAD"])
+    );
+    assert!(!worktree_b.join("CHANGE.md").exists());
+
+    let (status, status_b) = setup.get(&alice, &format!("{path_b}/repository")).await;
+    assert_eq!(status, StatusCode::OK, "{status_b}");
+    assert_eq!(status_b["status"]["branch"], branch_b);
+    assert_eq!(status_b["status"]["ahead"], 0);
+    assert_eq!(status_b["status"]["changed"], 0);
 }
 
 #[tokio::test]

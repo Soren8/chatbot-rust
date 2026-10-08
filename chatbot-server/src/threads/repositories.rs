@@ -24,7 +24,8 @@ use zeroize::Zeroizing;
 use super::{
     hub::{LoadedThread, ThreadHub},
     routes::{
-        authorized, context as read_context, hub, json_response, map_log, mutation_context, parse,
+        authorized, context as read_context, hub, json_response, map_log, mutation_context, parse, short_id, thread_dir,
+        worktree_dir,
     },
 };
 use crate::{
@@ -70,6 +71,8 @@ struct Context {
     index: ThreadIndex,
     loaded: Arc<LoadedThread>,
     registry: Arc<RunnerRegistry>,
+    workspace_id: Option<uuid::Uuid>,
+    repository: Option<ThreadRepository>,
 }
 
 async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpError> {
@@ -109,6 +112,27 @@ async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpErro
         .cloned()
         .filter(|registry| registry.allows(&user))
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
+    let repository = {
+        let log = hub.log();
+        let loaded = loaded.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut repository = None;
+            let mut workspace_id = None;
+            for record in log.read(&loaded.owner, loaded.id, &loaded.run_key, 0, usize::MAX)? {
+                let event = chatbot_core::agent_thread::decode(loaded.id, &record)
+                    .map_err(|_| LogError::Corrupt)?;
+                match event.body {
+                    EventBody::WorkspaceAttached { workspace_id: next } => workspace_id = Some(next),
+                    EventBody::RepositoryAttached { repository: next } => repository = Some(next),
+                    _ => {}
+                }
+            }
+            Ok((workspace_id, repository))
+        })
+        .await
+        .map_err(|_| storage_error())?
+        .map_err(map_log)?
+    };
     Ok(Context {
         services,
         hub,
@@ -118,28 +142,25 @@ async fn context(parts: &axum::http::request::Parts) -> Result<Context, HttpErro
         index,
         loaded,
         registry,
+        workspace_id: repository.0,
+        repository: repository.1,
     })
 }
 
 impl Context {
     /// The repository recorded on the thread, if any.
     async fn repository(&self) -> Result<Option<ThreadRepository>, HttpError> {
-        let log = self.hub.log();
-        let loaded = self.loaded.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut repository = None;
-            for record in log.read(&loaded.owner, loaded.id, &loaded.run_key, 0, usize::MAX)? {
-                let event = chatbot_core::agent_thread::decode(loaded.id, &record)
-                    .map_err(|_| LogError::Corrupt)?;
-                if let EventBody::RepositoryAttached { repository: next } = event.body {
-                    repository = Some(next);
-                }
-            }
-            Ok(repository)
-        })
-        .await
-        .map_err(|_| storage_error())?
-        .map_err(map_log)
+        Ok(self.repository.clone())
+    }
+
+    fn workspace(&self) -> std::path::PathBuf {
+        thread_dir(
+            &self.registry,
+            &self.user,
+            self.id,
+            self.workspace_id,
+            self.repository.as_ref(),
+        )
     }
 
     async fn attached(&self) -> Result<ThreadRepository, HttpError> {
@@ -254,11 +275,21 @@ pub async fn attach(request: Request<Body>) -> Result<Response<Body>, HttpError>
             "repository_already_attached",
         ));
     }
-    let workspace = context.registry.workspace(&context.user, context.id);
-    if std::fs::read_dir(&workspace).is_ok_and(|mut entries| entries.next().is_some()) {
+    let workspace = context.workspace();
+    let shared_repo = context.workspace_id.map(|workspace_id| {
+        context
+            .registry
+            .workspace_dir(&context.user, workspace_id)
+            .join("repos")
+            .join(format!("{}__{}", input.owner, input.name))
+    });
+    if shared_repo.is_none()
+        && std::fs::read_dir(&workspace).is_ok_and(|mut entries| entries.next().is_some())
+    {
         return Err(api_error(StatusCode::CONFLICT, "workspace_not_empty"));
     }
-    if let Some(parent) = workspace.parent() {
+    let repo_target = shared_repo.as_ref().unwrap_or(&workspace);
+    if let Some(parent) = repo_target.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
@@ -279,22 +310,74 @@ pub async fn attach(request: Request<Body>) -> Result<Response<Body>, HttpError>
         .and_then(Value::as_str)
         .ok_or_else(github_unavailable)?;
     let base_branch = input.branch.unwrap_or_else(|| default_branch.to_owned());
-    context
-        .git(
-            GitOpKind::Clone {
-                url: format!(
-                    "{}/{}/{}.git",
-                    context.services.github_git_base().trim_end_matches('/'),
-                    input.owner,
-                    input.name
-                ),
-                dest: workspace.to_string_lossy().into_owned(),
-                branch: Some(base_branch.clone()),
-                filter: "blob:none".into(),
-            },
-            &token,
-        )
-        .await?;
+    let repo_target = repo_target.to_path_buf();
+    let remote_url = format!(
+        "{}/{}/{}.git",
+        context.services.github_git_base().trim_end_matches('/'),
+        input.owner,
+        input.name
+    );
+    let token_string = token.as_str();
+    if let (Some(shared_repo), Some(workspace_id)) = (&shared_repo, context.workspace_id) {
+        if repo_target.exists() {
+            context
+                .git(
+                    GitOpKind::Fetch {
+                        repo: repo_target.to_string_lossy().into_owned(),
+                    },
+                    token_string,
+                )
+                .await?;
+        } else {
+            context
+                .git(
+                    GitOpKind::Clone {
+                        url: remote_url,
+                        dest: repo_target.to_string_lossy().into_owned(),
+                        branch: Some(base_branch.clone()),
+                        filter: "blob:none".into(),
+                    },
+                    token_string,
+                )
+                .await?;
+        }
+        let worktree = worktree_dir(
+            &context.registry,
+            &context.user,
+            context.id,
+            workspace_id,
+            &input.owner,
+            &input.name,
+        );
+        if let Some(parent) = worktree.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+        }
+        context
+            .git(
+                GitOpKind::Worktree {
+                    repo: shared_repo.to_string_lossy().into_owned(),
+                    dest: worktree.to_string_lossy().into_owned(),
+                    branch: format!("agent/{}", short_id(context.id)),
+                    base: format!("origin/{base_branch}"),
+                },
+                "",
+            )
+            .await?;
+    } else {
+        context
+            .git(
+                GitOpKind::Clone {
+                    url: remote_url,
+                    dest: repo_target.to_string_lossy().into_owned(),
+                    branch: Some(base_branch.clone()),
+                    filter: "blob:none".into(),
+                },
+                token_string,
+            )
+            .await?;
+    }
     let repository = ThreadRepository {
         connection_id: input.connection_id,
         owner: input.owner,
@@ -327,7 +410,7 @@ pub async fn status(request: Request<Body>) -> Result<Response<Body>, HttpError>
         .client()
         .await
         .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
-    let workspace = context.registry.workspace(&context.user, context.id);
+    let workspace = context.workspace();
     let (branch, ahead, behind, changed) = client
         .git_status(
             workspace.to_string_lossy(),
@@ -359,7 +442,7 @@ pub async fn push(request: Request<Body>) -> Result<Response<Body>, HttpError> {
             GitPermission::Write,
         )
         .await?;
-    let workspace = context.registry.workspace(&context.user, context.id);
+    let workspace = context.workspace();
     context
         .git(
             GitOpKind::Push {
@@ -435,13 +518,6 @@ fn valid_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn short_id(id: ThreadId) -> String {
-    id.to_string()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(8)
-        .collect()
-}
 
 fn map_github(err: GithubError) -> HttpError {
     match err {

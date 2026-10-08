@@ -198,6 +198,18 @@ workspace (`{workspace_root}/{user}/{thread}`), which is also the harness cwd.
 - The clone base URL is `https://github.com`;
   `AppServices::with_github_git_base` overrides it for tests.
 
+### 4.3.2 Workspace-attached threads
+
+`POST /threads` accepts an optional `workspace_id`. The server verifies that the
+workspace belongs to the authenticated user and has the same privacy level as
+the thread, then records `WorkspaceAttached`. A thread without a repository
+uses `<workspace>/scratch`; a repository is cloned once into
+`<workspace>/repos/<owner>__<name>`, and each attached thread receives an
+isolated branch worktree at
+`<workspace>/worktrees/<owner>__<name>/<thread-short-id>`. Harness turns,
+terminals, repository status and pushes use that per-thread worktree. Threads
+without a workspace retain their existing per-thread workspace layout.
+
 ### 4.4 Git credential helper
 
 Model-run commands (`git push` typed by the agent) must not see tokens.

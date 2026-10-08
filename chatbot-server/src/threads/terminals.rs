@@ -174,7 +174,7 @@ pub async fn create(request: Request<Body>) -> Result<Response, HttpError> {
     let (parts, body) = request.into_parts();
     let services = AppServices::from_extensions(&parts.extensions);
     let id = parse_id(&parts.uri)?;
-    let (registry, user, _) = authorize(&services, &parts.headers, id).await?;
+    let (registry, user, key) = authorize(&services, &parts.headers, id).await?;
     let bytes = axum::body::to_bytes(body, MAX_BODY)
         .await
         .map_err(|_| api_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_terminal_input"))?;
@@ -183,7 +183,11 @@ pub async fn create(request: Request<Body>) -> Result<Response, HttpError> {
     if input.kind != "shell" {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid_terminal_kind"));
     }
-    let cwd = registry.workspace(&user, id);
+    let hub = services
+        .thread_hub()
+        .cloned()
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_threads_forbidden"))?;
+    let cwd = super::routes::thread_cwd(&hub, &registry, &user, id, &key).await?;
     tokio::fs::create_dir_all(&cwd)
         .await
         .map_err(|_| unavailable())?;
@@ -361,7 +365,7 @@ async fn authorize(
     services: &AppServices,
     headers: &HeaderMap,
     id: ThreadId,
-) -> Result<(Arc<RunnerRegistry>, String, ThreadId), HttpError> {
+) -> Result<(Arc<RunnerRegistry>, String, chatbot_core::enc_key::EncryptionKey), HttpError> {
     let cookie = extract_cookie(headers);
     if !services
         .identity()
@@ -392,7 +396,7 @@ async fn authorize(
         .cloned()
         .filter(|registry| registry.allows(verified.username()))
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
-    Ok((registry, verified.username().to_owned(), id))
+    Ok((registry, verified.username().to_owned(), verified.key().clone()))
 }
 
 async fn send_json(socket: &mut WebSocket, value: Value) -> Result<(), axum::Error> {

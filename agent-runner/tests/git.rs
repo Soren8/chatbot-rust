@@ -2,6 +2,7 @@ use std::{fs, path::Path, process::Command as StdCommand, time::Duration};
 
 use agent_runner::git::{
     changed_paths, clone, credential_config, diff, fetch, prune_snapshots, push, restore, snapshot,
+    worktree_add,
 };
 use tempfile::TempDir;
 
@@ -200,6 +201,56 @@ async fn diff_changed_paths_and_pruning_work() {
         &["rev-parse", "refs/agent/snapshots/prune/three"]
     )
     .contains(&third.commit));
+}
+
+#[tokio::test]
+async fn worktree_add_creates_isolated_branches_from_remote_base() {
+    let bare = tempfile::tempdir().unwrap();
+    let output = StdCommand::new("git")
+        .arg("init")
+        .arg("--bare")
+        .arg("-q")
+        .arg(bare.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let source = init_repo();
+    fs::write(source.path().join("file.txt"), "base\n").unwrap();
+    commit_all(source.path(), "base");
+    git(source.path(), &["branch", "-M", "main"]);
+    git(
+        source.path(),
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
+    git(source.path(), &["push", "-u", "origin", "main"]);
+    let clone_root = tempfile::tempdir().unwrap();
+    let repo = clone_root.path().join("clone");
+    clone(bare.path().to_str().unwrap(), &repo, Some("main"), "", None)
+        .await
+        .unwrap();
+    let worktrees = clone_root.path().join("worktrees");
+    let first = worktrees.join("first");
+    let second = worktrees.join("second");
+
+    worktree_add(&repo, &first, "agent/first", "origin/main")
+        .await
+        .unwrap();
+    worktree_add(&repo, &second, "agent/second", "origin/main")
+        .await
+        .unwrap();
+
+    assert!(first.is_dir());
+    assert!(second.is_dir());
+    assert_eq!(git(&first, &["branch", "--show-current"]), "agent/first");
+    assert_eq!(git(&second, &["branch", "--show-current"]), "agent/second");
+    git(&first, &["config", "user.name", "Test User"]);
+    git(&first, &["config", "user.email", "test@example.com"]);
+    fs::write(first.join("only-first.txt"), "first\n").unwrap();
+    commit_all(&first, "first-only");
+    assert!(!second.join("only-first.txt").exists());
+    assert!(worktree_add(&repo, &worktrees.join("invalid"), "-x", "origin/main")
+        .await
+        .is_err());
 }
 
 #[tokio::test]

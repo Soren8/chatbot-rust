@@ -329,6 +329,20 @@ async fn handle_frame(
                         git::clone(&url, Path::new(&dest), branch.as_deref(), &filter, token).await
                     }
                     GitOpKind::Fetch { repo } => git::fetch(Path::new(&repo), token).await,
+                    GitOpKind::Worktree {
+                        repo,
+                        dest,
+                        branch,
+                        base,
+                    } => {
+                        git::worktree_add(
+                            Path::new(&repo),
+                            Path::new(&dest),
+                            &branch,
+                            &base,
+                        )
+                        .await
+                    }
                     GitOpKind::Push {
                         worktree,
                         remote_branch,

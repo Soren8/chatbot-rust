@@ -6,7 +6,7 @@ use chatbot_core::{
     agent_log::{
         CustodyMode, LogError, NewThread, RuntimeKind, ThreadId, ThreadIndex, ThreadStatus,
     },
-    agent_thread::{self, AmendScope, Answer, EventBody, EventOrigin, ReviewDecision, ThreadSettings, ThreadSummary},
+    agent_thread::{self, AmendScope, Answer, EventBody, EventOrigin, ReviewDecision, ThreadRepository, ThreadSettings, ThreadSummary},
     config::{destination_is_eligible, PrivacyLevel},
     enc_key::EncryptionKey,
 };
@@ -33,6 +33,7 @@ struct CreateInput {
     custody: CustodyMode,
     settings: ThreadSettings,
     title: Option<String>,
+    workspace_id: Option<uuid::Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +194,82 @@ async fn view_blocking(
         .map_err(map_log)
 }
 
+pub(super) async fn thread_cwd(
+    hub: &super::hub::ThreadHub,
+    registry: &crate::runners::RunnerRegistry,
+    owner: &str,
+    id: ThreadId,
+    key: &EncryptionKey,
+) -> Result<std::path::PathBuf, HttpError> {
+    let log = hub.log();
+    let path_owner = owner.to_owned();
+    let event_owner = path_owner.clone();
+    let key = key.clone();
+    let (workspace_id, repository) = tokio::task::spawn_blocking(move || {
+        let run = log.unlock(&event_owner, id, &key)?;
+        let mut workspace_id = None;
+        let mut repository = None;
+        for record in log.read(&event_owner, id, &run, 0, usize::MAX)? {
+            let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
+            match event.body {
+                EventBody::WorkspaceAttached { workspace_id: next } => workspace_id = Some(next),
+                EventBody::RepositoryAttached { repository: next } => repository = Some(next),
+                _ => {}
+            }
+        }
+        Ok::<_, LogError>((workspace_id, repository))
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable"))?
+    .map_err(map_log)?;
+    Ok(thread_dir(
+        registry,
+        &path_owner,
+        id,
+        workspace_id,
+        repository.as_ref(),
+    ))
+}
+
+/// Per-thread working directory: the repository worktree or scratch dir of an
+/// attached workspace, else the legacy per-thread workspace.
+pub(super) fn thread_dir(
+    registry: &crate::runners::RunnerRegistry,
+    owner: &str,
+    id: ThreadId,
+    workspace_id: Option<uuid::Uuid>,
+    repository: Option<&ThreadRepository>,
+) -> std::path::PathBuf {
+    match (workspace_id, repository) {
+        (Some(workspace_id), Some(repository)) => {
+            worktree_dir(registry, owner, id, workspace_id, &repository.owner, &repository.name)
+        }
+        (Some(workspace_id), None) => registry.workspace_dir(owner, workspace_id).join("scratch"),
+        (None, _) => registry.workspace(owner, id),
+    }
+}
+
+pub(super) fn worktree_dir(
+    registry: &crate::runners::RunnerRegistry,
+    owner: &str,
+    id: ThreadId,
+    workspace_id: uuid::Uuid,
+    repo_owner: &str,
+    repo_name: &str,
+) -> std::path::PathBuf {
+    registry
+        .workspace_dir(owner, workspace_id)
+        .join("worktrees")
+        .join(format!("{repo_owner}__{repo_name}"))
+        .join(short_id(id))
+}
+
+/// Last eight alphanumerics of the id: the random tail of a UUIDv7.
+pub(super) fn short_id(id: ThreadId) -> String {
+    let chars: Vec<char> = id.to_string().chars().filter(char::is_ascii_alphanumeric).collect();
+    chars[chars.len().saturating_sub(8)..].iter().collect()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UserInputAnswer {
@@ -337,6 +414,19 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
     let data = mutation_context(&services, &parts.headers)?;
     let verified = authorized(&services, &data)?;
     let input: CreateInput = parse(body).await?;
+    if let Some(workspace_id) = input.workspace_id {
+        let workspaces = services
+            .workspaces()
+            .cloned()
+            .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "workspaces_unavailable"))?;
+        let workspace = workspaces
+            .get(verified.username(), verified.key(), workspace_id)
+            .map_err(crate::workspaces::map_workspace)?;
+        if workspace.privacy != input.privacy {
+            return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
+        }
+    }
+    let workspace_id = input.workspace_id;
     let owner = verified.username().to_owned();
     let key = verified.key().clone();
     let log = hub.log();
@@ -379,6 +469,18 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
         )
         .await
         .map_err(map_log)?;
+    if let Some(workspace_id) = workspace_id {
+        loaded
+            .emit(
+                hub.log(),
+                None,
+                EventOrigin::Control,
+                EventBody::WorkspaceAttached { workspace_id },
+                now,
+            )
+            .await
+            .map_err(map_log)?;
+    }
     if let Some(title) = input.title {
         let log = hub.log();
         let owner = verified.username().to_owned();
@@ -839,7 +941,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                 .cloned()
                 .filter(|registry| registry.allows(verified.username()))
                 .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
-            let cwd = registry.workspace(verified.username(), id);
+            let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
             tokio::fs::create_dir_all(&cwd)
                 .await
                 .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;

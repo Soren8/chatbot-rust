@@ -488,6 +488,45 @@ async fn remote_url(repo: &Path) -> Result<String, GitError> {
     Ok(String::from_utf8_lossy(&output).trim().to_owned())
 }
 
+pub async fn worktree_add(
+    repo: &Path,
+    dest: &Path,
+    branch: &str,
+    base: &str,
+) -> Result<(), GitError> {
+    if branch.starts_with('-') || branch.contains("..") || base.starts_with('-') {
+        return Err(GitError::InvalidOutput("invalid worktree branch or base".into()));
+    }
+    run(
+        repo,
+        &[
+            "check-ref-format".into(),
+            "--branch".into(),
+            branch.into(),
+        ],
+        None,
+    )
+    .await
+    .map_err(|_| GitError::InvalidOutput("invalid worktree branch".into()))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    run(
+        repo,
+        &[
+            "worktree".into(),
+            "add".into(),
+            "-b".into(),
+            branch.into(),
+            dest.to_string_lossy().into_owned(),
+            base.into(),
+        ],
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn fetch(repo: &Path, token: Option<&str>) -> Result<(), GitError> {
     let url = remote_url(repo).await?;
     let (creds, envs) = credential_config(&url, token);
