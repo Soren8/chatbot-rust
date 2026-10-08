@@ -1150,12 +1150,16 @@ async fn reviews_run_read_only_on_a_child_history() {
     })
     .await;
 
-    let reviews: Vec<(bool, Option<String>)> = seen
+    let reviews: Vec<(bool, Option<String>, Vec<serde_json::Value>)> = seen
         .iter()
         .filter_map(|event| match &event.body {
             EventBody::ItemCompleted {
                 item: ThreadItem::Review { entered, review, .. },
-            } => Some((*entered, review.as_ref().and_then(|r| r.summary.clone()))),
+            } => Some((
+                *entered,
+                review.as_ref().and_then(|r| r.summary.clone()),
+                review.as_ref().map(|r| r.findings.clone()).unwrap_or_default(),
+            )),
             _ => None,
         })
         .collect();
@@ -1163,6 +1167,10 @@ async fn reviews_run_read_only_on_a_child_history() {
     assert!(reviews[0].0);
     assert!(!reviews[1].0);
     assert!(reviews[1].1.as_deref().unwrap().contains("Finding"));
+    assert_eq!(reviews[1].2.len(), 1);
+    assert_eq!(reviews[1].2[0]["path"], "tracked.txt");
+    assert_eq!(reviews[1].2[0]["line"], 1);
+    assert_eq!(reviews[1].2[0]["text"], "lost its content");
     assert!(!setup.workspace(id).join("patched.txt").exists());
     let sandboxes: Vec<String> = seen
         .iter()

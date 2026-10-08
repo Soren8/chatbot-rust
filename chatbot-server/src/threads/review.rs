@@ -9,7 +9,53 @@ use chatbot_core::{
     agent_log::TurnId,
     agent_thread::{EventBody, ItemId, ReviewOutput, ThreadItem, TurnStatus},
 };
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde::Deserialize;
+use serde_json::{json, Value};
+
+static FINDING_REFERENCE_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?P<path>[^\s`:/]+(?:[./][^\s`:/]+)+):(?P<line>\d+)(?:-(?P<end>\d+))?")
+        .expect("finding reference regex")
+});
+
+static LIST_MARKER_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?:(?:[-*+])\s+|\d+[.)]\s+)").expect("list marker regex")
+});
+
+/// Extracts file and line references from the review's final message.
+pub fn parse_findings(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let line = LIST_MARKER_REGEX.replace(line, "");
+            let line = line.trim_start();
+            let captures = FINDING_REFERENCE_REGEX.captures_iter(line).find(|captures| {
+                let start = captures.get(0).unwrap().start();
+                !line[..start].ends_with("://")
+            })?;
+            let reference = captures.get(0).unwrap();
+            let path = captures.name("path").unwrap().as_str();
+            let start_line = captures.name("line").unwrap().as_str().parse::<u64>().ok()?;
+            let end_line = captures
+                .name("end")
+                .and_then(|end| end.as_str().parse::<u64>().ok());
+            let mut finding = json!({
+                "path": path,
+                "line": start_line,
+                "text": line[reference.end()..]
+                    .trim_start_matches(|character: char| {
+                        character.is_whitespace() || "—–-:`".contains(character)
+                    })
+                    .trim(),
+            });
+            if let Some(end_line) = end_line {
+                finding["end_line"] = json!(end_line);
+            }
+            Some(finding)
+        })
+        .collect()
+}
 
 /// What `POST /threads/{id}/review` reviews (events-and-storage.md §7).
 #[derive(Debug, Clone, Deserialize)]
@@ -79,7 +125,7 @@ impl ReviewSink {
                         id: ItemId(format!("{turn}:review:exited")),
                         entered: false,
                         review: Some(ReviewOutput {
-                            findings: Vec::new(),
+                            findings: summary.as_deref().map(parse_findings).unwrap_or_default(),
                             summary,
                         }),
                     },
@@ -115,6 +161,36 @@ impl ReviewSink {
             }
             None => self.inner.emit(turn, out).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_findings;
+
+    #[test]
+    fn parses_bulleted_backtick_finding() {
+        let findings = parse_findings("- `src/lib.rs:42` — unwrap on None");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["path"], "src/lib.rs");
+        assert_eq!(findings[0]["line"], 42);
+        assert_eq!(findings[0]["text"], "unwrap on None");
+        assert!(findings[0].get("end_line").is_none());
+    }
+
+    #[test]
+    fn parses_numbered_line_range() {
+        let findings = parse_findings("2. server/app.rs:10-14: missing test");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["path"], "server/app.rs");
+        assert_eq!(findings[0]["line"], 10);
+        assert_eq!(findings[0]["end_line"], 14);
+        assert_eq!(findings[0]["text"], "missing test");
+    }
+
+    #[test]
+    fn skips_lines_without_file_references_and_urls() {
+        assert!(parse_findings("A plain prose line with no reference\nhttps://x.y:8080").is_empty());
     }
 }
 

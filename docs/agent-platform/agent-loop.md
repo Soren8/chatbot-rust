@@ -141,7 +141,8 @@ cannot be steered. A `Review {entered: true}` item follows `TurnStarted`; the
 child's history is discarded, and a completed review records only its final
 answer into the parent history as a `<review_result>` user message, alongside
 `Review {entered: false, review: {summary}}` before `TurnCompleted`. Findings
-are not parsed into `ReviewOutput.findings` yet.
+are parsed from final-answer lines containing `path:line` references into
+`ReviewOutput.findings`, with optional line ranges retained as `end_line`.
 
 ## 2. The turn loop
 
