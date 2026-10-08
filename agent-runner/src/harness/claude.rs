@@ -10,9 +10,9 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 use super::jsonl::{JsonlDecoder, JsonlError};
+pub use super::NormalizedEvent;
 
 const STDERR_LIMIT: usize = 256 * 1024;
-const RAW_LIMIT: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeTurn {
@@ -58,25 +58,6 @@ pub fn user_message_line(text: &str) -> String {
         "{}\n",
         json!({"type":"user", "message":{"role":"user", "content":[{"type":"text", "text":text}]}})
     )
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct NormalizedEvent {
-    pub body: Value,
-    pub provider_ids: Value,
-    pub raw: Option<Value>,
-}
-
-impl NormalizedEvent {
-    fn new(body: Value, provider_ids: Value, raw: Option<Value>) -> Self {
-        let raw = raw
-            .filter(|value| serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= RAW_LIMIT));
-        Self {
-            body,
-            provider_ids,
-            raw,
-        }
-    }
 }
 
 pub struct ClaudeMapper {
