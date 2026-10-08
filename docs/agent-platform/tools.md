@@ -320,7 +320,7 @@ The runner implementation is exposed in `agent_runner::tools`: `exec.rs`
 implements pipes-mode command sessions (64 sessions, 1 MiB output ring,
 250–30,000 ms yields, 5,000 ms empty-poll floor, output truncation, and
 process-group termination); `files.rs` implements `read_file`, `list_dir`, and
-`grep_files`. PTY mode and the 300 s idle timeout are not implemented yet.
+`grep_files`. PTY mode and the 300 s idle timeout are not implemented yet. Expired background sessions are reaped lazily on exec and poll calls and periodically in the background; their process groups are killed, and later `write_stdin` calls return `session not found`.
 `list_dir` omits `.git` and filters gitignored entries when available; grep uses
 the system `grep` executable. Runner-side dispatch accepts native tool calls,
 keeps exec sessions per thread, confines every tool to the call's `env.cwd`, and

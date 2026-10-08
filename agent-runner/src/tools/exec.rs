@@ -37,6 +37,7 @@ struct Session {
 #[derive(Clone)]
 pub struct ExecSessions {
     state: Arc<tokio::sync::Mutex<State>>,
+    idle_timeout: Duration,
 }
 
 struct State {
@@ -52,12 +53,27 @@ impl Default for ExecSessions {
 
 impl ExecSessions {
     pub fn new() -> Self {
-        Self {
-            state: Arc::new(tokio::sync::Mutex::new(State {
-                sessions: HashMap::new(),
-                next_id: 1,
-            })),
-        }
+        Self::with_idle_timeout(Duration::from_secs(300))
+    }
+
+    pub fn with_idle_timeout(idle: Duration) -> Self {
+        let state = Arc::new(tokio::sync::Mutex::new(State {
+            sessions: HashMap::new(),
+            next_id: 1,
+        }));
+        let weak = Arc::downgrade(&state);
+        let sweep_interval = (idle / 2).min(Duration::from_secs(30)).max(Duration::from_millis(1));
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(sweep_interval);
+            loop {
+                interval.tick().await;
+                let Some(state) = weak.upgrade() else {
+                    break;
+                };
+                reap_idle(&state, idle).await;
+            }
+        });
+        Self { state, idle_timeout: idle }
     }
 
     pub async fn exec_command(&self, input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
@@ -65,6 +81,7 @@ impl ExecSessions {
     }
 
     pub async fn exec_command_with_context(&self, input: Value, root: &Path, default_cwd: &Path, context: &ExecContext) -> ToolOutcome {
+        reap_idle(&self.state, self.idle_timeout).await;
         let ExecContext { sandbox: sandbox_mode, profile, network, env, hidden, probe_error } = context;
         let parsed = match parse_exec(&input) {
             Ok(value) => value,
@@ -197,6 +214,7 @@ impl ExecSessions {
             Err(error) => return ToolOutcome::new(error, false),
         };
         let mut state = self.state.lock().await;
+        reap_idle_locked(&mut state, self.idle_timeout).await;
         let session = match state.sessions.get_mut(&parsed.id) {
             Some(session) => session,
             None => return ToolOutcome::new("session not found", false),
@@ -428,6 +446,25 @@ fn format_output(
     text.push_str(&output);
     ToolOutcome::new(text, success)
 }
+async fn reap_idle(state: &Arc<tokio::sync::Mutex<State>>, idle: Duration) {
+    let mut state = state.lock().await;
+    reap_idle_locked(&mut state, idle).await;
+}
+
+async fn reap_idle_locked(state: &mut State, idle: Duration) {
+    let expired: Vec<u64> = state
+        .sessions
+        .iter()
+        .filter(|(_, session)| session.last_used.elapsed() >= idle)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in expired {
+        if let Some(mut session) = state.sessions.remove(&id) {
+            terminate(&mut session.child).await;
+        }
+    }
+}
+
 async fn terminate(child: &mut Child) {
     #[cfg(unix)]
     {
