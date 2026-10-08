@@ -19,7 +19,7 @@
 
   function initialState(thread) {
     return { thread: thread || null, last_seq: 0, turns: [], items: {}, pending: {}, diff: null, usage: null,
-      rate_limits: null, status: thread && thread.status ? thread.status : null, lost_ranges: [], gap: null, stream_error: null };
+      rate_limits: null, status: thread && thread.status ? thread.status : null, lost_ranges: [], stream_error: null };
   }
 
   function fromSnapshot(snapshot) {
@@ -122,10 +122,6 @@
 
     if (!event || typeof event.seq !== 'number') return state;
     if (event.seq <= state.last_seq) return state;
-    if (state.last_seq !== 0 && event.seq !== state.last_seq + 1) {
-      state.gap = { after_seq: state.last_seq };
-      return state;
-    }
     var body = event.body || event;
     var type = body.type || event.type;
     if (!type) { state.last_seq = event.seq; return state; }
@@ -243,7 +239,6 @@
         break;
     }
     state.last_seq = event.seq;
-    state.gap = null;
     return state;
   }
 

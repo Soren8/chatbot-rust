@@ -12,15 +12,15 @@ function apply(state, seq, type, fields, turnId) {
   return reducer.reduce(state, event(seq, type, fields, turnId));
 }
 
-function testDuplicateAndGap() {
-  let state = apply(reducer.initialState(), 1, 'thread_status_changed', { status: 'running' });
-  const duplicate = apply(state, 1, 'thread_status_changed', { status: 'idle' });
+function testDuplicateAndSequenceJump() {
+  let state = apply(reducer.initialState(), 5, 'thread_status_changed', { status: 'running' });
+  const duplicate = apply(state, 5, 'thread_status_changed', { status: 'idle' });
   assert.equal(duplicate.status, 'running');
-  assert.equal(duplicate.last_seq, 1);
-  const gap = apply(state, 3, 'thread_status_changed', { status: 'failed' });
-  assert.deepEqual(gap.gap, { after_seq: 1 });
-  assert.equal(gap.last_seq, 1);
-  assert.equal(gap.status, 'running');
+  assert.equal(duplicate.last_seq, 5);
+  const jumped = apply(state, 8, 'thread_status_changed', { status: 'failed' });
+  assert.equal(jumped.last_seq, 8);
+  assert.equal(jumped.status, 'failed');
+  assert.equal(Object.hasOwn(jumped, 'gap'), false);
 }
 
 function testThreadTurnAndItems() {
@@ -116,7 +116,7 @@ function testImmutability() {
 }
 
 const cases = [
-  ['duplicate and gap', testDuplicateAndGap],
+  ['duplicate and sequence jump', testDuplicateAndSequenceJump],
   ['thread turn and item lifecycle', testThreadTurnAndItems],
   ['delta families and placeholder', testDeltaFamiliesAndPlaceholder],
   ['completed item replaces and clears deltas', testCompletedReplacesAndClearsDeltas],
