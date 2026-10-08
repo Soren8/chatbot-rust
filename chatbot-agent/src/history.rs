@@ -169,6 +169,10 @@ fn estimate_item(item: &ResponseItem) -> u64 {
         .unwrap_or(0)
 }
 
+pub fn estimate_item_tokens(item: &ResponseItem) -> u64 {
+    estimate_item(item)
+}
+
 fn replace_images(item: &mut ResponseItem) {
     match item {
         ResponseItem::Message { content, .. } => replace_content_images(content),

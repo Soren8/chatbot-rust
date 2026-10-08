@@ -22,4 +22,11 @@ pub trait EventSink: Send + Sync {
         history: Vec<HistoryEntry>,
         events: Vec<EventBody>,
     ) -> SinkFuture<'a>;
+    /// Replace the model history (after compaction) and emit events atomically.
+    fn replace<'a>(
+        &'a self,
+        turn_id: TurnId,
+        history: Vec<HistoryEntry>,
+        events: Vec<EventBody>,
+    ) -> SinkFuture<'a>;
 }

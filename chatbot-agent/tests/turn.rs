@@ -1,187 +1,21 @@
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use chatbot_agent::{
-    client::{ModelClient, ModelError, ResponseStream, StreamFuture},
-    history::{ContextManager, HistoryEntry, PromptCaps},
+    client::ModelError,
+    history::ContextManager,
     model::{
-        CallId, ContentItem, MessagePhase, Prompt, ResponseEvent, ResponseItem, Role,
-        ToolOutputPayload, ToolSpec, WireOptions,
+        CallId, ContentItem, MessagePhase, ResponseEvent, ResponseItem, Role, ToolOutputPayload,
+        ToolSpec,
     },
-    sink::{EventSink, SinkFuture},
+    sink::EventSink,
     tools::{ToolFuture, ToolInvocation, ToolResult, ToolRouter},
-    turn::{TurnConfig, TurnDeps, TurnInputQueue, run_turn},
+    turn::{run_turn, TurnInputQueue},
 };
-use chatbot_core::{
-    agent_log::TurnId,
-    agent_thread::{EventBody, ThreadItem, TokenUsage, TurnStatus, UserInput},
-};
-use futures_util::stream;
+use chatbot_core::agent_thread::{EventBody, ThreadItem, TurnStatus, UserInput};
 use tokio_util::sync::CancellationToken;
 
-struct ScriptedClient {
-    scripts: Mutex<VecDeque<Result<Vec<Result<ResponseEvent, ModelError>>, ModelError>>>,
-    prompts: Mutex<Vec<Prompt>>,
-}
-
-impl ScriptedClient {
-    fn new(scripts: Vec<Result<Vec<Result<ResponseEvent, ModelError>>, ModelError>>) -> Self {
-        Self {
-            scripts: Mutex::new(scripts.into()),
-            prompts: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl ModelClient for ScriptedClient {
-    fn stream<'a>(&'a self, prompt: &'a Prompt, _: &'a WireOptions) -> StreamFuture<'a> {
-        Box::pin(async move {
-            self.prompts.lock().unwrap().push(prompt.clone());
-            let script = self
-                .scripts
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("missing script")?;
-            Ok(Box::pin(stream::iter(script)) as ResponseStream)
-        })
-    }
-}
-
-#[derive(Default)]
-struct RecordingSink {
-    events: Mutex<Vec<EventBody>>,
-    records: Mutex<Vec<HistoryEntry>>,
-}
-
-impl EventSink for RecordingSink {
-    fn emit<'a>(&'a self, _: TurnId, events: Vec<EventBody>) -> SinkFuture<'a> {
-        Box::pin(async move {
-            self.events.lock().unwrap().extend(events);
-            Ok(())
-        })
-    }
-
-    fn record<'a>(
-        &'a self,
-        _: TurnId,
-        history: Vec<HistoryEntry>,
-        events: Vec<EventBody>,
-    ) -> SinkFuture<'a> {
-        Box::pin(async move {
-            self.records.lock().unwrap().extend(history);
-            self.events.lock().unwrap().extend(events);
-            Ok(())
-        })
-    }
-}
-
-struct FakeTools;
-
-impl ToolRouter for FakeTools {
-    fn specs(&self) -> Vec<ToolSpec> {
-        Vec::new()
-    }
-    fn is_parallel_safe(&self, _: &str) -> bool {
-        true
-    }
-    fn dispatch(
-        &self,
-        call: ToolInvocation,
-        _: Arc<dyn EventSink>,
-        cancel: CancellationToken,
-    ) -> ToolFuture {
-        Box::pin(async move {
-            if call.name == "slow" {
-                tokio::select! {
-                    _ = cancel.cancelled() => ToolResult { output: ToolOutputPayload::Text("aborted".into()), success: false },
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => ToolResult { output: ToolOutputPayload::Text("done".into()), success: true },
-                }
-            } else {
-                ToolResult {
-                    output: ToolOutputPayload::Text("done".into()),
-                    success: true,
-                }
-            }
-        })
-    }
-}
-
-fn setup(
-    scripts: Vec<Result<Vec<Result<ResponseEvent, ModelError>>, ModelError>>,
-) -> (
-    TurnConfig,
-    TurnDeps,
-    Arc<ScriptedClient>,
-    Arc<RecordingSink>,
-) {
-    let client = Arc::new(ScriptedClient::new(scripts));
-    let sink = Arc::new(RecordingSink::default());
-    let config = TurnConfig {
-        turn_id: TurnId::new(),
-        ordinal: 1,
-        model: "model".into(),
-        instructions: "instructions".into(),
-        wire: WireOptions {
-            model: "model".into(),
-            supports_custom_tools: true,
-            supports_reasoning_items: true,
-            tool_results_as_user_messages: false,
-        },
-        caps: PromptCaps {
-            provider: "test".into(),
-            accepts_images: true,
-            accepts_other_items: true,
-            tool_output_token_cap: 10_000,
-        },
-        parallel_tool_calls: true,
-        reasoning_effort: None,
-        prompt_cache_key: None,
-        max_output_tokens: None,
-        compaction_limit: None,
-        max_stream_retries: 1,
-        retry_base_delay: Duration::from_millis(1),
-        retry_max_delay: Duration::from_millis(5),
-        max_steps: 20,
-    };
-    let deps = TurnDeps {
-        client: client.clone(),
-        tools: Arc::new(FakeTools),
-        sink: sink.clone(),
-        now_ms: Arc::new(|| 1_000),
-    };
-    (config, deps, client, sink)
-}
-
-fn completed() -> ResponseEvent {
-    ResponseEvent::Completed {
-        response_id: None,
-        usage: TokenUsage {
-            input: 2,
-            output: 3,
-            ..TokenUsage::default()
-        },
-        end_turn: Some(true),
-    }
-}
-
-fn message(text: &str) -> ResponseEvent {
-    ResponseEvent::OutputItemDone(ResponseItem::Message {
-        id: Some("m_0".into()),
-        role: Role::Assistant,
-        content: vec![ContentItem::OutputText(text.into())],
-        phase: Some(MessagePhase::FinalAnswer),
-    })
-}
-
-fn input() -> Vec<UserInput> {
-    vec![UserInput::Text {
-        text: "hello".into(),
-    }]
-}
+mod common;
+use common::{completed, input, message, setup};
 
 #[tokio::test]
 async fn text_turn_records_history_and_lifecycle() {
@@ -259,18 +93,22 @@ async fn retryable_stream_error_retries_then_completes() {
     )
     .await;
     assert_eq!(outcome.status, TurnStatus::Completed);
-    assert!(
-        sink.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| matches!(event, EventBody::StreamError { attempt: 1, .. }))
-    );
+    assert!(sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event, EventBody::StreamError { attempt: 1, .. })));
 }
 
 #[tokio::test]
-async fn context_limit_fails_before_sampling() {
-    let (mut cfg, deps, client, sink) = setup(Vec::new());
+async fn preturn_compaction_fails_on_empty_history() {
+    let (mut cfg, deps, client, sink) = setup(vec![
+        Err(ModelError::ContextWindowExceeded),
+        Err(ModelError::ContextWindowExceeded),
+        Err(ModelError::ContextWindowExceeded),
+        Err(ModelError::ContextWindowExceeded),
+    ]);
     cfg.compaction_limit = Some(0);
     let mut history = ContextManager::new();
     let outcome = run_turn(
@@ -286,14 +124,13 @@ async fn context_limit_fails_before_sampling() {
         outcome.status,
         TurnStatus::Failed(chatbot_core::agent_thread::TurnError::ContextWindowExceeded)
     );
-    assert!(client.prompts.lock().unwrap().is_empty());
-    assert!(
-        sink.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| matches!(event, EventBody::Error { .. }))
-    );
+    assert_eq!(client.prompts.lock().unwrap().len(), 1);
+    assert!(sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event, EventBody::Error { .. })));
 }
 
 #[tokio::test]
@@ -422,7 +259,12 @@ async fn non_parallel_safe_call_blocks_calls_before_and_after() {
 
 #[tokio::test]
 async fn model_context_error_is_typed() {
-    let (cfg, deps, _, _) = setup(vec![Err(ModelError::ContextWindowExceeded)]);
+    let (cfg, deps, _, _) = setup(vec![
+        Err(ModelError::ContextWindowExceeded),
+        Err(ModelError::ContextWindowExceeded),
+        Err(ModelError::ContextWindowExceeded),
+        Err(ModelError::ContextWindowExceeded),
+    ]);
     let mut history = ContextManager::new();
     let outcome = run_turn(
         &cfg,
@@ -653,6 +495,100 @@ async fn interruption_does_not_duplicate_already_recorded_tool_output() {
 }
 
 #[tokio::test]
+async fn follow_up_compacts_before_next_sampling_step() {
+    let tool_call = ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
+        id: None,
+        call_id: CallId("compact-tool".into()),
+        name: "tool".into(),
+        namespace: None,
+        arguments: "{}".into(),
+    });
+    let (mut cfg, deps, client, sink) = setup(vec![
+        Ok(vec![Ok(tool_call), Ok(completed())]),
+        Ok(vec![Ok(message("handoff")), Ok(completed())]),
+        Ok(vec![Ok(message("done")), Ok(completed())]),
+    ]);
+    cfg.compaction_limit = Some(1);
+    let mut history = ContextManager::new();
+    let outcome = run_turn(
+        &cfg,
+        &deps,
+        &mut history,
+        input(),
+        &TurnInputQueue::default(),
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert!(sink.records.lock().unwrap().iter().any(|entry| matches!(
+        entry.item,
+        ResponseItem::Compaction { .. }
+    )));
+    let prompts = client.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert!(matches!(
+        prompts[2].input.first(),
+        Some(ResponseItem::Message { role: Role::User, .. })
+    ));
+    assert!(prompts[2]
+        .input
+        .iter()
+        .any(|item| matches!(item, ResponseItem::Compaction { .. })));
+}
+
+#[tokio::test]
+async fn sampling_context_error_compacts_and_retries_step() {
+    let (cfg, deps, client, sink) = setup(vec![
+        Err(ModelError::ContextWindowExceeded),
+        Ok(vec![Ok(message("handoff")), Ok(completed())]),
+        Ok(vec![Ok(message("answer")), Ok(completed())]),
+    ]);
+    let mut history = ContextManager::new();
+    let outcome = run_turn(
+        &cfg,
+        &deps,
+        &mut history,
+        input(),
+        &TurnInputQueue::default(),
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_eq!(client.prompts.lock().unwrap().len(), 3);
+    assert!(sink.records.lock().unwrap().iter().any(|entry| matches!(
+        entry.item,
+        ResponseItem::Compaction { .. }
+    )));
+}
+
+#[tokio::test]
+async fn repeated_sampling_context_error_after_compaction_fails() {
+    let (cfg, deps, client, _) = setup(vec![
+        Err(ModelError::ContextWindowExceeded),
+        Ok(vec![Ok(message("handoff")), Ok(completed())]),
+        Err(ModelError::ContextWindowExceeded),
+    ]);
+    let mut history = ContextManager::new();
+    let outcome = run_turn(
+        &cfg,
+        &deps,
+        &mut history,
+        input(),
+        &TurnInputQueue::default(),
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(
+        outcome.status,
+        TurnStatus::Failed(chatbot_core::agent_thread::TurnError::ContextWindowExceeded)
+    );
+    assert_eq!(client.prompts.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn exhausted_retry_fails_provider_unavailable() {
     let (mut cfg, deps, _, sink) = setup(vec![
         Ok(vec![Err(ModelError::Retryable {
@@ -681,11 +617,10 @@ async fn exhausted_retry_fails_provider_unavailable() {
             attempts: 2
         })
     );
-    assert!(
-        sink.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| matches!(event, EventBody::Error { .. }))
-    );
+    assert!(sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event, EventBody::Error { .. })));
 }

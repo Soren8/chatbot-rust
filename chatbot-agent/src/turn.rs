@@ -13,12 +13,13 @@ use chatbot_core::{
         TurnStatus, TurnSummary, UserInput, UserMessageKind,
     },
 };
-use futures_util::{StreamExt, stream::FuturesOrdered};
+use futures_util::{stream::FuturesOrdered, StreamExt};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     client::{ModelClient, ModelError, ResponseStream},
+    compact::{compact, CompactionError},
     history::{ContextManager, HistoryEntry, PromptCaps},
     model::{
         CallId, ContentItem, ImageRef, MessagePhase, Prompt, ResponseEvent, ResponseItem, Role,
@@ -294,14 +295,33 @@ pub async fn run_turn(
         .compaction_limit
         .is_some_and(|limit| history.estimated_tokens() >= limit)
     {
-        return finish(
-            cfg,
-            deps,
-            started,
-            fail(TurnError::ContextWindowExceeded, usage, last_agent_message),
-            Some(TurnError::ContextWindowExceeded),
-        )
-        .await;
+        match compact(cfg, deps, history, ids.allocate(cfg), &cancel).await {
+            Ok(outcome) => usage.add(&outcome.usage),
+            Err(CompactionError::Interrupted) => {
+                return finish(
+                    cfg,
+                    deps,
+                    started,
+                    TurnOutcome {
+                        status: TurnStatus::Interrupted,
+                        usage,
+                        last_agent_message,
+                    },
+                    None,
+                )
+                .await;
+            }
+            Err(CompactionError::Failed(error)) => {
+                return finish(
+                    cfg,
+                    deps,
+                    started,
+                    fail(error.clone(), usage, last_agent_message),
+                    Some(error),
+                )
+                .await;
+            }
+        }
     }
     let (entry, event) = user_item(input, ids.allocate(cfg), UserMessageKind::Initial);
     if record(cfg, deps, history, vec![entry], vec![event])
@@ -329,6 +349,7 @@ pub async fn run_turn(
     let mut terminal_error = None;
     let mut final_status = TurnStatus::Completed;
     let mut step = 0;
+    let mut compacted_this_step = false;
     loop {
         if cancel.is_cancelled() {
             final_status = TurnStatus::Interrupted;
@@ -384,13 +405,26 @@ pub async fn run_turn(
         {
             Ok(result) => {
                 if result.needs_follow_up {
+                    compacted_this_step = false;
                     if cfg
                         .compaction_limit
                         .is_some_and(|limit| history.estimated_tokens() >= limit)
                     {
-                        terminal_error = Some(TurnError::ContextWindowExceeded);
-                        final_status = TurnStatus::Failed(TurnError::ContextWindowExceeded);
-                        break;
+                        match compact(cfg, deps, history, ids.allocate(cfg), &cancel).await {
+                            Ok(outcome) => {
+                                usage.add(&outcome.usage);
+                                compacted_this_step = true;
+                            }
+                            Err(CompactionError::Interrupted) => {
+                                final_status = TurnStatus::Interrupted;
+                                break;
+                            }
+                            Err(CompactionError::Failed(error)) => {
+                                terminal_error = Some(error.clone());
+                                final_status = TurnStatus::Failed(error);
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -398,6 +432,23 @@ pub async fn run_turn(
                     continue;
                 }
                 break;
+            }
+            Err(SamplingFailure::Failure(TurnError::ContextWindowExceeded))
+                if !compacted_this_step =>
+            {
+                match compact(cfg, deps, history, ids.allocate(cfg), &cancel).await {
+                    Ok(outcome) => usage.add(&outcome.usage),
+                    Err(CompactionError::Interrupted) => {
+                        final_status = TurnStatus::Interrupted;
+                        break;
+                    }
+                    Err(CompactionError::Failed(error)) => {
+                        final_status = TurnStatus::Failed(error.clone());
+                        terminal_error = Some(error);
+                        break;
+                    }
+                }
+                compacted_this_step = true;
             }
             Err(SamplingFailure::Interrupted) => {
                 final_status = TurnStatus::Interrupted;
@@ -428,7 +479,7 @@ pub async fn run_turn(
     .await
 }
 
-enum SamplingFailure {
+pub(crate) enum SamplingFailure {
     Interrupted,
     Failure(TurnError),
 }
@@ -503,7 +554,7 @@ async fn run_sampling(
     }
 }
 
-async fn retry(
+pub(crate) async fn retry(
     cfg: &TurnConfig,
     deps: &TurnDeps,
     message: &str,
@@ -533,7 +584,7 @@ async fn retry(
     tokio::select! { _ = cancel.cancelled() => Err(()), _ = sleep(delay) => Ok(()) }
 }
 
-fn map_error(error: ModelError) -> SamplingFailure {
+pub(crate) fn map_error(error: ModelError) -> SamplingFailure {
     match error {
         ModelError::ContextWindowExceeded => {
             SamplingFailure::Failure(TurnError::ContextWindowExceeded)
