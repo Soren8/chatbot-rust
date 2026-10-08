@@ -318,7 +318,9 @@ implements pipes-mode command sessions (64 sessions, 1 MiB output ring,
 process-group termination); `files.rs` implements `read_file`, `list_dir`, and
 `grep_files`. PTY mode and the 300 s idle timeout are not implemented yet.
 `list_dir` omits `.git` and filters gitignored entries when available; grep uses
-the system `grep` executable.
+the system `grep` executable. Runner-side dispatch accepts native tool calls,
+keeps exec sessions per thread, confines every tool to the call's `env.cwd`, and
+supports cancelling in-flight calls with `ToolCancel`.
 
 ### 4.3 User shell commands
 

@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_runner_protocol::{
-    CallId, FrameDecoder, FrameId, GitOpKind, IssuedIds, PROTOCOL_VERSION, ProtocolViolation,
-    PtySessionId, RunnerBody, RunnerFrame, encode_frame,
+    FrameDecoder, FrameId, GitOpKind, IssuedIds, PROTOCOL_VERSION, ProtocolViolation, PtySessionId,
+    RunnerBody, RunnerFrame, encode_frame,
 };
+pub use agent_runner_protocol::{CallId, EnvironmentSpec, ThreadId, ToolOutput, TurnId};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
@@ -290,6 +291,40 @@ impl RunnerClient {
             Ok(Err(_)) => Err(ClientError::Disconnected),
             Ok(Ok(result)) => result,
         }
+    }
+
+    pub async fn tool_call(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        call_id: CallId,
+        tool: impl Into<String>,
+        input: Value,
+        env: EnvironmentSpec,
+        limit: Duration,
+    ) -> Result<ToolOutput, ClientError> {
+        self.inner.issued.lock().unwrap().issue_call(call_id.clone());
+        let result = self.request_within(
+            RunnerBody::ToolCall {
+                thread_id,
+                turn_id,
+                call_id: call_id.clone(),
+                tool: tool.into(),
+                input,
+                env,
+                deadline: Value::Null,
+            },
+            limit,
+        ).await;
+        self.inner.issued.lock().unwrap().complete_call(&call_id);
+        match result? {
+            RunnerBody::ToolResult { output, .. } => Ok(output),
+            _ => Err(ClientError::Frame("unexpected tool reply".to_owned())),
+        }
+    }
+
+    pub async fn tool_cancel(&self, call_id: CallId) -> Result<(), ClientError> {
+        self.fire_and_forget_body(RunnerBody::ToolCancel { call_id }).await
     }
 
     pub async fn snapshot(

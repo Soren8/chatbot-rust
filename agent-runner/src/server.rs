@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_runner_protocol::{
@@ -9,16 +10,33 @@ use agent_runner_protocol::{
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use serde_json::json;
+use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::time;
 
 use zeroize::Zeroizing;
 
 use crate::harness::session::{HarnessPrograms, HarnessSessions};
+use crate::tools::{self, ToolOutcome};
+use crate::tools::exec::ExecSessions;
 use crate::{git, PtyEvent, PtyManager, PtySpawn};
+
+struct ToolCalls {
+    sessions: tokio::sync::Mutex<HashMap<String, Arc<ExecSessions>>>,
+    cancellations: Arc<tokio::sync::Mutex<HashMap<String, watch::Sender<bool>>>>,
+}
+
+impl Default for ToolCalls {
+    fn default() -> Self {
+        Self {
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            cancellations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -130,12 +148,13 @@ where
 
     let mut heartbeat = time::interval(config.heartbeat.max(Duration::from_millis(1)));
     let harnesses = HarnessSessions::default();
+    let tool_calls = ToolCalls::default();
     heartbeat.tick().await;
     let result = loop {
         tokio::select! {
             frame = read_frame(&mut reader, &mut decoder) => {
                 match frame {
-                    Ok(frame) => handle_frame(frame, &config, &ptys, &harnesses, &tx).await,
+                    Ok(frame) => handle_frame(frame, &config, &ptys, &harnesses, &tool_calls, &tx).await,
                     Err(ServeError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
                         break Ok(());
                     }
@@ -154,6 +173,12 @@ where
     };
 
     harnesses.stop_all().await;
+    for cancel in tool_calls.cancellations.lock().await.values() {
+        let _ = cancel.send(true);
+    }
+    for sessions in tool_calls.sessions.lock().await.values() {
+        sessions.kill_all().await;
+    }
     writer_task.abort();
     result
 }
@@ -163,10 +188,54 @@ async fn handle_frame(
     config: &RunnerConfig,
     ptys: &PtyManager,
     harnesses: &HarnessSessions,
+    tool_calls: &ToolCalls,
     tx: &mpsc::Sender<Outbound>,
 ) {
     let reply_to = Some(frame.id);
     match frame.body {
+        RunnerBody::ToolCall { thread_id, call_id, tool, input, env, .. } => {
+            let sessions = {
+                let mut sessions = tool_calls.sessions.lock().await;
+                sessions
+                    .entry(thread_id.0)
+                    .or_insert_with(|| Arc::new(ExecSessions::new()))
+                    .clone()
+            };
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            tool_calls.cancellations.lock().await.insert(call_id.0.clone(), cancel_tx);
+            let tool_calls_cancel = tool_calls.cancellations.clone();
+            let tx = tx.clone();
+            let reply_id = frame.id;
+            tokio::spawn(async move {
+                let root = PathBuf::from(env.cwd);
+                let outcome = tokio::select! {
+                    _ = cancel_rx.changed() => ToolOutcome::new("cancelled", false),
+                    outcome = async {
+                        match tool.as_str() {
+                            "exec_command" => sessions.exec_command(input, &root, &root).await,
+                            "write_stdin" => sessions.write_stdin(input, &root, &root).await,
+                            "read_file" => tools::files::read_file(input, &root, &root).await,
+                            "list_dir" => tools::files::list_dir(input, &root, &root).await,
+                            "grep_files" => tools::files::grep_files(input, &root, &root).await,
+                            _ => ToolOutcome::new(format!("unknown tool {tool}"), false),
+                        }
+                    } => outcome,
+                };
+                tool_calls_cancel.lock().await.remove(&call_id.0);
+                let output = agent_runner_protocol::ToolOutput {
+                    model: Value::String(outcome.model),
+                    item: outcome.item,
+                    success: outcome.success,
+                    history_token_cap: None,
+                };
+                let _ = send(&tx, Some(reply_id), RunnerBody::ToolResult { call_id, output }).await;
+            });
+        }
+        RunnerBody::ToolCancel { call_id } => {
+            if let Some(cancel) = tool_calls.cancellations.lock().await.get(&call_id.0) {
+                let _ = cancel.send(true);
+            }
+        }
         RunnerBody::PtyOpen {
             session_id,
             cwd,
