@@ -6,7 +6,7 @@ use chatbot_core::{
     agent_log::{
         CustodyMode, LogError, NewThread, RuntimeKind, ThreadId, ThreadIndex, ThreadStatus,
     },
-    agent_thread::{self, EventBody, EventOrigin, ThreadSettings, ThreadSummary},
+    agent_thread::{self, Answer, EventBody, EventOrigin, ThreadSettings, ThreadSummary},
     config::PrivacyLevel,
     enc_key::EncryptionKey,
 };
@@ -190,6 +190,41 @@ async fn view_blocking(
             )
         })?
         .map_err(map_log)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserInputAnswer {
+    answers: Vec<Answer>,
+}
+
+pub async fn answer_user_input(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let hub = hub(&services)?;
+    let data = mutation_context(&services, &parts.headers)?;
+    let verified = authorized(&services, &data)?;
+    let answer: UserInputAnswer = parse(body).await?;
+    let thread_id = parse_id(&parts.uri)?;
+    let request_id = parse_request_id(&parts.uri)?;
+    let loaded = hub
+        .load(verified.username(), thread_id, verified.key())
+        .await
+        .map_err(map_log)?;
+    match loaded.requests.answer(request_id, answer.answers).map_err(map_log)? {
+        true => json_response(StatusCode::OK, json!({"accepted":true})),
+        false => Err(api_error(StatusCode::NOT_FOUND, "request_not_found")),
+    }
+}
+
+pub async fn pending_requests(request: Request<Body>) -> Result<Response<Body>, HttpError> {
+    let services = AppServices::from_extensions(request.extensions());
+    let cookie = extract_cookie(request.headers());
+    let data = context(&services, request.headers(), cookie.as_deref())?;
+    let verified = authorized(&services, &data)?;
+    let hub = hub(&services)?;
+    let requests = hub.log().pending(verified.username()).map_err(map_log)?;
+    json_response(StatusCode::OK, json!({"requests":requests}))
 }
 
 pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError> {
@@ -555,6 +590,12 @@ fn parse_id(uri: &Uri) -> Result<ThreadId, HttpError> {
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_id"))
 }
 
+fn parse_request_id(uri: &Uri) -> Result<chatbot_core::agent_log::RequestId, HttpError> {
+    let raw = uri.path().rsplit('/').next().unwrap_or("");
+    serde_json::from_str::<chatbot_core::agent_log::RequestId>(&format!("\"{raw}\""))
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_request_id"))
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -720,6 +761,9 @@ pub async fn interrupt_turn(request: Request<Body>) -> Result<Response<Body>, Ht
         .map_err(map_log)?;
     let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
     let accepted = actor.interrupt(turn_id).await;
+    if accepted {
+        loaded.requests.cancel_turn(turn_id);
+    }
     json_response(StatusCode::ACCEPTED, json!({"accepted":accepted}))
 }
 

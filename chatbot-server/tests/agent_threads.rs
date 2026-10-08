@@ -648,3 +648,88 @@ where
         pending.extend_from_slice(&frame);
     }
 }
+
+#[tokio::test]
+async fn user_input_requests_are_listed_and_answered_by_owner_only() {
+    use chatbot_agent::requests::{UserInputBroker, UserInputRequest};
+    use chatbot_core::agent_log::{RequestId, ThreadId, TurnId};
+
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let bob = setup.actor(BOB, KEY_B);
+    let created = setup.create(&alice, "Questions", "model-a").await;
+    let path = thread_path(&created);
+    let thread_id: ThreadId =
+        serde_json::from_value(created["thread"]["id"].clone()).unwrap();
+    let key = chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap();
+    let loaded = setup.hub.load(ALICE, thread_id, &key).await.unwrap();
+    let request_id = RequestId::new();
+    let future = loaded.requests.ask(
+        TurnId::new(),
+        UserInputRequest {
+            request_id,
+            questions: vec![],
+        },
+    );
+
+    let (status, listed) = setup
+        .call(Some(&alice), Method::GET, "/requests", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["requests"].as_array().unwrap().len(), 1);
+    let (status, listed) = setup
+        .call(Some(&bob), Method::GET, "/requests", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(listed["requests"].as_array().unwrap().is_empty());
+
+    let answer = json!({"answers":[{"question_id":"q","selected":["yes"],"text":null}]});
+    let (status, _) = setup
+        .call(
+            Some(&bob),
+            Method::POST,
+            &format!("{path}/user_input/{request_id}"),
+            answer.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, error) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{path}/user_input/{}", RequestId::new()),
+            answer.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"], "request_not_found");
+    let (status, error) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{path}/user_input/not-an-id"),
+            answer.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+
+    let (status, result) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{path}/user_input/{request_id}"),
+            answer,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let answers = timeout(Duration::from_secs(3), future)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answers[0].question_id, "q");
+    let (_, listed) = setup
+        .call(Some(&alice), Method::GET, "/requests", Value::Null)
+        .await;
+    assert!(listed["requests"].as_array().unwrap().is_empty());
+}

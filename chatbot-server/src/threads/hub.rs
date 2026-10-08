@@ -21,6 +21,7 @@ pub struct LoadedThread {
     pub run_key: RunKey,
     append: AsyncMutex<()>,
     actor: AsyncMutex<Option<super::actor::ThreadActor>>,
+    pub requests: Arc<super::requests::ServerRequestBroker>,
     pub events: broadcast::Sender<Arc<ThreadEvent>>,
 }
 
@@ -62,6 +63,7 @@ impl ThreadHub {
             run_key,
             append: AsyncMutex::new(()),
             actor: AsyncMutex::new(None),
+            requests: Arc::new(super::requests::ServerRequestBroker::new(owner.to_owned(), id, self.log.clone())),
             events: broadcast::channel(1024).0,
         });
         let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());

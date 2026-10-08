@@ -144,8 +144,13 @@ fn start_run(
         now_ms: Arc::new(now_ms),
     });
     let tools = ToolRegistry::new();
-    let handlers: Vec<Arc<dyn ToolHandler>> =
-        vec![Arc::new(chatbot_agent::builtin::UpdatePlanTool::new())];
+    let handlers: Vec<Arc<dyn ToolHandler>> = vec![
+        Arc::new(chatbot_agent::builtin::UpdatePlanTool::new()),
+        Arc::new(chatbot_agent::builtin::RequestUserInputTool::new(
+            thread.requests.clone(),
+            std::time::Duration::from_secs(30 * 60),
+        )),
+    ];
     tools.register(RegistrationSource::Builtin, handlers);
     let deps = chatbot_agent::turn::TurnDeps {
         client: provider.client.clone(),

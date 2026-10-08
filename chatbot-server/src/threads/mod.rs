@@ -1,10 +1,11 @@
 pub mod actor;
 pub mod hub;
 pub mod provider;
+pub mod requests;
 mod routes;
 pub mod sink;
 
 pub use routes::{
-    compact_thread, create, delete, events, get, interrupt_turn, list, patch, start_turn,
-    steer_turn,
+    compact_thread, create, delete, events, get, interrupt_turn, list, patch, pending_requests,
+    answer_user_input, start_turn, steer_turn,
 };
