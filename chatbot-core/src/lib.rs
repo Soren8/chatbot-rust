@@ -11,6 +11,7 @@ pub mod config_source;
 pub mod logging;
 pub mod enc_key;
 mod fernet_crypto;
+pub mod github;
 pub mod history;
 /// Permanent pre-redb `sets.json` migration surface — do not remove casually.
 pub mod legacy_sets_json;

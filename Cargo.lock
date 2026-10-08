@@ -415,6 +415,7 @@ dependencies = [
  "redb 4.3.0",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_ignored",
  "serde_json",
