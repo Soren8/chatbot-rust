@@ -312,6 +312,14 @@ handle exec_command:
 - Sessions do not survive runner restart; the next `write_stdin` returns
   `session not found (runner restarted)`.
 
+The runner implementation is exposed in `agent_runner::tools`: `exec.rs`
+implements pipes-mode command sessions (64 sessions, 1 MiB output ring,
+250–30,000 ms yields, 5,000 ms empty-poll floor, output truncation, and
+process-group termination); `files.rs` implements `read_file`, `list_dir`, and
+`grep_files`. PTY mode and the 300 s idle timeout are not implemented yet.
+`list_dir` omits `.git` and filters gitignored entries when available; grep uses
+the system `grep` executable.
+
 ### 4.3 User shell commands
 
 `Op::RunUserShellCommand` (the UI's `!cmd`) runs through the same runner path

@@ -1,0 +1,414 @@
+use super::ToolOutcome;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::time::{Duration, timeout};
+
+const MAX_SESSIONS: usize = 64;
+const BUFFER_LIMIT: usize = 1024 * 1024;
+
+struct Session {
+    child: Child,
+    stdin: tokio::process::ChildStdin,
+    output: Arc<Mutex<VecDeque<u8>>>,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+    last_used: Instant,
+    started: Instant,
+}
+
+#[derive(Clone)]
+pub struct ExecSessions {
+    state: Arc<tokio::sync::Mutex<State>>,
+}
+
+struct State {
+    sessions: HashMap<u64, Session>,
+    next_id: u64,
+}
+
+impl Default for ExecSessions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExecSessions {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(tokio::sync::Mutex::new(State {
+                sessions: HashMap::new(),
+                next_id: 1,
+            })),
+        }
+    }
+
+    pub async fn exec_command(&self, input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
+        let parsed = match parse_exec(&input) {
+            Ok(value) => value,
+            Err(error) => return ToolOutcome::new(error, false),
+        };
+        if parsed.tty {
+            return ToolOutcome::new("tty not supported yet", false);
+        }
+        let cwd_input = parsed
+            .workdir
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or(default_cwd);
+        let cwd = match resolve(cwd_input, default_cwd, root) {
+            Ok(path) => path,
+            Err(error) => return ToolOutcome::new(error, false),
+        };
+        let mut cmd = Command::new("bash");
+        cmd.arg(if parsed.login { "-lc" } else { "-c" })
+            .arg(parsed.cmd)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.as_std_mut().process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return ToolOutcome::new(format!("failed to spawn command: {error}"), false);
+            }
+        };
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => return ToolOutcome::new("failed to open stdin", false),
+        };
+        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let mut readers = Vec::new();
+        if let Some(reader) = stdout {
+            readers.push(start_reader(reader, Arc::clone(&output)));
+        }
+        if let Some(reader) = stderr {
+            readers.push(start_reader(reader, Arc::clone(&output)));
+        }
+        let started = Instant::now();
+        let ended = timeout(Duration::from_millis(parsed.yield_ms), child.wait()).await;
+        match ended {
+            Ok(Ok(status)) => {
+                finish_readers(&mut readers).await;
+                let text = drain(&output);
+                format_output(
+                    text,
+                    started.elapsed(),
+                    format!("Process exited with code {}", status.code().unwrap_or(1)),
+                    parsed.max_tokens,
+                    status.success(),
+                )
+            }
+            Ok(Err(error)) => {
+                ToolOutcome::new(format!("failed waiting for command: {error}"), false)
+            }
+            Err(_) => {
+                let mut state = self.state.lock().await;
+                if state.sessions.len() >= MAX_SESSIONS {
+                    let evictable = state
+                        .sessions
+                        .iter()
+                        .min_by_key(|(_, s)| s.last_used)
+                        .map(|(id, _)| *id);
+                    if let Some(id) = evictable {
+                        if let Some(mut old) = state.sessions.remove(&id) {
+                            terminate(&mut old.child).await;
+                        }
+                    }
+                }
+                let id = state.next_id;
+                state.next_id = state.next_id.wrapping_add(1).max(1);
+                state.sessions.insert(
+                    id,
+                    Session {
+                        child,
+                        stdin,
+                        output: Arc::clone(&output),
+                        readers,
+                        last_used: Instant::now(),
+                        started,
+                    },
+                );
+                format_output(
+                    drain(&output),
+                    started.elapsed(),
+                    format!("Process running with session ID {id}"),
+                    parsed.max_tokens,
+                    true,
+                )
+            }
+        }
+    }
+
+    pub async fn write_stdin(
+        &self,
+        input: Value,
+        _root: &Path,
+        _default_cwd: &Path,
+    ) -> ToolOutcome {
+        let parsed = match parse_stdin(&input) {
+            Ok(value) => value,
+            Err(error) => return ToolOutcome::new(error, false),
+        };
+        let mut state = self.state.lock().await;
+        let session = match state.sessions.get_mut(&parsed.id) {
+            Some(session) => session,
+            None => return ToolOutcome::new("session not found", false),
+        };
+        session.last_used = Instant::now();
+        if !parsed.chars.is_empty() {
+            if let Err(error) = session.stdin.write_all(parsed.chars.as_bytes()).await {
+                return ToolOutcome::new(format!("stdin write failed: {error}"), false);
+            }
+        }
+        let wait = if parsed.chars.is_empty() {
+            parsed.yield_ms.max(5000)
+        } else {
+            parsed.yield_ms
+        };
+        let status = timeout(Duration::from_millis(wait), session.child.wait()).await;
+        let (text, elapsed, message, success, remove) = match status {
+            Ok(Ok(code)) => {
+                finish_readers(&mut session.readers).await;
+                (
+                    drain(&session.output),
+                    session.started.elapsed(),
+                    format!("Process exited with code {}", code.code().unwrap_or(1)),
+                    code.success(),
+                    true,
+                )
+            }
+            Ok(Err(error)) => {
+                return ToolOutcome::new(format!("failed waiting for command: {error}"), false);
+            }
+            Err(_) => (
+                drain(&session.output),
+                session.started.elapsed(),
+                format!("Process running with session ID {}", parsed.id),
+                true,
+                false,
+            ),
+        };
+        if remove {
+            state.sessions.remove(&parsed.id);
+        }
+        format_output(text, elapsed, message, parsed.max_tokens, success)
+    }
+
+    pub async fn kill_all(&self) {
+        let mut state = self.state.lock().await;
+        for session in state.sessions.values_mut() {
+            terminate(&mut session.child).await;
+        }
+        state.sessions.clear();
+    }
+}
+
+struct ExecArgs {
+    cmd: String,
+    workdir: Option<String>,
+    tty: bool,
+    yield_ms: u64,
+    max_tokens: usize,
+    login: bool,
+}
+fn parse_exec(v: &Value) -> Result<ExecArgs, String> {
+    let object = v.as_object().ok_or("input must be an object")?;
+    reject_unknown(
+        object,
+        &[
+            "cmd",
+            "workdir",
+            "tty",
+            "yield_time_ms",
+            "max_output_tokens",
+            "login",
+        ],
+    )?;
+    let cmd = object
+        .get("cmd")
+        .and_then(Value::as_str)
+        .ok_or("cmd is required and must be a string")?
+        .to_owned();
+    Ok(ExecArgs {
+        cmd,
+        workdir: object
+            .get("workdir")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        tty: bool_field(object, "tty", false)?,
+        yield_ms: integer_field(object, "yield_time_ms", 10000)?.clamp(250, 30000),
+        max_tokens: integer_field(object, "max_output_tokens", 10000)?.max(1) as usize,
+        login: bool_field(object, "login", true)?,
+    })
+}
+struct StdinArgs {
+    id: u64,
+    chars: String,
+    yield_ms: u64,
+    max_tokens: usize,
+}
+fn parse_stdin(v: &Value) -> Result<StdinArgs, String> {
+    let object = v.as_object().ok_or("input must be an object")?;
+    reject_unknown(
+        object,
+        &["session_id", "chars", "yield_time_ms", "max_output_tokens"],
+    )?;
+    Ok(StdinArgs {
+        id: object
+            .get("session_id")
+            .and_then(Value::as_u64)
+            .ok_or("session_id is required and must be an integer")?,
+        chars: object
+            .get("chars")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        yield_ms: integer_field(object, "yield_time_ms", 10000)?.clamp(250, 30000),
+        max_tokens: integer_field(object, "max_output_tokens", 10000)?.max(1) as usize,
+    })
+}
+fn reject_unknown(object: &serde_json::Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Err(format!("unknown field: {key}"))
+    } else {
+        Ok(())
+    }
+}
+fn bool_field(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match object.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("{key} must be a boolean")),
+    }
+}
+fn integer_field(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    default: u64,
+) -> Result<u64, String> {
+    match object.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("{key} must be a nonnegative integer")),
+    }
+}
+fn resolve(path: &Path, cwd: &Path, root: &Path) -> Result<std::path::PathBuf, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("workspace unavailable: {e}"))?;
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("path unavailable: {e}"))?;
+    if !path.starts_with(root) {
+        return Err("path outside workspace".into());
+    }
+    Ok(path)
+}
+fn start_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    output: Arc<Mutex<VecDeque<u8>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = output.lock().unwrap();
+                    out.extend(&buf[..n]);
+                    while out.len() > BUFFER_LIMIT {
+                        out.pop_front();
+                    }
+                }
+            }
+        }
+    })
+}
+/// Output still in the pipes after exit is collected for up to 2 s.
+async fn finish_readers(readers: &mut Vec<tokio::task::JoinHandle<()>>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    for reader in readers.drain(..) {
+        let _ = tokio::time::timeout_at(deadline, reader).await;
+    }
+}
+fn drain(output: &Arc<Mutex<VecDeque<u8>>>) -> String {
+    String::from_utf8_lossy(&output.lock().unwrap().drain(..).collect::<Vec<_>>()).into_owned()
+}
+fn format_output(
+    output: String,
+    elapsed: Duration,
+    status: String,
+    cap: usize,
+    success: bool,
+) -> ToolOutcome {
+    let bytes = output.as_bytes();
+    let total_tokens = bytes.len() / 4;
+    let (output, truncated) = if total_tokens > cap {
+        let head = (cap / 2) * 4;
+        let tail = (cap - cap / 2) * 4;
+        let marker = format!("…{} tokens truncated…", total_tokens - cap);
+        let mut s = String::from_utf8_lossy(&bytes[..head.min(bytes.len())]).into_owned();
+        s.push_str(&marker);
+        if tail > 0 {
+            s.push_str(&String::from_utf8_lossy(
+                &bytes[bytes.len().saturating_sub(tail)..],
+            ));
+        }
+        (s, true)
+    } else {
+        (output, false)
+    };
+    let chunk = format!("{:04x}", (elapsed.as_nanos() as u16));
+    let mut text = format!(
+        "Chunk ID: {chunk}\nWall time: {:.4} seconds\n{status}\n",
+        elapsed.as_secs_f64()
+    );
+    if truncated {
+        text.push_str(&format!("Original token count: {total_tokens}\n"));
+    }
+    text.push_str("Output:\n");
+    text.push_str(&output);
+    ToolOutcome::new(text, success)
+}
+async fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &format!("-{pid}")])
+                .status();
+        }
+    }
+    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+    if child.try_wait().ok().flatten().is_none() {
+        #[cfg(unix)]
+        {
+            if let Some(pid) = child.id() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .status();
+            }
+        }
+        let _ = child.wait().await;
+    }
+}
