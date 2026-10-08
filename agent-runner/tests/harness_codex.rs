@@ -18,6 +18,7 @@ fn turn() -> CodexTurn {
         model: Some("gpt-5-codex".into()),
         approval_policy: json!("on-request"),
         sandbox: json!("workspace-write"),
+        images: Vec::new(),
     }
 }
 
@@ -32,6 +33,20 @@ fn builders_match_app_server_shapes() {
     assert_eq!(start["method"], "turn/start");
     assert_eq!(start["params"]["threadId"], "thread-1");
     assert_eq!(start["params"]["input"][0]["type"], "text");
+}
+
+#[test]
+fn turn_start_sends_images_after_the_text() {
+    let turn = CodexTurn {
+        images: vec!["data:image/png;base64,AAAA".into()],
+        ..turn()
+    };
+    let start = turn_start_request(&turn, "thread-1");
+    assert_eq!(start["params"]["input"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        start["params"]["input"][1],
+        json!({"type":"image","url":"data:image/png;base64,AAAA"})
+    );
 }
 
 #[test]

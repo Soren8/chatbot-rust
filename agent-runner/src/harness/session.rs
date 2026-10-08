@@ -71,6 +71,8 @@ struct ClaudePayload {
     approvals: bool,
     cwd: Option<String>,
     text: String,
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +84,8 @@ struct CodexPayload {
     model: Option<String>,
     approval_policy: Value,
     sandbox: Value,
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +99,8 @@ struct OpenCodePayload {
     password: Option<String>,
     /// OpenCode `permission` config for a runner-spawned server.
     permission: Option<Value>,
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 enum Process {
@@ -219,6 +225,7 @@ impl HarnessSessions {
                                 append_system_prompt: payload.append_system_prompt,
                                 mcp_config,
                                 cwd: payload.cwd,
+                                images: payload.images,
                             },
                             &payload.text,
                         )
@@ -242,6 +249,7 @@ impl HarnessSessions {
                         model: payload.model,
                         approval_policy: payload.approval_policy,
                         sandbox: payload.sandbox,
+                        images: payload.images,
                     },
                 )
                 .await
@@ -580,6 +588,7 @@ async fn run_opencode_start(
         &session_id,
         &payload.turn_id,
         &payload.text,
+        payload.images,
         payload.model,
     )
     .await

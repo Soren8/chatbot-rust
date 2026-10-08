@@ -23,6 +23,8 @@ pub struct CodexTurn {
     pub model: Option<String>,
     pub approval_policy: Value,
     pub sandbox: Value,
+    /// Image URLs (`data:` or remote) sent after the text.
+    pub images: Vec<String>,
 }
 
 pub fn initialize_request() -> Value {
@@ -47,8 +49,13 @@ pub fn thread_resume_request(turn: &CodexTurn) -> Value {
 }
 
 pub fn turn_start_request(turn: &CodexTurn, thread_id: &str) -> Value {
-    let mut params =
-        json!({"threadId":thread_id,"input":[{"type":"text","text":turn.text,"textElements":[]} ]});
+    let mut input = vec![json!({"type":"text","text":turn.text,"textElements":[]})];
+    input.extend(
+        turn.images
+            .iter()
+            .map(|url| json!({"type":"image","url":url})),
+    );
+    let mut params = json!({"threadId":thread_id,"input":input});
     if let Some(model) = &turn.model {
         params["model"] = json!(model);
     }

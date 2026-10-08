@@ -47,6 +47,7 @@ impl HarnessTarget {
         turn_id: TurnId,
         session: Option<&str>,
         text: String,
+        images: Vec<String>,
     ) -> Value {
         let cwd = self.cwd.to_string_lossy();
         let mut payload = match self.harness {
@@ -75,6 +76,9 @@ impl HarnessTarget {
                 "permission": {"bash": "ask"},
             }),
         };
+        if !images.is_empty() {
+            payload["images"] = json!(images);
+        }
         if let Some(model) = &self.model {
             payload["model"] = match (self.harness, model.split_once('/')) {
                 ("opencode", Some((provider, model))) => {
@@ -132,6 +136,13 @@ pub async fn run_harness_turn(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let images = input
+        .iter()
+        .filter_map(|input| match input {
+            UserInput::Image { url } => Some(url.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     emit(vec![
         EventBody::TurnStarted {
             turn: summary(TurnStatus::InProgress, None),
@@ -147,7 +158,7 @@ pub async fn run_harness_turn(
     .await;
 
     let harness_id = format!("{}:{turn_id}", thread.id);
-    let payload = target.payload(&thread, turn_id, session.as_deref(), text);
+    let payload = target.payload(&thread, turn_id, session.as_deref(), text, images);
     let mut completed = false;
     let mut approvals = JoinSet::new();
     let approvals_done = CancellationToken::new();

@@ -159,6 +159,9 @@ while IFS= read -r line; do
     *'"id":8'*)
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"cx-thread","turnId":"cx-turn","item":{"type":"fileChange","id":"p1","status":"completed","changes":[{"path":"README.md","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]}}}'
       echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
+    *'turn/start'*describe*)
+      echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"completed"}}}' ;;
     *'turn/start'*wider*)
       echo '{"id":3,"result":{"turn":{"id":"cx-turn","status":"inProgress"}}}'
       echo '{"method":"turn/started","params":{"threadId":"cx-thread","turn":{"id":"cx-turn","status":"inProgress"}}}'
@@ -566,6 +569,38 @@ async fn codex_approvals_wait_for_the_user_decision() {
         &event.body,
         EventBody::HarnessSession { session, .. } if session == "cx-thread"
     )));
+}
+
+#[tokio::test]
+async fn harness_turns_forward_image_inputs() {
+    let _guard = serial();
+    let setup = Setup::new(true);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice, "codex", "non_private").await;
+    let mut events = setup.events(id).await;
+    let image = "data:image/png;base64,AAAA";
+    let (status, body) = setup
+        .post(
+            &alice,
+            &format!("{path}/turns"),
+            json!({"input":[{"type":"text","text":"describe"},{"type":"image","url":image}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let seen = turn_events(&mut events).await;
+    assert_eq!(completed(&seen).status, TurnStatus::Completed);
+    let start = setup
+        .codex_calls()
+        .into_iter()
+        .find(|line| line["method"] == "turn/start")
+        .expect("turn started");
+    assert_eq!(
+        start["params"]["input"],
+        json!([
+            {"type":"text","text":"describe","textElements":[]},
+            {"type":"image","url":image},
+        ])
+    );
 }
 
 #[tokio::test]

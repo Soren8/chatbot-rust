@@ -281,6 +281,40 @@ impl OpenCodeMapper {
     }
 }
 
+/// `prompt_async` body: the text, then each image as a `file` part.
+pub fn prompt_body(text: &str, images: &[String], model: Option<Value>) -> Value {
+    let mut parts = vec![json!({"type":"text","text":text})];
+    parts.extend(
+        images
+            .iter()
+            .map(|url| json!({"type":"file","mime":image_mime(url),"url":url})),
+    );
+    let mut body = json!({"parts":parts});
+    if let Some(model) = model {
+        body["model"] = model;
+    }
+    body
+}
+
+fn image_mime(url: &str) -> String {
+    if let Some(mime) = url
+        .strip_prefix("data:")
+        .and_then(|data| data.split([';', ',']).next())
+        .filter(|mime| mime.starts_with("image/"))
+    {
+        return mime.to_owned();
+    }
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    }
+    .to_owned()
+}
+
 #[derive(Clone)]
 pub struct OpenCodeClient {
     pub base: String,
@@ -329,12 +363,10 @@ impl OpenCodeClient {
         &self,
         session: &str,
         text: &str,
+        images: &[String],
         model: Option<Value>,
     ) -> Result<(), reqwest::Error> {
-        let mut body = json!({"parts":[{"type":"text","text":text}]});
-        if let Some(model) = model {
-            body["model"] = model;
-        }
+        let body = prompt_body(text, images, model);
         self.request(
             reqwest::Method::POST,
             &format!("/session/{session}/prompt_async"),
@@ -444,6 +476,7 @@ impl OpenCodeSession {
         session_id: impl Into<String>,
         turn_id: impl Into<String>,
         text: impl Into<String>,
+        images: Vec<String>,
         model: Option<Value>,
     ) -> Result<Self, reqwest::Error> {
         let session_id = session_id.into();
@@ -463,7 +496,7 @@ impl OpenCodeSession {
                     }
                     connected = true;
                     if let Err(error) = client_task
-                        .prompt_async(&session_task, &text, model.clone())
+                        .prompt_async(&session_task, &text, &images, model.clone())
                         .await
                     {
                         let failure = json!({"type":"session.error","properties":{"sessionID":session_task,"error":{"message":error.to_string()}}});

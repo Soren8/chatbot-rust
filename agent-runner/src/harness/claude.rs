@@ -24,6 +24,8 @@ pub struct ClaudeTurn {
     pub append_system_prompt: Option<String>,
     pub mcp_config: Option<String>,
     pub cwd: Option<String>,
+    /// Image URLs (`data:` or remote) sent after the text.
+    pub images: Vec<String>,
 }
 
 pub fn claude_args(req: &ClaudeTurn) -> Vec<String> {
@@ -59,11 +61,25 @@ pub fn claude_args(req: &ClaudeTurn) -> Vec<String> {
     args
 }
 
-pub fn user_message_line(text: &str) -> String {
+pub fn user_message_line(text: &str, images: &[String]) -> String {
+    let mut content = vec![json!({"type":"text", "text":text})];
+    content.extend(images.iter().map(|url| image_block(url)));
     format!(
         "{}\n",
-        json!({"type":"user", "message":{"role":"user", "content":[{"type":"text", "text":text}]}})
+        json!({"type":"user", "message":{"role":"user", "content":content}})
     )
+}
+
+/// Anthropic image block: base64 for an `image/*` data URL, else a URL source.
+fn image_block(url: &str) -> Value {
+    let base64 = url.strip_prefix("data:").and_then(|data| {
+        let (metadata, data) = data.split_once(',')?;
+        let media_type = metadata.strip_suffix(";base64")?;
+        media_type
+            .starts_with("image/")
+            .then(|| json!({"type":"base64", "media_type":media_type, "data":data}))
+    });
+    json!({"type":"image", "source":base64.unwrap_or_else(|| json!({"type":"url", "url":url}))})
 }
 
 pub struct ClaudeMapper {
@@ -374,7 +390,8 @@ impl ClaudeProcess {
             .current_dir(turn.cwd.as_deref().unwrap_or("."))
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
-            let written = match stdin.write_all(user_message_line(text).as_bytes()).await {
+            let line = user_message_line(text, &turn.images);
+            let written = match stdin.write_all(line.as_bytes()).await {
                 Ok(()) => stdin.shutdown().await,
                 Err(error) => Err(error),
             };

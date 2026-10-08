@@ -1,7 +1,32 @@
-use agent_runner::harness::opencode::{OpenCodeClient, OpenCodeMapper, SseDecoder};
+use agent_runner::harness::opencode::{prompt_body, OpenCodeClient, OpenCodeMapper, SseDecoder};
 use serde_json::{json, Value};
 
 const FIXTURE: &str = include_str!("fixtures/opencode_events.jsonl");
+
+#[test]
+fn prompt_body_sends_images_as_file_parts() {
+    let body = prompt_body(
+        "look",
+        &[
+            "data:image/webp;base64,AAAA".into(),
+            "https://example.test/cat.JPG".into(),
+            "https://example.test/blob".into(),
+        ],
+        Some(json!({"providerID":"p","modelID":"m"})),
+    );
+    assert_eq!(
+        body,
+        json!({
+            "parts": [
+                {"type":"text","text":"look"},
+                {"type":"file","mime":"image/webp","url":"data:image/webp;base64,AAAA"},
+                {"type":"file","mime":"image/jpeg","url":"https://example.test/cat.JPG"},
+                {"type":"file","mime":"image/png","url":"https://example.test/blob"},
+            ],
+            "model": {"providerID":"p","modelID":"m"},
+        })
+    );
+}
 
 #[test]
 fn fixture_maps_snapshots_tools_permissions_and_terminal_events() {
@@ -131,7 +156,7 @@ async fn subscribes_before_prompt_and_maps_stream_events() {
     });
     let client = OpenCodeClient::new(format!("http://{address}"), None);
     let mut session = agent_runner::harness::opencode::OpenCodeSession::start(
-        client, "sess", "turn", "hello", None,
+        client, "sess", "turn", "hello", Vec::new(), None,
     )
     .await
     .unwrap();
@@ -315,6 +340,7 @@ async fn permissions_are_answered_and_unsupported_ones_rejected() {
         "sess",
         "turn",
         "hello",
+        Vec::new(),
         None,
     )
     .await

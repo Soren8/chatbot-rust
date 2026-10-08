@@ -95,6 +95,7 @@ fn request() -> ClaudeTurn {
         append_system_prompt: None,
         mcp_config: Some("/tmp/mcp.json".into()),
         cwd: None,
+        images: Vec::new(),
     }
 }
 
@@ -107,12 +108,32 @@ fn argv_and_user_line_use_stream_json_shapes() {
     assert!(args
         .windows(2)
         .any(|pair| pair == ["--output-format", "stream-json"]));
-    let line = user_message_line("hello");
+    let line = user_message_line("hello", &[]);
     assert!(line.ends_with('\n'));
     assert_eq!(
         serde_json::from_str::<Value>(line.trim_end_matches('\n')).unwrap()["message"]["content"]
             [0]["text"],
         "hello"
+    );
+}
+
+#[test]
+fn user_line_carries_images_after_the_text() {
+    let line = user_message_line(
+        "look",
+        &[
+            "data:image/png;base64,AAAA".into(),
+            "https://example.test/cat.jpg".into(),
+        ],
+    );
+    let message: Value = serde_json::from_str(line.trim_end_matches('\n')).unwrap();
+    assert_eq!(
+        message["message"]["content"],
+        json!([
+            {"type":"text","text":"look"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
+            {"type":"image","source":{"type":"url","url":"https://example.test/cat.jpg"}},
+        ])
     );
 }
 

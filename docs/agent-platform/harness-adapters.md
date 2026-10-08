@@ -158,8 +158,11 @@ A thread created with `runtime` `claude`, `codex` or `opencode` runs each
   emits output other than `turn_completed`, so a process that fails at
   startup is retried as a first turn.
 - Harness events are forwarded except thread lifecycle, turn start/complete
-  and history records, which the server writes itself. Image inputs are not
-  sent to harnesses.
+  and history records, which the server writes itself. Image inputs go in
+  the payload's `images` (URLs, usually `data:`), sent after the text: Claude
+  gets image blocks (base64 for an `image/*` data URL, else a URL source),
+  Codex `{"type":"image","url"}` inputs, OpenCode `file` parts whose `mime`
+  comes from the data URL or the file extension (default `image/png`).
 - After `turn_completed` the server waits 2 s for trailing events, then
   sends `HarnessStop`. A run that ends without completing records
   `Failed(RunnerUnavailable)`, or `Interrupted` when the user interrupted it.
