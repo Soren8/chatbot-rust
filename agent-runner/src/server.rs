@@ -20,6 +20,7 @@ use tokio::time;
 use zeroize::Zeroizing;
 
 use crate::journal::CallJournal;
+use crate::limits::CgroupLimiter;
 use crate::harness::session::{HarnessPrograms, HarnessSessions};
 use crate::tools::exec::{ExecContext, ExecSessions};
 use crate::tools::{self, ToolOutcome};
@@ -162,7 +163,7 @@ where
         Some(hello_id),
         RunnerBody::HelloReply {
             protocol_version: PROTOCOL_VERSION,
-            capabilities: json!({"pty": true}),
+            capabilities: json!({"pty": true, "command_resource_limits": CgroupLimiter::current().mode()}),
             tools: json!([]),
             os: std::env::consts::OS.to_owned(),
             sandboxes,
@@ -259,7 +260,7 @@ async fn handle_frame(
                             };
                             let policy = ShellEnvironmentPolicy { set: env.env.clone(), ..ShellEnvironmentPolicy::default() };
                             let shell_env = sandbox::build_env(&policy, std::env::vars(), &env.sandbox_profile, &thread);
-                            let context = ExecContext { sandbox: sandbox_mode.clone(), profile, network, env: shell_env, hidden: hidden_paths.clone(), probe_error: sandbox_error.clone() };
+                            let context = ExecContext { sandbox: sandbox_mode.clone(), profile, network, env: shell_env, hidden: hidden_paths.clone(), probe_error: sandbox_error.clone(), limits: crate::limits::ResourceLimits::default() };
                             sessions.exec_command_with_context(input, &root, &root, &context).await
                         },
                         "write_stdin" => sessions.write_stdin(input, &root, &root).await,

@@ -150,6 +150,7 @@ async fn unavailable_bwrap_never_spawns_command() {
                 env: BTreeMap::new(),
                 hidden: Vec::new(),
                 probe_error: Some("bwrap isn't available".into()),
+                limits: agent_runner::limits::ResourceLimits::default(),
             },
         )
         .await;
@@ -173,6 +174,7 @@ async fn disabled_mode_uses_only_supplied_environment() {
                 env: BTreeMap::from([("AGENT_SANDBOX".into(), "read_only".into())]),
                 hidden: Vec::new(),
                 probe_error: None,
+                limits: agent_runner::limits::ResourceLimits::default(),
             },
         )
         .await;
@@ -201,6 +203,7 @@ async fn bwrap_seccomp_denies_unshare_but_allows_true() {
         env: std::env::vars().collect(),
         hidden: Vec::new(),
         probe_error: None,
+        limits: agent_runner::limits::ResourceLimits::default(),
     };
     let allowed = ExecSessions::new()
         .exec_command_with_context(json!({"cmd":"true"}), dir.path(), dir.path(), &context)
@@ -234,6 +237,7 @@ async fn bwrap_execution_when_probe_available() {
                 env: std::env::vars().collect(),
                 hidden: Vec::new(),
                 probe_error: None,
+                limits: agent_runner::limits::ResourceLimits::default(),
             },
         )
         .await;

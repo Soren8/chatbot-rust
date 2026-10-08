@@ -526,15 +526,18 @@ Matching Codex `linux-sandbox`:
   new network namespace with no interfaces except, in `Proxy` mode, a bridge to
   the egress proxy socket; creation of new `AF_UNIX` sockets denied in `Proxy`
   mode so the command cannot reach the runner's sockets.
-- Resource limits: cgroup per command (CPU weight, memory 4 GiB default,
-  pids 512), wall-clock limit per §4.2.
+- Resource limits: cgroup v2 per command when delegated (CPU weight 100,
+  memory 4 GiB, pids 512); otherwise `RLIMIT_DATA` and disabled core dumps are
+  applied to the command. The runner reports `cgroup` or `rlimit` in Hello
+  capabilities. These resource limits are independent of sandbox mode; wall-clock
+  behavior remains governed by the exec yield/session controls in §4.2.
 
 If bwrap is missing or user namespaces are unavailable the runner refuses
 sandboxed execution and reports `sandbox_unavailable` at `Hello` time; the
 control plane marks the workspace degraded and disables exec tools. The runner
 probes bwrap at connection start and reports `bwrap` only when available; a seccomp
 filter denies ptrace, namespace, mount, kernel module, keyring, BPF, perf-event,
-and cross-process memory syscalls; resource limits and proxy networking are not implemented.
+and cross-process memory syscalls. Proxy networking is not implemented.
 
 ### 7.3 Network egress
 

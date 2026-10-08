@@ -13,6 +13,7 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::{Duration, timeout};
+use crate::limits::{CgroupLimiter, CommandLimit, ResourceLimits};
 use crate::sandbox::{self, NetworkMode, SandboxMode, SandboxProfile};
 
 #[derive(Debug, Clone)]
@@ -23,6 +24,7 @@ pub struct ExecContext {
     pub env: BTreeMap<String, String>,
     pub hidden: Vec<std::path::PathBuf>,
     pub probe_error: Option<String>,
+    pub limits: ResourceLimits,
 }
 
 const MAX_SESSIONS: usize = 64;
@@ -32,6 +34,7 @@ enum Process {
     Pipe {
         child: Child,
         stdin: tokio::process::ChildStdin,
+        _limit: CommandLimit,
     },
     Pty {
         writer: Box<dyn Write + Send>,
@@ -39,6 +42,7 @@ enum Process {
         killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
         status: tokio::sync::oneshot::Receiver<Result<i32, String>>,
         reader: Option<std::thread::JoinHandle<()>>,
+        _limit: CommandLimit,
     },
 }
 
@@ -93,12 +97,12 @@ impl ExecSessions {
     }
 
     pub async fn exec_command(&self, input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
-        self.exec_command_with_context(input, root, default_cwd, &ExecContext { sandbox: SandboxMode::Disabled, profile: SandboxProfile::DangerFullAccess, network: NetworkMode::Full, env: std::env::vars().collect(), hidden: Vec::new(), probe_error: None }).await
+        self.exec_command_with_context(input, root, default_cwd, &ExecContext { sandbox: SandboxMode::Disabled, profile: SandboxProfile::DangerFullAccess, network: NetworkMode::Full, env: std::env::vars().collect(), hidden: Vec::new(), probe_error: None, limits: ResourceLimits::default() }).await
     }
 
     pub async fn exec_command_with_context(&self, input: Value, root: &Path, default_cwd: &Path, context: &ExecContext) -> ToolOutcome {
         reap_idle(&self.state, self.idle_timeout).await;
-        let ExecContext { sandbox: sandbox_mode, profile, network, env, hidden, probe_error } = context;
+        let ExecContext { sandbox: sandbox_mode, profile, network, env, hidden, probe_error, limits } = context;
         let parsed = match parse_exec(&input) {
             Ok(value) => value,
             Err(error) => return ToolOutcome::new(error, false),
@@ -147,6 +151,7 @@ impl ExecSessions {
         } else {
             None
         };
+        let cgroup_limiter = CgroupLimiter::current();
         if parsed.tty {
             let pty_system = native_pty_system();
             let pair = match pty_system.openpty(PtySize {
@@ -158,6 +163,7 @@ impl ExecSessions {
                 Ok(pair) => pair,
                 Err(error) => return ToolOutcome::new(format!("failed to open PTY: {error}"), false),
             };
+            let limit = cgroup_limiter.create_command(limits).unwrap_or_else(|_| CommandLimit::Rlimit(limits.clone()));
             let mut command = CommandBuilder::new(program.to_string_lossy().as_ref());
             command.args(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
             command.cwd(cwd.to_string_lossy().as_ref());
@@ -170,6 +176,15 @@ impl ExecSessions {
                 Ok(child) => child,
                 Err(error) => return ToolOutcome::new(format!("failed to spawn command: {error}"), false),
             };
+            let pid = child.process_id().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Other, "PTY child has no process id")
+            });
+            if let Err(error) = pid.and_then(|pid| limit.apply_pty(pid)) {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return ToolOutcome::new(format!("failed to apply command limits: {error}"), false);
+            }
             drop(seccomp);
             drop(pair.slave);
             let master = pair.master;
@@ -212,6 +227,7 @@ impl ExecSessions {
                 killer,
                 status,
                 reader: Some(reader),
+                _limit: limit,
             };
             let started = Instant::now();
             let status_result = match &mut process {
@@ -261,6 +277,8 @@ impl ExecSessions {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let limit = cgroup_limiter.create_command(limits).unwrap_or_else(|_| CommandLimit::Rlimit(limits.clone()));
+        limit.configure_pipe(cmd.as_std_mut());
         cmd.as_std_mut().process_group(0);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -318,7 +336,7 @@ impl ExecSessions {
                 state.sessions.insert(
                     id,
                     Session {
-                        process: Process::Pipe { child, stdin },
+                        process: Process::Pipe { child, stdin, _limit: limit },
                         output: Arc::clone(&output),
                         readers,
                         last_used: Instant::now(),

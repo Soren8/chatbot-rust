@@ -1,6 +1,7 @@
 pub mod context;
 pub mod git;
 pub mod journal;
+pub mod limits;
 pub mod harness;
 mod pty;
 pub mod server;
