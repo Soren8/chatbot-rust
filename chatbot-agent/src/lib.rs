@@ -2,6 +2,7 @@ pub mod approval;
 pub mod builtin;
 pub mod client;
 pub mod compact;
+pub mod exec_policy;
 pub mod history;
 pub mod mcp;
 pub mod model;

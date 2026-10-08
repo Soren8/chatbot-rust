@@ -610,6 +610,9 @@ effective rules).
 
 ```rust
 struct McpServerConfig {
+The agent crate implements this Starlark subset, layered strictest-wins evaluation,
+command safety checks, network host rules, and the §6.2 exec approval decision table.
+
     name: String,
     transport: McpTransport,              // Stdio { command, args, env, cwd } (runs in the runner)
                                           // | StreamableHttp { url, headers, bearer_token_ref }
