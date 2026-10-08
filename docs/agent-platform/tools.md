@@ -554,6 +554,10 @@ network policy:
 - A blocked request produces a `Network` approval request when the policy can
   ask; `NetworkPolicyAmendment` adds the host for the thread or the workspace.
 
+The current build includes a standalone runner proxy module with allowlist
+matching and post-resolution address checks. It is not yet bound to `Proxy`
+network mode or sandboxed exec.
+
 ### 7.4 Shell environment policy
 
 Codex `ShellEnvironmentPolicy`, applied by the runner after `env_clear()`:
