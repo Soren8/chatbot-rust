@@ -158,6 +158,7 @@ pub fn setup(
         retry_base_delay: Duration::from_millis(1),
         retry_max_delay: Duration::from_millis(5),
         max_steps: 20,
+        context: Vec::new(),
     };
     let deps = TurnDeps {
         client: client.clone(),

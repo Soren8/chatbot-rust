@@ -624,3 +624,39 @@ async fn exhausted_retry_fails_provider_unavailable() {
         .iter()
         .any(|event| matches!(event, EventBody::Error { .. })));
 }
+
+#[tokio::test]
+async fn context_items_are_recorded_once_before_the_user_message() {
+    let (mut cfg, deps, client, _) = setup(vec![
+        Ok(vec![Ok(message("one")), Ok(completed())]),
+        Ok(vec![Ok(message("two")), Ok(completed())]),
+        Ok(vec![Ok(message("three")), Ok(completed())]),
+    ]);
+    let context = |text: &str| ResponseItem::Message {
+        id: None,
+        role: Role::User,
+        content: vec![ContentItem::InputText(text.into())],
+        phase: None,
+    };
+    let mut history = ContextManager::new();
+    for docs in ["docs v1", "docs v1", "docs v2"] {
+        cfg.context = vec![context(docs)];
+        let outcome = run_turn(
+            &cfg,
+            &deps,
+            &mut history,
+            input(),
+            &TurnInputQueue::default(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(outcome.status, TurnStatus::Completed);
+    }
+
+    let prompts = client.prompts.lock().unwrap();
+    assert_eq!(prompts[0].input.len(), 2);
+    assert_eq!(prompts[0].input[0], context("docs v1"));
+    assert_eq!(prompts[1].input.len(), 4);
+    assert_eq!(prompts[2].input.len(), 7);
+    assert_eq!(prompts[2].input[5], context("docs v2"));
+}

@@ -46,6 +46,9 @@ pub struct TurnConfig {
     pub retry_base_delay: Duration,
     pub retry_max_delay: Duration,
     pub max_steps: u32,
+    /// Developer and user-instruction items (agent-loop.md §6.1 layers 2–4),
+    /// recorded before the user message when history lacks an identical item.
+    pub context: Vec<ResponseItem>,
 }
 
 impl TurnConfig {
@@ -72,6 +75,7 @@ impl TurnConfig {
             retry_base_delay: Duration::from_secs(5),
             retry_max_delay: Duration::from_secs(60),
             max_steps: 200,
+            context: Vec::new(),
         }
     }
 }
@@ -324,7 +328,17 @@ pub async fn run_turn(
         }
     }
     let (entry, event) = user_item(input, ids.allocate(cfg), UserMessageKind::Initial);
-    if record(cfg, deps, history, vec![entry], vec![event])
+    let mut entries: Vec<HistoryEntry> = cfg
+        .context
+        .iter()
+        .filter(|item| !history.entries().iter().any(|entry| &entry.item == *item))
+        .map(|item| HistoryEntry {
+            item: item.clone(),
+            provider: None,
+        })
+        .collect();
+    entries.push(entry);
+    if record(cfg, deps, history, entries, vec![event])
         .await
         .is_err()
     {
