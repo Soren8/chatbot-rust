@@ -95,6 +95,9 @@ reduce(state, ev):
 - During the transition, chat turns still use `activity-sync.js` and the
   existing renderer. Both modules coexist; a conversation timeline merges chat
   pairs and thread entries by creation time.
+- Chat responses carrying `X-Thread-Id` and `X-Turn-Id` use
+  `thread-chat-sync.js` to render that turn's streamed message and tool events;
+  responses without a thread ID retain the legacy text-stream renderer.
 
 ## 3. Item cards
 

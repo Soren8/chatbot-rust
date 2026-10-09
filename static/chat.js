@@ -3822,7 +3822,14 @@ $(document).ready(function() {
           try { if (response.body && typeof response.body.cancel === 'function') swallowCancel(response.body.cancel()); } catch (e) {}
           return;
         }
-        const reader = response.body.getReader();
+        const threadId = response.headers && response.headers.get('X-Thread-Id');
+        const responseTurnId = response.headers && response.headers.get('X-Turn-Id');
+        const threadSyncModule = window.ChatThreadChatSync;
+        const threadBacked = !!(threadId && threadSyncModule && typeof threadSyncModule.createThreadChatSync === 'function');
+        let threadSyncInstance = null;
+        let activeTurnId = responseTurnId || null;
+        let initialTurnIds = new Set();
+        const reader = threadBacked ? null : response.body.getReader();
         const decoder = new TextDecoder('utf-8');
         appendMessage(null, 'ai-message');
 
@@ -3931,6 +3938,49 @@ $(document).ready(function() {
             onThinking: appendThinking
           });
         }
+        function finishStream() {
+          flushStreamRemainder();
+          frame.flush();
+
+          const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
+          $targetElement.attr('data-original', finalAiOriginal);
+
+          try {
+            $targetElement.find('.regenerate-button').prop('disabled', false);
+            const playBtn = $targetElement.find('.play-button').prop('disabled', false);
+            if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
+          } catch (e) {}
+          finishChatRequest(seq);
+          finishMessagePlayback($targetElement);
+          historyWindow.noteChatPersisted(pairIndex);
+          clearLocalOnlyTurn($pendingUserMessage, $targetElement);
+          if (typeof loadSets === 'function') loadSets(false);
+        }
+        function renderThreadState(threadState) {
+          if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) return;
+          const activeTurn = activeTurnId
+            ? (threadState.turns || []).find(turn => turn.id === activeTurnId)
+            : (threadState.turns || []).find(turn => !initialTurnIds.has(turn.id));
+          if (!activeTurn) return;
+          activeTurnId = activeTurn.id;
+          const activeItems = activeTurn.item_ids.map(id => threadState.items[id]).filter(Boolean);
+          const assistantText = activeItems.filter(item => item.type === 'agent_message').map(item => String(item.text || '')).join('');
+          if (assistantText && assistantText.startsWith(fullVisibleText)) appendVisible(assistantText.slice(fullVisibleText.length));
+          const toolLines = activeItems.filter(item => /tool|command_execution|web_search/i.test(String(item.type || ''))).map(item => {
+            const label = item.name || item.type || 'Tool';
+            const detail = item.status === 'completed' ? ' completed' : item.status === 'in_progress' ? ' running' : '';
+            return label + detail;
+          });
+          if (toolLines.length) {
+            const text = Array.from(new Set(toolLines)).join('\n');
+            if (text !== fullThinkingText) appendThinking(text);
+          }
+          if (activeTurn.status === 'completed' || activeTurn.status === 'failed' || activeTurn.status === 'cancelled') {
+            threadSyncInstance.close();
+            threadSyncInstance = null;
+            finishStream();
+          }
+        }
         function readStream() {
           return reader.read().then(({ done, value }) => {
             if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) {
@@ -3939,22 +3989,7 @@ $(document).ready(function() {
               return;
             }
             if (done) {
-              flushStreamRemainder();
-              frame.flush();
-              
-              const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
-              $targetElement.attr('data-original', finalAiOriginal);
-
-              try {
-                $targetElement.find('.regenerate-button').prop('disabled', false);
-                const playBtn = $targetElement.find('.play-button').prop('disabled', false);
-                if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
-              } catch (e) {}
-              finishChatRequest(seq);
-              finishMessagePlayback($targetElement);
-              historyWindow.noteChatPersisted(pairIndex);
-              clearLocalOnlyTurn($pendingUserMessage, $targetElement);
-                            if (typeof loadSets === 'function') loadSets(false);
+              finishStream();
               return;
             }
             const chunk = decoder.decode(value, { stream: true });
@@ -3980,7 +4015,17 @@ $(document).ready(function() {
             finishMessagePlayback($targetElement);
           });
         }
-        readStream();
+        if (threadBacked) {
+          const initial = response.thread && typeof response.thread === 'object' ? response.thread : null;
+          initialTurnIds = new Set((initial && initial.turns || []).map(turn => turn.id));
+          threadSyncInstance = threadSyncModule.createThreadChatSync({ onState: renderThreadState });
+          threadSyncInstance.open(threadId, initial);
+          if (response.body && typeof response.body.cancel === 'function') {
+            try { swallowCancel(response.body.cancel()); } catch (e) {}
+          }
+        } else {
+          readStream();
+        }
       })
       .catch(error => {
         if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) return;
