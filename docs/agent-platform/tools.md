@@ -472,17 +472,15 @@ Patch approvals follow §5.3 combined with the same policy columns.
   thread's in-memory session cache, persisted in the log so it survives
   restart; it never applies to other threads or users.
 - `ApprovedExecpolicyAmendment` appends a `prefix_rule(decision="allow")` to
-  the user's rule set (§8.3) with provenance (thread, request id, time).
+  the encrypted user's rule set (§8.3) with provenance (thread, request id, time).
 
-In the current build both grants live on the loaded thread and are rebuilt from
-its `ApprovalRequested`/`ApprovalResolved` events on load. A session grant
-covers the identical command in the same cwd and sandbox profile. An amendment
-prefix covers a command when every command parsed from its script starts with
-an amended prefix; opaque scripts are never covered. Amendments are scoped to
-the thread until the user rule store exists. Grants only skip the prompt: a
-`forbidden` rule still denies, and full-auto still denies prompt-matched
-commands. Exec requests propose the parsed argv as `proposed_prefix` when the
-script is a single command.
+The session grant is rebuilt from the thread's approval events and only covers
+an identical command in the same cwd and sandbox profile. User amendments persist
+across threads; a prefix covers a command when every command parsed from its
+script starts with an amended prefix. Opaque scripts are never covered. Grants
+only skip the prompt: a `forbidden` rule still denies, and full-auto still denies
+prompt-matched commands. Exec requests propose the parsed argv as
+`proposed_prefix` when the script is a single command.
 
 ### 6.4 Timeouts and unattended runs
 
@@ -633,7 +631,9 @@ Only these builtins are available; no loops, loads or I/O.
   flags), `sed -n` — treated as `allow`.
 - Built-in dangerous list: `rm -rf /`-like targets outside the workspace,
   `git push --force`, `git reset --hard` outside a worktree, `sudo`, `curl … | sh`
-  — treated as `prompt`.
+  — treated as `prompt`. The dangerous list applies only to argv sequences no
+  rule matched, so an explicit `allow` (for example an approved amendment)
+  covers its own command but not other commands in the same script.
 
 ### 8.3 Rule layers
 
@@ -648,10 +648,10 @@ The agent crate implements this Starlark subset, layered strictest-wins evaluati
 command safety checks, network host rules, and the §6.2 exec approval decision table.
 
 In the current build, operator rules load from `/etc/chatbot/agent-rules/*.rules`,
-overridable with `CHATBOT_AGENT_RULES_DIR`; trusted workspaces also load
-`.agents/rules/*.rules`. Invalid files are warned about and skipped, and repository
-files containing allow rules are ignored. The user layer is currently empty because
-user rules are not yet stored.
+overridable with `CHATBOT_AGENT_RULES_DIR`; user rules are encrypted per-account
+and editable through `GET`/`PUT /agent/rules`. Trusted workspaces also load
+`.agents/rules/*.rules`. Invalid files and user rule text are warned about and
+skipped, and repository files containing allow rules are ignored.
 
 ## 9. MCP
 

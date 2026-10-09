@@ -86,6 +86,21 @@ pub fn operator_policy() -> Policy {
 }
 
 pub fn effective_policy(rules: &[(String, String)], trusted: bool) -> EffectivePolicy {
+    effective_policy_with_user(rules, trusted, "")
+}
+
+pub fn effective_policy_with_user(
+    rules: &[(String, String)],
+    trusted: bool,
+    user_text: &str,
+) -> EffectivePolicy {
+    let user = match Policy::parse(user_text) {
+        Ok(policy) => policy,
+        Err(error) => {
+            tracing::warn!(line = error.line, %error, "ignoring invalid user rule text");
+            Policy::default()
+        }
+    };
     let repo = if trusted {
         Policy::merge(rules.iter().filter_map(|(name, text)| match Policy::parse(text) {
             Ok(policy) => match EffectivePolicy::new(Policy::default(), Policy::default(), policy.clone()) {
@@ -103,7 +118,7 @@ pub fn effective_policy(rules: &[(String, String)], trusted: bool) -> EffectiveP
     } else {
         Policy::default()
     };
-    EffectivePolicy::new(operator_policy(), Policy::default(), repo).unwrap_or_default()
+    EffectivePolicy::new(operator_policy(), user, repo).unwrap_or_default()
 }
 
 #[derive(Deserialize)]

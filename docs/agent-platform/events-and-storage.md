@@ -377,6 +377,8 @@ a retry after a `5xx` runs again. Requests without the header are unchanged.
 | POST | `/threads/{id}/approvals/{request_id}` | `{decision: approved \| approved_for_session \| approved_amendment{prefix} \| network_amendment{host, scope} \| denied{reason?} \| abort}` |
 | POST | `/threads/{id}/user_input/{request_id}` | `{answers: [{id, selected: [label], text?}]}` |
 | POST | `/threads/{id}/client_tool_results/{request_id}` | `{output: string \| content_items, success}` |
+| GET | `/agent/rules` | — | `{text: string}` |
+| PUT | `/agent/rules` | `{text: string}`; validates and replaces the encrypted user exec-policy rules |
 
 Errors: `409 approval_stale` (agent-loop/tools.md §6.3), `409 already_resolved`,
 `410 request_expired`.

@@ -314,7 +314,9 @@ fn evaluate_rules(policy: &Policy, argv: &[String], cwd: &Path, root: &Path) -> 
         Commands::Opaque(a) => (vec![a], true),
     };
     let mut found = Vec::new();
+    let mut unmatched = Vec::new();
     for cmd in &parts {
+        let before = found.len();
         let mut normalized = cmd.clone();
         if let Some(first) = normalized.first_mut() {
             let path = Path::new(first);
@@ -346,13 +348,16 @@ fn evaluate_rules(policy: &Policy, argv: &[String], cwd: &Path, root: &Path) -> 
                 ));
             }
         }
+        if found.len() == before {
+            unmatched.push(cmd.clone());
+        }
     }
     let decision = found.iter().map(|x| x.0).max();
     let mut out = Evaluation {
         decision,
         matched: found.into_iter().map(|x| x.1).collect(),
     };
-    let danger = dangerous(&parts, cwd, root);
+    let danger = dangerous(&unmatched, cwd, root);
     if danger && out.decision.unwrap_or(Decision::Allow) < Decision::Prompt {
         out.decision = Some(Decision::Prompt);
         out.matched.push(MatchedRule {

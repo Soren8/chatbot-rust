@@ -78,6 +78,7 @@ pub struct AppServices {
     chat: ChatService,
     accounts: AccountService,
     connections: Option<ConnectionService>,
+    agent_rules: Option<chatbot_core::agent_rules::AgentRulesService>,
     github_connections: Option<GithubConnectionService>,
     workspaces: Option<WorkspaceService>,
     github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
@@ -109,6 +110,7 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            agent_rules: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -145,6 +147,7 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            agent_rules: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -186,6 +189,7 @@ impl AppServices {
             chat: ChatService::global(),
             accounts: AccountService::global(),
             connections: None,
+            agent_rules: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -284,6 +288,15 @@ impl AppServices {
 
     pub(crate) fn connections(&self) -> Option<&ConnectionService> {
         self.connections.as_ref()
+    }
+
+    pub fn with_agent_rules_service(mut self, rules: chatbot_core::agent_rules::AgentRulesService) -> Self {
+        self.agent_rules = Some(rules);
+        self
+    }
+
+    pub(crate) fn agent_rules(&self) -> Option<&chatbot_core::agent_rules::AgentRulesService> {
+        self.agent_rules.as_ref()
     }
 
     pub fn with_github_connection_service(mut self, connections: GithubConnectionService) -> Self {

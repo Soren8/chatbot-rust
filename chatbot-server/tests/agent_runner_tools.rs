@@ -211,6 +211,7 @@ external_connections:
         ))
         .with_chat_service(chat)
         .with_account_service(accounts.clone())
+        .with_agent_rules_service(chatbot_core::agent_rules::AgentRulesService::open(workspace.path(), accounts.clone()).unwrap())
         .with_workspace_service(WorkspaceService::open(workspace.path(), accounts).unwrap())
         .with_thread_hub(hub.clone())
         .with_runner_registry(Arc::new(RunnerRegistry::new(
@@ -259,6 +260,24 @@ external_connections:
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    async fn request(&self, actor: &Actor, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, &actor.cookie)
+            .header("X-Enc-Key", &actor.key)
+            .header("X-CSRF-Token", &actor.csrf);
+        if body.is_some() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let response = self.app.clone().oneshot(
+            builder.body(Body::from(body.map_or_else(String::new, |value| value.to_string()))).unwrap(),
+        ).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
     async fn delete(&self, actor: &Actor, path: &str, body: Value) -> (StatusCode, Value) {
@@ -1260,6 +1279,43 @@ async fn reviews_run_read_only_on_a_child_history() {
     assert!(follow_up.contains("lost its content"), "{follow_up}");
     assert!(!follow_up.contains("Do not modify files"), "{follow_up}");
     assert!(!follow_up.contains("read-only"), "{follow_up}");
+}
+
+#[tokio::test]
+async fn user_exec_rules_are_editable_and_amendments_apply_across_threads() {
+    let _guard = serial();
+    let (port, _) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"rm -rf ../first"})), message("first"),
+        tool_call("exec_command", json!({"cmd":"rm -rf ../second"})), message("second"),
+    ]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    std::fs::create_dir_all(setup.workspace(id).join("../first")).unwrap();
+    setup.start(&alice, &path, "first").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |_| {
+        json!({"approved_amendment":{"prefix":["rm","-rf"]}})
+    }).await;
+    assert_eq!(commands(&seen).len(), 1);
+
+    let (other_path, other_id) = setup.thread(&alice).await;
+    let mut other_events = setup.events(other_id).await;
+    std::fs::create_dir_all(setup.workspace(other_id).join("../second")).unwrap();
+    setup.start(&alice, &other_path, "second").await;
+    let seen = run_turn(&setup, &alice, &other_path, &mut other_events, |kind| {
+        panic!("unexpected second-thread approval: {kind:?}")
+    }).await;
+    assert!(!seen.iter().any(|event| matches!(event.body, EventBody::ApprovalRequested { .. })));
+
+    let rules = "prefix_rule(pattern=[\"touch\"], decision=\"allow\")\n";
+    let (status, body) = setup.request(&alice, Method::PUT, "/agent/rules", Some(json!({"text": rules}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = setup.request(&alice, Method::GET, "/agent/rules", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["text"], rules);
+    let (status, body) = setup.request(&alice, Method::PUT, "/agent/rules", Some(json!({"text":"not_a_rule("}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 #[tokio::test]

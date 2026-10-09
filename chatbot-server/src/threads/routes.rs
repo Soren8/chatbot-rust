@@ -304,8 +304,37 @@ pub async fn decide_approval(request: Request<Body>) -> Result<Response<Body>, H
         .load(verified.username(), thread_id, verified.key())
         .await
         .map_err(map_log)?;
-    match loaded.requests.decide(request_id, decision).map_err(map_log)? {
-        true => json_response(StatusCode::OK, json!({"accepted":true})),
+    match loaded.requests.decide(request_id, decision.clone()).map_err(map_log)? {
+        true => {
+            if let ReviewDecision::ApprovedExecpolicyAmendment { prefix } = decision {
+                if !prefix.is_empty() {
+                    if let Some(rules) = services.agent_rules() {
+                        let user = verified.username().to_owned();
+                        let key = verified.key().clone();
+                        let store = rules.clone();
+                        let existing = tokio::task::spawn_blocking(move || store.get(&user, &key))
+                            .await
+                            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "agent_rules_storage_unavailable"))?
+                            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "agent_rules_storage_unavailable"))?;
+                        let justification = format!("Approved amendment: thread={thread_id}, request={request_id}, timestamp_ms={}", now_ms());
+                        let rule = format!("prefix_rule(pattern={}, decision=\"allow\", justification={})", serde_json::to_string(&prefix).unwrap_or_else(|_| "[]".into()), serde_json::to_string(&justification).unwrap_or_else(|_| "\"Approved exec amendment\"".into()));
+                        let updated = if existing.trim().is_empty() {
+                            format!("{rule}\n")
+                        } else {
+                            format!("{}\n{rule}\n", existing.trim_end())
+                        };
+                        let store = rules.clone();
+                        let user = verified.username().to_owned();
+                        let key = verified.key().clone();
+                        tokio::task::spawn_blocking(move || store.put(&user, &key, &updated))
+                            .await
+                            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "agent_rules_storage_unavailable"))?
+                            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "agent_rules_storage_unavailable"))?;
+                    }
+                }
+            }
+            json_response(StatusCode::OK, json!({"accepted":true}))
+        }
         false => Err(api_error_json(StatusCode::CONFLICT, json!({"error":"approval_stale"}))),
     }
 }
@@ -950,6 +979,23 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                         code,
                     )
                 })?;
+            let user_rules = if let Some(store) = services.agent_rules().cloned() {
+                let user = verified.username().to_owned();
+                let key = verified.key().clone();
+                match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "loading user agent rules failed");
+                        String::new()
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "loading user agent rules task failed");
+                        String::new()
+                    }
+                }
+            } else {
+                String::new()
+            };
             let workspace = if let Some(registry) = services
                 .runner_registry()
                 .cloned()
@@ -971,7 +1017,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
                 let mut effective_profile = profile;
                 let mut disabled_tools = Vec::new();
-                let mut policy = super::runner_tools::effective_policy(&[], false);
+                let mut policy = super::runner_tools::effective_policy_with_user(&[], false, &user_rules);
                 let mut hooks = Vec::new();
                 if trusted {
                     match client
@@ -990,7 +1036,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                                     hooks = repo_config.hooks;
                                 }
                             }
-                            policy = super::runner_tools::effective_policy(&rules, true);
+                            policy = super::runner_tools::effective_policy_with_user(&rules, true, &user_rules);
                         }
                         Err(error) => tracing::warn!(%error, "reading repository agent config failed"),
                     }

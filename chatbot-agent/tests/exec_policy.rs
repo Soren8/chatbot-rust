@@ -122,6 +122,27 @@ network_rule(host="*.crates.io", decision="prompt")
 }
 
 #[test]
+fn explicit_allow_rules_override_dangerous_heuristics_per_command() {
+    let policy = Policy::parse("prefix_rule(pattern=['rm', '-rf'], decision='allow')").unwrap();
+    assert_eq!(
+        policy
+            .evaluate(&argv(&["rm", "-rf", "../x"]), Path::new("/w"), Path::new("/w"))
+            .decision,
+        Some(Decision::Allow)
+    );
+    assert_eq!(
+        policy
+            .evaluate(
+                &argv(&["bash", "-lc", "rm -rf ../x && sudo id"]),
+                Path::new("/w"),
+                Path::new("/w")
+            )
+            .decision,
+        Some(Decision::Prompt)
+    );
+}
+
+#[test]
 fn layers_repo_restriction_and_version_hash() {
     let empty = Policy::default();
     let repo_allow = Policy::parse("prefix_rule(pattern=['x'], decision='allow')").unwrap();
