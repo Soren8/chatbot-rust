@@ -18,6 +18,27 @@ const doc = { createElement: makeNode, createTextNode(value) { return { nodeType
 function all(node, predicate, out = []) { if (predicate(node)) out.push(node); (node.children || []).forEach(child => all(child, predicate, out)); return out; }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function main() {
+  const tree = View.buildThreadTree([
+    { id: 'child', parent_thread_id: 'parent', agent_path: '/root/research', status: 'running' },
+    { id: 'parent', status: 'idle' },
+    { id: 'grandchild', parent_thread_id: 'child', agent_path: '/root/research/check', status: 'completed' }
+  ]);
+  assert.deepEqual(tree.map(entry => entry.thread.id), ['parent'], 'children are not top-level threads');
+  assert.equal(tree[0].children[0].thread.agent_path, '/root/research');
+  assert.equal(tree[0].children[0].children[0].thread.id, 'grandchild');
+  assert.equal(View.isReadOnlyThread({ parent_thread_id: 'parent' }), true);
+  assert.equal(View.isReadOnlyThread({ parent_thread_id: null }), false);
+  const childComposer = makeNode('textarea'), childSend = makeNode('button'), childStop = makeNode('button');
+  childComposer.parentNode = makeNode('div');
+  const childView = View.createThreadView({ document: doc, composer: childComposer, composerContainer: childComposer.parentNode, sendButton: childSend, stopButton: childStop,
+    fetch: url => Promise.resolve({ ok: true, json: () => Promise.resolve(url === '/threads' ? [] : { thread: { id: 'child', parent_thread_id: 'parent' } }) }) });
+  childView.open('child', { status: 'idle', turns: [], items: {}, pending: {} });
+  await tick(); await tick();
+  childComposer.value = 'must not send';
+  assert.equal(await childView.send('StartOrSteer'), false);
+  assert.equal(childComposer.parentNode.hidden, true, 'child composer is hidden');
+  assert.equal(childSend.hidden, true, 'child send control is hidden');
+  assert.equal(childStop.hidden, true, 'child stop control is hidden');
   const status = makeNode('p'), composer = makeNode('textarea');
   let call, confirms = 0;
   const ui = View.createThreadView({ document: doc, fetch: (url, options) => {

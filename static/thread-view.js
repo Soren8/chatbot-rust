@@ -4,6 +4,24 @@
 }(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
+  function isReadOnlyThread(summary) {
+    return !!(summary && summary.parent_thread_id);
+  }
+  function buildThreadTree(summaries) {
+    var byId = Object.create(null), roots = [];
+    (summaries || []).forEach(function (entry) {
+      var item = entry.thread || entry;
+      var id = String(item.id || item.thread_id || '');
+      if (!id) return;
+      byId[id] = { thread: item, title: entry.title || item.title || 'Untitled thread', children: [] };
+    });
+    Object.keys(byId).forEach(function (id) {
+      var node = byId[id], parentId = node.thread.parent_thread_id;
+      if (parentId && byId[String(parentId)] && String(parentId) !== id) byId[String(parentId)].children.push(node);
+      else roots.push(node);
+    });
+    return roots;
+  }
   function createThreadView(deps) {
     deps = deps || {};
     var doc = deps.document || document;
@@ -13,7 +31,7 @@
     var renderer = deps.renderer;
     var approvals = deps.approvals;
     var sync = deps.sync;
-    var currentId = null, current = null, threads = [], currentTurn = null, busy = false;
+    var currentId = null, current = null, threads = [], currentTurn = null, busy = false, readOnly = false;
 
     function node(tag, cls) { var el = doc.createElement(tag); if (cls) el.className = cls; return el; }
     function text(parent, value) { parent.appendChild(doc.createTextNode(String(value == null ? '' : value))); }
@@ -52,21 +70,56 @@
         var status = current.stream_error && current.stream_error.message || current.status || '';
         text(view.status, status);
       }
-      if (view.approvals && approvals) approvals.renderBanner(view.approvals, currentId, current);
+      if (view.approvals && approvals) {
+        view.approvals.hidden = readOnly;
+        if (!readOnly) approvals.renderBanner(view.approvals, currentId, current);
+      }
       if (view.timeline && renderer) renderer.render(view.timeline, current);
+      if (view.composerContainer) view.composerContainer.hidden = readOnly;
+      else if (view.composer) view.composer.hidden = readOnly;
+      if (view.sendButton) view.sendButton.hidden = readOnly;
+      if (view.stopButton) view.stopButton.hidden = readOnly;
+      if (view.breadcrumb) {
+        clear(view.breadcrumb);
+        view.breadcrumb.hidden = !readOnly || !current.thread || !current.thread.parent_thread_id;
+        if (!view.breadcrumb.hidden) button(view.breadcrumb, 'Back to parent thread', function () { open(current.thread.parent_thread_id); });
+      }
+      renderTree();
       if (view.metadata) {
         clear(view.metadata);
         var thread = current.thread || {};
         text(view.metadata, [thread.title, thread.runtime, thread.privacy, thread.status || current.status, thread.settings && thread.settings.model].filter(Boolean).join(' · '));
       }
     }
+    function renderTree() {
+      if (!view.tree) return;
+      clear(view.tree);
+      function append(nodes, parent, depth) {
+        nodes.forEach(function (entry) {
+          var item = entry.thread;
+          var row = node('div', 'd-flex flex-column');
+          row.style.marginLeft = (depth * 12) + 'px';
+          var label = (entry.title || 'Untitled thread') + ' · ' + (item.status || 'unknown');
+          button(row, label, function () { open(item.id || item.thread_id); });
+          parent.appendChild(row);
+          append(entry.children, row, depth + 1);
+        });
+      }
+      var roots = buildThreadTree(threads), active = null;
+      function contains(entry) {
+        return String(entry.thread.id || entry.thread.thread_id) === currentId || entry.children.some(contains);
+      }
+      roots.forEach(function (entry) { if (!active && contains(entry)) active = entry; });
+      append(active ? active.children : [], view.tree, 0);
+    }
     function renderThreads() {
       if (!view.list) return;
       clear(view.list);
-      threads.forEach(function (entry) {
-        var item = entry.thread || entry;
-        button(view.list, (entry.title || item.title || 'Untitled thread') + ' · ' + (item.runtime || '') + ' · ' + (item.status || ''), function () { open(item.id || item.thread_id); });
+      buildThreadTree(threads).forEach(function (entry) {
+        var item = entry.thread;
+        button(view.list, entry.title + ' · ' + (item.runtime || '') + ' · ' + (item.status || ''), function () { open(item.id || item.thread_id); });
       });
+      renderTree();
     }
     function loadThreads() {
       return request('GET', '/threads').then(function (result) {
@@ -80,6 +133,7 @@
     }
     function open(id, initialState) {
       currentId = String(id);
+      readOnly = false;
       if (view.status) { clear(view.status); text(view.status, 'Loading thread…'); }
       if (sync || deps.createSync) {
         if (sync) sync.close();
@@ -87,12 +141,17 @@
         if (sync) state(sync.open(currentId, initialState));
       } else if (initialState) state(initialState);
       return request('GET', '/threads/' + encodeURIComponent(currentId)).then(function (info) {
-        if (current) current.thread = Object.assign({}, current.thread || {}, info.thread || info, { title: info.title || (info.thread || {}).title });
-        state(current); return info;
+        var threadInfo = info.thread || info;
+        readOnly = isReadOnlyThread(threadInfo);
+        if (current) {
+          current.thread = Object.assign({}, current.thread || {}, threadInfo, { title: info.title || threadInfo.title });
+          state(current);
+        }
+        return info;
       }).catch(showError);
     }
     function send(mode) {
-      if (!currentId || busy || !view.composer) return Promise.resolve(false);
+      if (!currentId || readOnly || busy || !view.composer) return Promise.resolve(false);
       var value = String(view.composer.value || '');
       if (!value.trim()) return Promise.resolve(false);
       if (value.trim() === '/compact') {
@@ -118,7 +177,7 @@
       return status === 'in_progress' || status === 'awaiting_approval' || status === 'awaiting_key';
     }
     function stop() {
-      if (!currentId || !currentTurn) return Promise.resolve(false);
+      if (!currentId || readOnly || !currentTurn) return Promise.resolve(false);
       return mutate('/threads/' + encodeURIComponent(currentId) + '/turns/' + encodeURIComponent(currentTurn.id) + '/interrupt');
     }
     function createThread(data) {
@@ -131,7 +190,7 @@
       if (form.workspace_id) input.workspace_id = form.workspace_id;
       return request('POST', '/threads', input).then(function (result) { return loadThreads().then(function () { return open(result.thread && result.thread.id || result.id, result); }); }).catch(showError);
     }
-    var view = { list: deps.threadList, timeline: deps.timeline, approvals: deps.approvalBanner, metadata: deps.metadata, status: deps.status, composer: deps.composer };
+    var view = { list: deps.threadList, tree: deps.threadTree, breadcrumb: deps.breadcrumb, timeline: deps.timeline, approvals: deps.approvalBanner, metadata: deps.metadata, status: deps.status, composer: deps.composer, composerContainer: deps.composerContainer, sendButton: deps.sendButton, stopButton: deps.stopButton };
     if (view.composer) {
       view.composer.addEventListener('keydown', function (event) {
         if (event.key !== 'Enter' || event.shiftKey) return;
@@ -155,5 +214,5 @@
     loadThreads();
     return { open: open, close: function () { if (sync) sync.close(); currentId = null; }, state: state, loadThreads: loadThreads, send: send, stop: stop, compact: function () { return currentId ? mutate('/threads/' + encodeURIComponent(currentId) + '/compact') : Promise.resolve(false); }, createThread: createThread, threads: function () { return threads.slice(); } };
   }
-  return { createThreadView: createThreadView };
+  return { createThreadView: createThreadView, buildThreadTree: buildThreadTree, isReadOnlyThread: isReadOnlyThread };
 }));
