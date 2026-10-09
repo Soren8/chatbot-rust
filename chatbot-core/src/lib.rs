@@ -1,5 +1,6 @@
 pub mod account_service;
 pub mod agent_connections;
+pub mod agent_memories;
 pub mod connection_receipts;
 pub mod agent_egress;
 pub mod agent_log;

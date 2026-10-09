@@ -79,6 +79,7 @@ pub struct AppServices {
     accounts: AccountService,
     connections: Option<ConnectionService>,
     agent_rules: Option<chatbot_core::agent_rules::AgentRulesService>,
+    agent_memories: Option<chatbot_core::agent_memories::AgentMemoriesService>,
     github_connections: Option<GithubConnectionService>,
     workspaces: Option<WorkspaceService>,
     github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
@@ -111,6 +112,7 @@ impl AppServices {
             accounts: AccountService::global(),
             connections: None,
             agent_rules: None,
+            agent_memories: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -148,6 +150,7 @@ impl AppServices {
             accounts: AccountService::global(),
             connections: None,
             agent_rules: None,
+            agent_memories: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -190,6 +193,7 @@ impl AppServices {
             accounts: AccountService::global(),
             connections: None,
             agent_rules: None,
+            agent_memories: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -297,6 +301,15 @@ impl AppServices {
 
     pub(crate) fn agent_rules(&self) -> Option<&chatbot_core::agent_rules::AgentRulesService> {
         self.agent_rules.as_ref()
+    }
+
+    pub fn with_agent_memories_service(mut self, memories: chatbot_core::agent_memories::AgentMemoriesService) -> Self {
+        self.agent_memories = Some(memories);
+        self
+    }
+
+    pub(crate) fn agent_memories(&self) -> Option<&chatbot_core::agent_memories::AgentMemoriesService> {
+        self.agent_memories.as_ref()
     }
 
     pub fn with_github_connection_service(mut self, connections: GithubConnectionService) -> Self {

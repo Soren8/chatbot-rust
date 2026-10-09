@@ -14,6 +14,7 @@ use tower_http::services::ServeDir;
 use tracing::{error, info};
 
 mod agent_connections;
+mod agent_memories;
 mod agent_rules;
 pub mod agent_search;
 mod background;
@@ -122,6 +123,13 @@ pub fn compose_services(
                 accounts.clone(),
             )
             .map_err(|err| anyhow::anyhow!("Unable to open agent rule storage: {err}"))?,
+        )
+        .with_agent_memories_service(
+            chatbot_core::agent_memories::AgentMemoriesService::open(
+                &app_config.host_data_dir,
+                accounts.clone(),
+            )
+            .map_err(|err| anyhow::anyhow!("Unable to open agent memories storage: {err}"))?,
         )
         .with_github_connection_service(
             chatbot_core::github_connections::GithubConnectionService::open(
@@ -463,6 +471,10 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
         .route(
             "/agent/rules",
             get(agent_rules::get).put(agent_rules::put),
+        )
+        .route(
+            "/agent/memories",
+            get(agent_memories::get).put(agent_memories::put),
         )
         .route(
             "/agent_connections",

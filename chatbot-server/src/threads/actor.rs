@@ -222,6 +222,7 @@ fn start_run(
     provider: ResolvedProvider,
     workspace: Option<super::runner_tools::RunnerWorkspace>,
     review: bool,
+    memories: Option<String>,
     log: &Arc<AgentLog>,
     thread: &Arc<LoadedThread>,
 ) {
@@ -298,8 +299,14 @@ fn start_run(
     let (done_tx, done_rx) = oneshot::channel();
     let mut history = std::mem::take(history);
     tokio::spawn(async move {
+        if let Some(memories) = memories.filter(|text| !text.is_empty()) {
+            cfg.context.push(super::runner_tools::context_message(
+                format!("<user_memories>\n{memories}\n</user_memories>"),
+                chatbot_agent::model::Role::Developer,
+            ));
+        }
         if let Some(workspace) = &context_workspace {
-            cfg.context = super::runner_tools::context_items(workspace, &input).await;
+            cfg.context.extend(super::runner_tools::context_items(workspace, &input).await);
             let already_started = history.entries().iter().any(|entry| {
                 matches!(
                     &entry.item,
@@ -409,7 +416,7 @@ async fn run(
         if active.is_none() && completion.is_none() {
             if let Some((turn_id, input, backend)) = pending.pop_front() {
                 match backend {
-                    TurnBackend::Native(provider, workspace) => start_run(
+                    TurnBackend::Native(provider, workspace, memories) => start_run(
                         &mut history,
                         &mut active,
                         &mut completion,
@@ -419,6 +426,7 @@ async fn run(
                         provider,
                         workspace,
                         false,
+                        memories,
                         &log,
                         &thread,
                     ),
@@ -432,6 +440,7 @@ async fn run(
                         provider,
                         Some(workspace),
                         true,
+                        None,
                         &log,
                         &thread,
                     ),

@@ -512,9 +512,10 @@ skills and for skills with `allow_implicit_invocation: false`.
 
 ### 6.4 Memories
 
-Out of scope for phase 1. The existing per-conversation memory field is injected
-as part of layer 3. A later phase may adopt Codex's two-stage
-extract/consolidate memory pipeline, stored per user and encrypted.
+Each user can store up to 16 KiB of encrypted agent memory through `GET` and
+`PUT /agent/memories` using `{ "text": "..." }`. Non-empty memory text is
+added to native model turns as a developer context message wrapped in
+`<user_memories>...</user_memories>`; it is not sent to external harnesses.
 
 ## 7. Compaction
 

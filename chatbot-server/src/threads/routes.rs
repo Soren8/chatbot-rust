@@ -996,6 +996,23 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
             } else {
                 String::new()
             };
+            let memories = if let Some(store) = services.agent_memories().cloned() {
+                let user = verified.username().to_owned();
+                let key = verified.key().clone();
+                match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "loading user agent memories failed");
+                        String::new()
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "loading user agent memories task failed");
+                        String::new()
+                    }
+                }
+            } else {
+                String::new()
+            };
             let workspace = if let Some(registry) = services
                 .runner_registry()
                 .cloned()
@@ -1060,7 +1077,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
             } else {
                 None
             };
-            TurnBackend::Native(provider, workspace)
+            TurnBackend::Native(provider, workspace, Some(memories))
         }
         runtime => {
             let harness = HarnessTarget::harness_name(runtime)

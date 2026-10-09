@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::{hub::LoadedThread, provider::ResolvedProvider};
 
 pub enum TurnBackend {
-    Native(ResolvedProvider, Option<super::runner_tools::RunnerWorkspace>),
+    Native(ResolvedProvider, Option<super::runner_tools::RunnerWorkspace>, Option<String>),
     /// A review turn on a child history (super::review).
     Review(ResolvedProvider, super::runner_tools::RunnerWorkspace),
     Harness(HarnessTarget),
