@@ -1512,6 +1512,108 @@ command = "echo '{\"decision\":\"block\",\"reason\":\"no patches\"}'"
 }
 
 #[tokio::test]
+async fn permission_request_hook_allows_exec_without_approval() {
+    let _guard = serial();
+    let (port, _requests) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"rm -rf ../allowed"})),
+        message("done"),
+    ]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "PermissionRequest"
+command = "echo '{\"decision\":\"allow\"}'"
+"#).unwrap();
+
+    std::fs::create_dir_all(workspace.join("../allowed")).unwrap();
+    setup.start(&alice, &path, "run the command").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |kind| {
+        panic!("unexpected approval: {kind:?}")
+    }).await;
+
+    assert!(!seen.iter().any(|event| matches!(event.body, EventBody::ApprovalRequested { .. })));
+    assert!(!workspace.join("../allowed").exists());
+}
+
+#[tokio::test]
+async fn permission_request_hook_denies_exec() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        tool_call("exec_command", json!({"cmd":"rm -rf ../denied"})),
+        message("done"),
+    ]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "PermissionRequest"
+command = "echo '{\"decision\":\"deny\",\"reason\":\"blocked by permission hook\"}'"
+"#).unwrap();
+
+    std::fs::create_dir_all(workspace.join("../denied")).unwrap();
+    setup.start(&alice, &path, "run the command").await;
+    let seen = run_turn(&setup, &alice, &path, &mut events, |kind| {
+        panic!("unexpected approval: {kind:?}")
+    }).await;
+
+    assert!(requests.lock().unwrap()[1].to_string().contains("blocked by permission hook"));
+    assert!(workspace.join("../denied").exists());
+    assert!(!seen.iter().any(|event| matches!(event.body, EventBody::ApprovalRequested { .. })));
+}
+
+#[tokio::test]
+async fn pre_compact_hook_veto_keeps_history_uncompacted() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![
+        message("history marker from earlier turn"),
+        message("history marker from later turn"),
+    ]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "PreCompact"
+command = "echo '{\"decision\":\"block\",\"reason\":\"keep history\"}'"
+"#).unwrap();
+
+    setup.start(&alice, &path, "first history turn").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+    let (status, body) = setup.post(&alice, &format!("{path}/compact"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let seen = timeout(Duration::from_secs(30), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            let done = matches!(event.body, EventBody::TurnCompleted { .. });
+            let compact_done = matches!(event.body, EventBody::HistoryReplace { .. });
+            if done || compact_done { break; }
+        }
+    }).await;
+    assert!(seen.is_err(), "vetoed compaction should not start a turn");
+
+    setup.start(&alice, &path, "second history turn").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+    let model_requests = requests.lock().unwrap();
+    assert!(model_requests[1].to_string().contains("first history turn"));
+    assert!(model_requests[1].to_string().contains("history marker from earlier turn"));
+}
+
+#[tokio::test]
 async fn user_prompt_submit_hook_can_block_without_calling_the_model() {
     let _guard = serial();
     let (port, requests) = model_server(vec![message("unexpected")]).await;

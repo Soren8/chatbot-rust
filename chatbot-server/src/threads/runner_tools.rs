@@ -283,6 +283,32 @@ pub async fn turn_hooks(
     Ok(context)
 }
 
+pub async fn compact_hooks(
+    workspace: &RunnerWorkspace,
+    event: &str,
+    turn_id: chatbot_core::agent_log::TurnId,
+    sink: &Arc<dyn EventSink>,
+    cancel: &CancellationToken,
+) -> bool {
+    if !workspace.trusted {
+        return true;
+    }
+    let call = ToolInvocation {
+        turn_id,
+        call_id: chatbot_agent::model::CallId(format!("{turn_id}:{event}")),
+        name: event.into(),
+        payload: ToolPayload::Function { arguments: "{}".into() },
+    };
+    for (index, hook) in workspace.hooks.iter().enumerate().filter(|(_, hook)| hook.event == event) {
+        let payload = json!({"event":event,"thread_id":workspace.thread_id.to_string(),"turn_id":turn_id.to_string()});
+        let (_, output) = run_hook(workspace, &call, sink, hook, index, &payload, cancel).await;
+        if event == "PreCompact" && hook_json(&output).is_ok_and(|value| value["decision"] == "block") {
+            return false;
+        }
+    }
+    true
+}
+
 pub async fn stop_hook(
     workspace: &RunnerWorkspace,
     last_agent_message: String,
@@ -493,6 +519,7 @@ pub fn handlers(
                         policy: workspace.policy.clone(),
                         approval: workspace.profile.approval(),
                         cwd: workspace.cwd.clone(),
+                        workspace: workspace.clone(),
                     }) as Arc<dyn ToolHandler>
                 }
                 // Read-only runs reject patches in the runner; full-auto never asks.
@@ -713,6 +740,7 @@ struct PolicyGate {
     policy: EffectivePolicy,
     approval: AskForApproval,
     cwd: PathBuf,
+    workspace: RunnerWorkspace,
 }
 
 impl ToolHandler for PolicyGate {
@@ -734,47 +762,40 @@ impl ToolHandler for PolicyGate {
         let evaluation = self.policy.evaluate(&argv, &self.cwd, &self.cwd);
         match exec_approval(&evaluation, &self.approval, false) {
             ExecApproval::RunSandboxed => self.direct.handle(call, sink, cancel),
-            ExecApproval::Ask => self.gated.handle(call, sink, cancel),
             ExecApproval::Deny { reason } => {
-                let command = arguments(&call)
-                    .get("cmd")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let cwd = self.cwd.to_string_lossy().into_owned();
-                let item_id = ItemId(format!("{}:runner:{}", call.turn_id, call.call_id.0));
-                let turn_id = call.turn_id;
-                let tty = arguments(&call)
-                    .get("tty")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let cwd = self.cwd.clone();
+                Box::pin(async move { denied_exec(&call, sink, reason, &cwd).await })
+            }
+            ExecApproval::Ask => {
+                let workspace = self.workspace.clone();
+                let hooks: Vec<_> = workspace.hooks.iter().enumerate()
+                    .filter(|(_, hook)| workspace.trusted && hook.event == "PermissionRequest" && hook.matcher.as_deref().is_none_or(|matcher| matcher == "*" || matcher == "exec_command"))
+                    .map(|(index, hook)| (index, hook.clone()))
+                    .collect();
+                let gated = self.gated.clone();
+                let direct = self.direct.clone();
+                let cwd = self.cwd.clone();
                 Box::pin(async move {
-                    let output = format!("exec denied: {reason}");
-                    let started = command_item(
-                        item_id.clone(),
-                        command.clone(),
-                        cwd.clone(),
-                        ItemStatus::InProgress,
-                        String::new(),
-                        None,
-                        None,
-                        "workspace_write",
-                        tty,
-                    );
-                    let _ = sink.emit(turn_id, vec![EventBody::ItemStarted { item: started }]).await;
-                    let item = command_item(
-                        item_id,
-                        command,
-                        cwd,
-                        ItemStatus::Failed,
-                        output.clone(),
-                        None,
-                        None,
-                        "workspace_write",
-                        tty,
-                    );
-                    let _ = sink.emit(turn_id, vec![EventBody::ItemCompleted { item }]).await;
-                    failure(output)
+                    let mut allow = false;
+                    let mut deny = None;
+                    for (index, hook) in hooks {
+                        let payload = json!({"event":"PermissionRequest","tool":"exec_command","input":arguments(&call),"thread_id":workspace.thread_id.to_string(),"turn_id":call.turn_id.to_string()});
+                        let (_, output) = run_hook(&workspace, &call, &sink, &hook, index, &payload, &cancel).await;
+                        if let Ok(value) = hook_json(&output) {
+                            match value["decision"].as_str() {
+                                Some("deny") => deny = Some(value["reason"].as_str().unwrap_or("denied by permission hook").to_owned()),
+                                Some("allow") => allow = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(reason) = deny {
+                        denied_exec(&call, sink, reason, &cwd).await
+                    } else if allow {
+                        direct.handle(call, sink, cancel).await
+                    } else {
+                        gated.handle(call, sink, cancel).await
+                    }
                 })
             }
         }
@@ -783,6 +804,19 @@ impl ToolHandler for PolicyGate {
 
 pub fn direct_tool(workspace: RunnerWorkspace, name: &'static str) -> Arc<dyn ToolHandler> {
     Arc::new(RunnerTool::new(workspace, name))
+}
+
+async fn denied_exec(call: &ToolInvocation, sink: Arc<dyn EventSink>, reason: String, cwd: &PathBuf) -> ToolResult {
+    let command = arguments(call).get("cmd").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let output = format!("exec denied: {reason}");
+    let item_id = ItemId(format!("{}:runner:{}", call.turn_id, call.call_id.0));
+    let tty = arguments(call).get("tty").and_then(Value::as_bool).unwrap_or(false);
+    let cwd = cwd.to_string_lossy().into_owned();
+    let started = command_item(item_id.clone(), command.clone(), cwd.clone(), ItemStatus::InProgress, String::new(), None, None, "workspace_write", tty);
+    let _ = sink.emit(call.turn_id, vec![EventBody::ItemStarted { item: started }]).await;
+    let item = command_item(item_id, command, cwd, ItemStatus::Failed, output.clone(), None, None, "workspace_write", tty);
+    let _ = sink.emit(call.turn_id, vec![EventBody::ItemCompleted { item }]).await;
+    failure(output)
 }
 
 struct RunnerTool {

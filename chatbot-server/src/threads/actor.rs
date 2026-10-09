@@ -45,6 +45,7 @@ enum Command {
     },
     Compact {
         provider: ResolvedProvider,
+        workspace: Option<RunnerWorkspace>,
         result: oneshot::Sender<bool>,
     },
     Undo {
@@ -113,11 +114,12 @@ impl ThreadActor {
             && rx.await.unwrap_or(false)
     }
 
-    pub async fn compact(&self, provider: ResolvedProvider) -> bool {
+    pub async fn compact(&self, provider: ResolvedProvider, workspace: Option<RunnerWorkspace>) -> bool {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::Compact {
                 provider,
+                workspace,
                 result: tx,
             })
             .await
@@ -502,7 +504,7 @@ async fn run(
                     }
                     let _ = result.send(matched);
                 }
-                Some(Command::Compact { provider, result }) => {
+                Some(Command::Compact { provider, workspace, result }) => {
                     if active.is_some() || completion.is_some() || !pending.is_empty() {
                         let _ = result.send(false);
                     } else {
@@ -515,7 +517,7 @@ async fn run(
                         let deps = chatbot_agent::turn::TurnDeps {
                             client: provider.client,
                             tools: Arc::new(ToolRegistry::new()),
-                            sink,
+                            sink: sink.clone(),
                             now_ms: Arc::new(now_ms),
                             stop: None,
                         };
@@ -536,16 +538,40 @@ async fn run(
                         let compact_cancel = cancel.clone();
                         let (done_tx, done_rx) = oneshot::channel();
                         let mut compact_history = std::mem::take(&mut history);
-                        tokio::spawn(async move {
-                            let result = chatbot_agent::compact::compact(
-                                &cfg,
-                                &deps,
-                                &mut compact_history,
-                                chatbot_core::agent_thread::ItemId(format!("{}:compaction", cfg.turn_id)),
-                                &compact_cancel,
-                            ).await.is_ok();
-                            let _ = done_tx.send((compact_history, result));
-                        });
+                        if let Some(workspace) = workspace.filter(|workspace| workspace.trusted) {
+                            let hook_sink = sink.clone();
+                            let hook_cancel = compact_cancel.clone();
+                            let hook_workspace = workspace.clone();
+                            tokio::spawn(async move {
+                                let allowed = super::runner_tools::compact_hooks(&hook_workspace, "PreCompact", turn_id, &hook_sink, &hook_cancel).await;
+                                if !allowed {
+                                    let _ = done_tx.send((compact_history, false));
+                                    return;
+                                }
+                                let result = chatbot_agent::compact::compact(
+                                    &cfg,
+                                    &deps,
+                                    &mut compact_history,
+                                    chatbot_core::agent_thread::ItemId(format!("{}:compaction", cfg.turn_id)),
+                                    &hook_cancel,
+                                ).await.is_ok();
+                                if result {
+                                    let _ = super::runner_tools::compact_hooks(&hook_workspace, "PostCompact", turn_id, &hook_sink, &hook_cancel).await;
+                                }
+                                let _ = done_tx.send((compact_history, result));
+                            });
+                        } else {
+                            tokio::spawn(async move {
+                                let result = chatbot_agent::compact::compact(
+                                    &cfg,
+                                    &deps,
+                                    &mut compact_history,
+                                    chatbot_core::agent_thread::ItemId(format!("{}:compaction", cfg.turn_id)),
+                                    &compact_cancel,
+                                ).await.is_ok();
+                                let _ = done_tx.send((compact_history, result));
+                            });
+                        }
                         active = Some(ActiveRun {
                             turn_id,
                             cancel,

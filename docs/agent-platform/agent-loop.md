@@ -640,7 +640,9 @@ only in trusted workspaces). Input is JSON on stdin; output is JSON on stdout.
 | `Stop` | block stop with a continuation reason (bounded to 3 per turn) |
 
 Hooks have a 60 s default timeout and are events in the log (`HookStarted`,
-`HookCompleted`).
+`HookCompleted`). `PermissionRequest` runs before exec approval: any deny wins;
+otherwise the last allow bypasses user approval. `PreCompact` can veto a manual
+compaction, and `PostCompact` runs after a successful compaction for observation.
 
 The first native-turn slice reads `[[hooks]]` from `.agents/config.toml` in a
 trusted repository. Each entry has `event`, an optional exact `matcher` tool

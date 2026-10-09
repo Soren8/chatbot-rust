@@ -1592,8 +1592,47 @@ pub async fn compact_thread(request: Request<Body>) -> Result<Response<Body>, Ht
                 code,
             )
         })?;
+    let workspace = if let Some(registry) = services
+        .runner_registry()
+        .cloned()
+        .filter(|registry| registry.allows(verified.username()))
+    {
+        let (cwd, trusted, _) = thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
+        let client = registry
+            .client()
+            .await
+            .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+        let hooks = if trusted {
+            match client.read_context_files(cwd.to_string_lossy(), 32 * 1024).await {
+                Ok((_, _, _, Some(config), _)) => super::runner_tools::parse_repo_config(&config)
+                    .map(|config| config.hooks)
+                    .unwrap_or_default(),
+                Ok(_) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!(%error, "reading repository hook config failed");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        Some(super::runner_tools::RunnerWorkspace {
+            client,
+            cwd,
+            thread_id: id,
+            profile: super::runner_tools::PermissionProfile::Auto,
+            trusted,
+            disabled_tools: Vec::new(),
+            policy: super::runner_tools::effective_policy(&[], trusted),
+            hooks,
+            grants: loaded.grants.clone(),
+            git: None,
+        })
+    } else {
+        None
+    };
     let actor = loaded.actor(hub.log()).await.map_err(map_log)?;
-    if actor.compact(provider).await {
+    if actor.compact(provider, workspace).await {
         json_response(StatusCode::ACCEPTED, json!({"accepted":true}))
     } else {
         Err(api_error(StatusCode::CONFLICT, "thread_busy"))
