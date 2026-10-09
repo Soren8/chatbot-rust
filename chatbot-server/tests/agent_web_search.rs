@@ -294,6 +294,168 @@ async fn web_search_tool_call_records_search_item_without_injected_user_message(
 }
 
 #[tokio::test]
+async fn chat_web_search_rejects_private_set_like_legacy() {
+    let _guard = serial();
+    let old = [
+        ("BRAVE_API_KEY", env::var("BRAVE_API_KEY").ok()),
+        ("CHATBOT_TEST_BRAVE_RESULTS", env::var("CHATBOT_TEST_BRAVE_RESULTS").ok()),
+    ];
+    env::set_var("BRAVE_API_KEY", "test-brave-key");
+    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "Rust async: https://example.test — unique chat search result");
+    let (port, requests) = model_server(vec![tool_call(), message("Here is the answer.")]).await;
+    let setup = Setup::new(port, "non_private");
+    let actor = setup.actor();
+    let (status, set) = setup
+        .call(&actor, Method::POST, "/create_set", json!({"set_name":"search chat"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (status, privacy) = setup
+        .call(
+            &actor,
+            Method::POST,
+            "/set_privacy",
+            json!({"set_id":set["set_id"],"expected_version":set["version"],"privacy_level":"private"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{privacy}");
+    let response = setup
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/chat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &actor.cookie)
+                .header("X-Enc-Key", KEY_A)
+                .header("X-CSRF-Token", &actor.csrf)
+                .body(Body::from(json!({
+                    "message":"Search for Rust async",
+                    "set_id":set["set_id"],
+                    "model_name":"local",
+                    "web_search":true
+                }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(body, 1024 * 1024).await.unwrap();
+    assert_eq!(parts.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error":"privacy_restricted","destination":"model"}));
+    assert!(!parts.headers.contains_key("X-Thread-Id"), "ineligible search must be rejected before bridge turn");
+    assert!(requests.lock().unwrap().is_empty(), "privacy denial must precede provider calls");
+    restore_env(&old).await;
+}
+
+#[tokio::test]
+async fn chat_web_search_uses_native_thread_search_tool() {
+    let _guard = serial();
+    let old = [
+        ("BRAVE_API_KEY", env::var("BRAVE_API_KEY").ok()),
+        ("CHATBOT_TEST_BRAVE_RESULTS", env::var("CHATBOT_TEST_BRAVE_RESULTS").ok()),
+    ];
+    env::set_var("BRAVE_API_KEY", "test-brave-key");
+    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "Rust async: https://example.test — unique chat search result");
+    let (port, requests) = model_server(vec![tool_call(), message("Here is the answer.")]).await;
+    let setup = Setup::new(port, "non_private");
+    let actor = setup.actor();
+    let (status, set) = setup.call(&actor, Method::POST, "/create_set", json!({"set_name":"search chat"})).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (status, privacy) = setup.call(&actor, Method::POST, "/set_privacy", json!({"set_id":set["set_id"],"expected_version":set["version"],"privacy_level":"non_private"})).await;
+    assert_eq!(status, StatusCode::OK, "{privacy}");
+    let response = setup.app.clone().oneshot(Request::builder().method(Method::POST).uri("/chat")
+        .header(header::CONTENT_TYPE, "application/json").header(header::COOKIE, &actor.cookie)
+        .header("X-Enc-Key", KEY_A).header("X-CSRF-Token", &actor.csrf)
+        .body(Body::from(json!({"message":"Search for Rust async","set_id":set["set_id"],"model_name":"local","web_search":true}).to_string())).unwrap()).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(body, 1024 * 1024).await.unwrap();
+    assert_eq!(parts.status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(parts.headers.contains_key("X-Thread-Id"));
+    assert!(String::from_utf8_lossy(&body).contains("Here is the answer."));
+    let thread_id = serde_json::from_value(json!(parts.headers["X-Thread-Id"].to_str().unwrap())).unwrap();
+    let loaded = setup.hub.load(ALICE, thread_id, &EncryptionKey::from_header_value(KEY_A).unwrap()).await.unwrap();
+    let records = setup.hub.log().read(ALICE, thread_id, &loaded.run_key, 0, usize::MAX).unwrap();
+    let events = records.iter().map(|record| chatbot_core::agent_thread::decode(thread_id, record).unwrap()).collect::<Vec<_>>();
+    assert!(events.iter().any(|event| matches!(&event.body,
+        EventBody::ItemCompleted { item: chatbot_core::agent_thread::ThreadItem::UserMessage { content, .. } }
+            if content.iter().any(|input| matches!(input, chatbot_core::agent_thread::UserInput::Text { text } if text == "Search for Rust async"))
+    )), "stored user message must remain unchanged: {events:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "expected native agent to search then answer: {requests:?}");
+    assert!(requests[0]["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "web_search"));
+    assert!(requests[1].to_string().contains("unique chat search result"), "fake search backend result should be returned to the native agent: {requests:?}");
+    drop(requests);
+    restore_env(&old).await;
+}
+
+#[tokio::test]
+async fn chat_web_search_without_brave_rejects_non_xai_provider() {
+    let _guard = serial();
+    let old = env::var("BRAVE_API_KEY").ok();
+    env::remove_var("BRAVE_API_KEY");
+    let (port, requests) = model_server(vec![message("Should not be requested.")]).await;
+    let setup = Setup::new(port, "non_private");
+    let actor = setup.actor();
+    let (status, set) = setup.call(&actor, Method::POST, "/create_set", json!({"set_name":"search without backend"})).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (status, privacy) = setup.call(&actor, Method::POST, "/set_privacy", json!({"set_id":set["set_id"],"expected_version":set["version"],"privacy_level":"non_private"})).await;
+    assert_eq!(status, StatusCode::OK, "{privacy}");
+    let response = setup.app.clone().oneshot(Request::builder().method(Method::POST).uri("/chat")
+        .header(header::CONTENT_TYPE, "application/json").header(header::COOKIE, &actor.cookie)
+        .header("X-Enc-Key", KEY_A).header("X-CSRF-Token", &actor.csrf)
+        .body(Body::from(json!({"message":"Search for Rust async","set_id":set["set_id"],"model_name":"local","web_search":true}).to_string())).unwrap()).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(body, 1024 * 1024).await.unwrap();
+    assert_eq!(parts.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error":"privacy_restricted","destination":"native_search"}));
+    assert!(!parts.headers.contains_key("X-Thread-Id"));
+    assert!(requests.lock().unwrap().is_empty(), "unavailable search backend must reject before provider request");
+    match old { Some(value) => env::set_var("BRAVE_API_KEY", value), None => env::remove_var("BRAVE_API_KEY") }
+}
+
+#[tokio::test]
+async fn chat_without_web_search_omits_native_search_tool() {
+    let _guard = serial();
+    let old = [
+        ("BRAVE_API_KEY", env::var("BRAVE_API_KEY").ok()),
+        ("CHATBOT_TEST_BRAVE_RESULTS", env::var("CHATBOT_TEST_BRAVE_RESULTS").ok()),
+    ];
+    env::set_var("BRAVE_API_KEY", "test-brave-key");
+    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "must not be used");
+    let (port, requests) = model_server(vec![message("No search."), message("Still no search.")]).await;
+    let setup = Setup::new(port, "non_private");
+    let actor = setup.actor();
+    let (status, set) = setup.call(&actor, Method::POST, "/create_set", json!({"set_name":"chat without search"})).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (status, privacy) = setup.call(&actor, Method::POST, "/set_privacy", json!({"set_id":set["set_id"],"expected_version":set["version"],"privacy_level":"non_private"})).await;
+    assert_eq!(status, StatusCode::OK, "{privacy}");
+
+    for web_search in [None, Some(false)] {
+        let mut payload = json!({"message":"Answer without searching","set_id":set["set_id"],"model_name":"local"});
+        if let Some(web_search) = web_search {
+            payload["web_search"] = json!(web_search);
+        }
+        let response = setup.app.clone().oneshot(Request::builder().method(Method::POST).uri("/chat")
+            .header(header::CONTENT_TYPE, "application/json").header(header::COOKIE, &actor.cookie)
+            .header("X-Enc-Key", KEY_A).header("X-CSRF-Token", &actor.csrf)
+            .body(Body::from(payload.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("search"));
+    }
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "expected one native request per chat turn: {requests:?}");
+    for request in requests.iter() {
+        let tools = request["tools"].as_array().expect("provider tools list");
+        assert!(!tools.iter().any(|tool| tool["function"]["name"] == "web_search"), "search disabled but web_search was offered: {tools:?}");
+    }
+    drop(requests);
+    restore_env(&old).await;
+}
+
+#[tokio::test]
 async fn private_thread_has_no_web_search_tool() {
     let _guard = serial();
     let old = [

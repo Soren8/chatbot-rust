@@ -176,9 +176,6 @@ pub async fn handle_chat(request: Request<Body>) -> Result<Response<Body>, HttpE
         .map_err(|err| map_body_read_err(err, "chat::post"))?;
     let payload: ChatRequest = serde_json::from_slice(&bytes)
         .map_err(|err| map_json_parse_err(err, "chat::post"))?;
-    if payload.web_search.unwrap_or(false) {
-        return handle_chat_legacy(Request::from_parts(parts, Body::from(bytes))).await;
-    }
     let cookie = crate::request_context::extract_cookie(&parts.headers);
     let data = crate::request_context::DataRequestContext::resolve(
         services.identity(), &parts.headers, cookie.as_deref(), "chat::post::session",
@@ -230,6 +227,22 @@ async fn handle_chat_native_bridge(
     let provider_config = generation.get_provider_config(payload.model_name.as_deref())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "requested model not found"))?;
     let model = payload.model_name.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| provider_config.provider_name.clone());
+    if payload.web_search.unwrap_or(false) {
+        crate::set_privacy_coordinator::check_destination_eligibility(
+            privacy,
+            services.config_source().destination_policy().as_deref(),
+            &model,
+            &provider_config.provider_type,
+            provider_config.xai_search,
+            true,
+        )?;
+        if generation.brave_client().is_none() {
+            return Err(api_error_json(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error":"privacy_restricted","destination":"native_search"}),
+            ));
+        }
+    }
     let request_data = ChatRequestData {
         message: &payload.message, system_prompt: payload.system_prompt.as_deref(),
         set_name: payload.set_name.as_deref(), set_id: payload.set_id.as_deref(),
@@ -306,7 +319,7 @@ async fn handle_chat_native_bridge(
         }, crate::threads::routes::now_ms()).await.map_err(crate::threads::map_log)?;
     }
     let settings = ThreadSettings { model, reasoning_effort: None, collaboration_mode: None, permission_profile: None, model_profile: None };
-    let backend = crate::threads::turn_backend(&services, &hub, verified.username(), verified.key(), &loaded, thread_id, settings, privacy).await?;
+    let backend = crate::threads::turn_backend(&services, &hub, verified.username(), verified.key(), &loaded, thread_id, settings, privacy, payload.web_search.unwrap_or(false)).await?;
     let actor = loaded.actor(hub.log()).await.map_err(crate::threads::map_log)?;
     let Some((turn_id, _queued)) = actor.start_or_queue(vec![UserInput::Text { text: payload.message.clone() }], backend, false).await else {
         return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "thread_actor_unavailable"));

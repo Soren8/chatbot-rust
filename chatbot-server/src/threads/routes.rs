@@ -963,7 +963,7 @@ async fn resume_backend(
     id: ThreadId,
 ) -> Result<TurnBackend, HttpError> {
     let (settings, privacy) = thread_settings(hub.log(), owner.to_owned(), loaded.clone(), id).await?;
-    turn_backend(services, hub, owner, key, loaded, id, settings, privacy).await
+    turn_backend(services, hub, owner, key, loaded, id, settings, privacy, true).await
 }
 
 pub(crate) async fn turn_backend(
@@ -975,6 +975,7 @@ pub(crate) async fn turn_backend(
     id: ThreadId,
     settings: ThreadSettings,
     privacy: PrivacyLevel,
+    enable_search: bool,
 ) -> Result<TurnBackend, HttpError> {
     let user_settings = if let Some(store) = services.agent_settings().cloned() {
         let user = owner.to_owned();
@@ -1111,7 +1112,7 @@ pub(crate) async fn turn_backend(
             } else {
                 String::new()
             };
-            let search_backend = if destination_is_eligible(privacy, PrivacyLevel::NonPrivate) {
+            let search_backend = if enable_search && destination_is_eligible(privacy, PrivacyLevel::NonPrivate) {
                 services.generation_deps().brave_client().map(|client| {
                     Arc::new(crate::agent_search::BraveSearchBackend::new(client))
                         as Arc<dyn chatbot_agent::builtin::SearchBackend>
@@ -1273,6 +1274,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
         id,
         settings,
         privacy,
+        true,
     )
     .await?;
     if let Some(settings) = requested_settings {
