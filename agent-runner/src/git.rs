@@ -420,10 +420,10 @@ async fn tree_paths(
     Ok(entries)
 }
 
-pub async fn changed_paths(
+async fn changed_paths_and_not_restorable(
     worktree: &Path,
     snapshot_commit: &str,
-) -> Result<Vec<String>, GitError> {
+) -> Result<(Vec<String>, Vec<String>), GitError> {
     let snapshot_tree = String::from_utf8_lossy(
         &run(
             worktree,
@@ -434,7 +434,7 @@ pub async fn changed_paths(
     )
     .trim()
     .to_owned();
-    let (current_tree, _) = working_tree_tree(worktree).await?;
+    let (current_tree, not_restorable) = working_tree_tree(worktree).await?;
     let output = run(
         worktree,
         &[
@@ -452,8 +452,19 @@ pub async fn changed_paths(
         .filter(|path| !path.is_empty())
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect();
+    paths.extend(not_restorable.iter().cloned());
     paths.sort();
-    Ok(paths)
+    paths.dedup();
+    Ok((paths, not_restorable))
+}
+
+pub async fn changed_paths(
+    worktree: &Path,
+    snapshot_commit: &str,
+) -> Result<Vec<String>, GitError> {
+    changed_paths_and_not_restorable(worktree, snapshot_commit)
+        .await
+        .map(|(paths, _)| paths)
 }
 
 pub async fn restore(
@@ -461,7 +472,8 @@ pub async fn restore(
     snapshot_commit: &str,
     keep: &[String],
 ) -> Result<RestoreReport, GitError> {
-    let changed = changed_paths(worktree, snapshot_commit).await?;
+    let (changed, current_not_restorable) =
+        changed_paths_and_not_restorable(worktree, snapshot_commit).await?;
     let entries = tree_paths(worktree, snapshot_commit).await?;
     let mut report = RestoreReport {
         restored: Vec::new(),
@@ -469,7 +481,13 @@ pub async fn restore(
         skipped: Vec::new(),
     };
     for path in changed {
-        if keep.iter().any(|candidate| candidate == &path) {
+        let oversized_new_file = !entries.contains_key(&path)
+            && fs::metadata(worktree.join(&path))
+                .is_ok_and(|metadata| metadata.len() > MAX_UNTRACKED_BYTES);
+        if keep.iter().any(|candidate| candidate == &path)
+            || current_not_restorable.iter().any(|candidate| candidate == &path)
+            || oversized_new_file
+        {
             report.skipped.push(path);
             continue;
         }

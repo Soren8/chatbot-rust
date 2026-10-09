@@ -27,9 +27,12 @@ pub fn snapshot_ref(thread: ThreadId, turn: TurnId) -> String {
 
 /// Snapshots the workspace before a turn and prunes old snapshots. `None`
 /// when the workspace is not a git worktree or the runner fails.
-pub async fn take_turn_snapshot(workspace: &RunnerWorkspace, turn: TurnId) -> Option<String> {
+pub async fn take_turn_snapshot(
+    workspace: &RunnerWorkspace,
+    turn: TurnId,
+) -> Option<(String, Vec<String>)> {
     let cwd = workspace.cwd.to_string_lossy().into_owned();
-    let (commit, _) = workspace
+    let (commit, not_restorable) = workspace
         .client
         .snapshot(cwd.clone(), snapshot_ref(workspace.thread_id, turn))
         .await
@@ -46,7 +49,7 @@ pub async fn take_turn_snapshot(workspace: &RunnerWorkspace, turn: TurnId) -> Op
     {
         tracing::warn!(%error, "pruning turn snapshots failed");
     }
-    Some(commit)
+    Some((commit, not_restorable))
 }
 
 /// Emits the final `TurnDiff` (start snapshot against a fresh end snapshot)
@@ -73,21 +76,24 @@ impl TurnDiffSink {
                 .client
                 .snapshot_diff(cwd, self.start.clone(), end)
                 .await
-                .map(|(_, patch)| patch),
+                .map(|(paths, patch)| (paths, patch)),
             Err(error) => Err(error),
         };
         match diff {
-            Ok(patch) if !patch.is_empty() => {
+            Ok((paths, patch)) if !patch.is_empty() => {
                 let _ = self
                     .inner
                     .emit(
                         turn,
-                        vec![EventBody::TurnDiff {
-                            unified_diff: patch,
-                            exact: true,
-                        }],
+                        vec![
+                            EventBody::TurnDiff {
+                                unified_diff: patch,
+                                exact: true,
+                            },
+                        ],
                     )
                     .await;
+                let _ = paths;
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "computing the turn diff failed"),
@@ -145,6 +151,7 @@ pub async fn undo(
     workspace: &RunnerWorkspace,
     turn: TurnId,
     expected_paths: Option<Vec<String>>,
+    not_restorable: &[String],
 ) -> UndoOutcome {
     let cwd = workspace.cwd.to_string_lossy().into_owned();
     let reference = snapshot_ref(workspace.thread_id, turn);
@@ -155,18 +162,25 @@ pub async fn undo(
     else {
         return UndoOutcome::Unavailable;
     };
+    changed.extend(not_restorable.iter().cloned());
     changed.sort();
+    changed.dedup();
     let mut expected = expected_paths.unwrap_or_default();
     expected.sort();
     if expected != changed {
         return UndoOutcome::ConfirmationRequired(changed);
     }
-    match workspace.client.restore(cwd, reference, Vec::new()).await {
-        Ok((restored, deleted, skipped)) => UndoOutcome::Restored {
-            restored,
-            deleted,
-            skipped,
-        },
+    match workspace.client.restore(cwd, reference, not_restorable.to_vec()).await {
+        Ok((restored, deleted, mut skipped)) => {
+            skipped.extend(not_restorable.iter().cloned());
+            skipped.sort();
+            skipped.dedup();
+            UndoOutcome::Restored {
+                restored,
+                deleted,
+                skipped,
+            }
+        }
         Err(_) => UndoOutcome::Unavailable,
     }
 }

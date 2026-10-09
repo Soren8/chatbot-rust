@@ -106,6 +106,12 @@ later document closes.
   Unicode punctuation/space, and EOF-anchored lookup behavior. Parity fixtures
   live in `apply-patch/tests/codex_parity.rs`.
 
+### Thread turn snapshots
+
+- Native runner turns snapshot their worktree before model execution, produce a `TurnDiff` before `TurnCompleted`, and prune snapshot refs after 14 days or the latest 50 per thread.
+- `POST /threads/{id}/turns/{turn_id}/undo` confirms sorted changed paths, restores the snapshot and records an undo notice plus developer history. `POST /threads/{id}/fork` copies pre-turn history and forks a worktree from a turn snapshot; absent snapshots and shared scratch directories produce history-only forks.
+- The runner excludes ignored and oversized untracked paths from snapshots. `SnapshotTaken.not_restorable` is persisted per turn and replayed from the event log; undo includes those paths in confirmation and its `skipped` result, passing them to the runner's restore keep-list so oversized untracked files survive. Turn diffs are exact binary Git diffs; no path-list field is included in the `TurnDiff` event.
+
 ## Gaps
 
 | # | Gap | Closed by |

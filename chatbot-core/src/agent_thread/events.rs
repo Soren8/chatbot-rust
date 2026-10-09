@@ -87,6 +87,9 @@ pub enum EventBody {
         unified_diff: String,
         exact: bool,
     },
+    SnapshotTaken {
+        not_restorable: Vec<String>,
+    },
     TokenCount {
         last: TokenUsage,
         total: TokenUsage,

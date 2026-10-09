@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::{HashMap, VecDeque}, sync::Arc};
 
 use chatbot_agent::{
     history::{ContextManager, HistoryEntry},
@@ -180,6 +180,7 @@ pub struct ThreadReplay {
     pub history: Vec<HistoryEntry>,
     pub next_ordinal: u32,
     pub harness_session: Option<String>,
+    pub snapshot_not_restorable: HashMap<TurnId, Vec<String>>,
 }
 
 fn start_remote_opencode_run(
@@ -255,8 +256,8 @@ fn start_run(
 ) {
     let cancel = CancellationToken::new();
     let thread_sink: Arc<dyn EventSink> = Arc::new(ThreadEventSink {
-        log: log.clone(),
-        thread: thread.clone(),
+        log: Arc::clone(log),
+        thread: Arc::clone(thread),
         now_ms: Arc::new(now_ms),
     });
     let review_sink = review.then(|| Arc::new(super::review::ReviewSink::new(thread_sink.clone())));
@@ -328,6 +329,8 @@ fn start_run(
     }
     let (done_tx, done_rx) = oneshot::channel();
     let mut history = std::mem::take(history);
+    let snapshot_log = Arc::clone(log);
+    let snapshot_thread = Arc::clone(thread);
     tokio::spawn(async move {
         if let Some(memories) = memories.filter(|text| !text.is_empty()) {
             cfg.context.push(super::runner_tools::context_message(
@@ -398,7 +401,18 @@ fn start_run(
             } else {
                 snapshots::take_turn_snapshot(workspace, cfg.turn_id).await
             };
-            if let Some(start) = start {
+            if let Some((start, not_restorable)) = start {
+                if !not_restorable.is_empty() {
+                    if let Err(error) = snapshot_thread.emit_many(
+                        snapshot_log.clone(),
+                        Some(cfg.turn_id),
+                        chatbot_core::agent_thread::EventOrigin::Native,
+                        vec![EventBody::SnapshotTaken { not_restorable: not_restorable.clone() }],
+                        now_ms(),
+                    ).await {
+                        tracing::warn!(%error, "recording snapshot metadata failed");
+                    }
+                }
                 deps.sink = Arc::new(snapshots::TurnDiffSink {
                     inner: deps.sink.clone(),
                     workspace: workspace.clone(),
@@ -623,7 +637,17 @@ async fn run(
                     if active.is_some() || completion.is_some() || !pending.is_empty() {
                         let _ = result.send(UndoOutcome::Busy);
                     } else {
-                        let outcome = snapshots::undo(&workspace, turn_id, expected_paths).await;
+                        let not_restorable = read_history(&log, &thread.owner, thread.id, &thread.run_key)
+                            .ok()
+                            .and_then(|replay| replay.snapshot_not_restorable.get(&turn_id).cloned())
+                            .unwrap_or_default();
+                        let outcome = snapshots::undo(
+                            &workspace,
+                            turn_id,
+                            expected_paths,
+                            &not_restorable,
+                        )
+                        .await;
                         if let UndoOutcome::Restored { restored, deleted, .. } = &outcome {
                             record_undo(&log, &thread, &mut history, turn_id, restored, deleted).await;
                         }
@@ -726,6 +750,7 @@ pub fn read_history(
     let mut history = Vec::new();
     let mut next_ordinal = 0;
     let mut harness_session = None;
+    let mut snapshot_not_restorable = std::collections::HashMap::new();
     for record in records {
         let event = chatbot_core::agent_thread::decode(id, &record)
             .map_err(|_| chatbot_core::agent_log::LogError::Corrupt)?;
@@ -749,6 +774,11 @@ pub fn read_history(
             }
             EventBody::TurnStarted { turn } => next_ordinal = next_ordinal.max(turn.ordinal + 1),
             EventBody::HarnessSession { session, .. } => harness_session = Some(session),
+            EventBody::SnapshotTaken { not_restorable } => {
+                if let Some(turn_id) = event.turn_id {
+                    snapshot_not_restorable.insert(turn_id, not_restorable);
+                }
+            }
             _ => {}
         }
     }
@@ -756,6 +786,7 @@ pub fn read_history(
         history,
         next_ordinal,
         harness_session,
+        snapshot_not_restorable,
     })
 }
 
