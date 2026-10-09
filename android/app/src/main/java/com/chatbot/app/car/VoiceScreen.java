@@ -69,7 +69,7 @@ public class VoiceScreen extends Screen {
     private final CarVoicePolicy.TurnSlot<byte[]> turns = new CarVoicePolicy.TurnSlot<>();
 
     private volatile DurableVoiceProtocol generation;
-    private volatile DurableVoiceProtocol threadProtocol;
+    private volatile CarThreadVoicePolicy threadProtocol;
     private volatile String generationOrigin;
     private volatile String activeThreadId;
     private volatile AudioTrack activeTrack;
@@ -545,7 +545,7 @@ public class VoiceScreen extends Screen {
         finally { conn.disconnect(); }
     }
 
-    private void postApproval(String turnUrl, DurableVoiceProtocol cursor, String decision) throws IOException {
+    private void postApproval(String turnUrl, CarThreadVoicePolicy cursor, String decision) throws IOException {
         HttpURLConnection conn = admitJson(turnUrl, cursor.approvalPath(), decision, UUID.randomUUID().toString(), false);
         try {
             int code = conn.getResponseCode();
@@ -556,13 +556,13 @@ public class VoiceScreen extends Screen {
     }
 
     private String runThreadMode(String turnUrl, String text) throws IOException {
-        DurableVoiceProtocol cursor = threadProtocol;
+        CarThreadVoicePolicy cursor = threadProtocol;
         String id = activeThreadId;
         boolean submittedApproval = false;
         if (cursor == null || id == null) {
             id = threadTarget(turnUrl);
             if (id == null) return null;
-            cursor = DurableVoiceProtocol.forThread(id);
+            cursor = CarThreadVoicePolicy.forThread(id);
             threadProtocol = cursor;
         } else if (cursor.hasPendingRequest()) {
             if (cursor.isDeferredRequest()) {

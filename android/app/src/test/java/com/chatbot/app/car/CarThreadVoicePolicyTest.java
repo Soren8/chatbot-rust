@@ -9,7 +9,7 @@ import org.junit.Test;
 public class CarThreadVoicePolicyTest {
     @Test
     public void speaksOnlyFinalAgentMessagesFromCompletedItems() throws Exception {
-        DurableVoiceProtocol protocol = DurableVoiceProtocol.forThread("thread-1");
+        CarThreadVoicePolicy protocol = CarThreadVoicePolicy.forThread("thread-1");
         assertEquals("", protocol.applyThreadEvent(event(1, "item_completed", "{\"type\":\"agent_message\",\"id\":\"i1\",\"text\":\"done\",\"phase\":\"commentary\"}")));
         assertEquals("finished", protocol.applyThreadEvent(event(2, "item_completed", "{\"type\":\"agent_message\",\"id\":\"i2\",\"text\":\"finished\",\"phase\":\"final\"}")));
         assertEquals("finished", protocol.threadText());
@@ -18,7 +18,7 @@ public class CarThreadVoicePolicyTest {
 
     @Test
     public void summarizesExecPatchAndNetworkWithoutExposingPayloads() throws Exception {
-        DurableVoiceProtocol protocol = DurableVoiceProtocol.forThread("thread-1");
+        CarThreadVoicePolicy protocol = CarThreadVoicePolicy.forThread("thread-1");
         assertEquals("Codex wants to run cargo test in chatbot-rust.", protocol.applyThreadEvent(event(1, "approval_requested", "{\"id\":\"r1\",\"kind\":{\"type\":\"exec\",\"argv\":[\"cargo\",\"test\"],\"cwd\":\"/work/chatbot-rust\"},\"cwd\":\"/work/chatbot-rust\"}")));
         assertTrue(protocol.hasPendingRequest());
         assertEquals("I'll leave that for the phone.", protocol.applyThreadEvent(event(2, "approval_requested", "{\"id\":\"r2\",\"kind\":{\"type\":\"network\",\"host\":\"example.com\",\"port\":443,\"protocol\":\"https\"},\"cwd\":\"/work/chatbot-rust\"}")));
@@ -42,7 +42,7 @@ public class CarThreadVoicePolicyTest {
 
     @Test
     public void turnCompletionIsTrackedSeparatelyFromPendingApproval() throws Exception {
-        DurableVoiceProtocol protocol = DurableVoiceProtocol.forThread("thread-1");
+        CarThreadVoicePolicy protocol = CarThreadVoicePolicy.forThread("thread-1");
         protocol.applyThreadEvent(event(1, "approval_requested", "{\"id\":\"r1\",\"kind\":{\"type\":\"exec\",\"argv\":[\"cargo\",\"test\"]}}"));
         assertTrue(protocol.hasPendingRequest());
         assertFalse(protocol.turnCompleted());
@@ -52,7 +52,7 @@ public class CarThreadVoicePolicyTest {
 
     @Test
     public void defersOnlyPatchesOverTwentyChangedLines() throws Exception {
-        DurableVoiceProtocol protocol = DurableVoiceProtocol.forThread("thread-1");
+        CarThreadVoicePolicy protocol = CarThreadVoicePolicy.forThread("thread-1");
         String small = "{\"id\":\"r1\",\"kind\":{\"type\":\"patch\",\"changes\":[{\"path\":\"f\",\"unified_diff\":\"@@ -1 +1 @@\\n-old\\n+new\"}]}}";
         assertEquals("Codex wants to apply a change to this project.", protocol.applyThreadEvent(event(1, "approval_requested", small)));
         assertFalse(protocol.isDeferredRequest());
@@ -60,7 +60,7 @@ public class CarThreadVoicePolicyTest {
 
     @Test
     public void defersLargePatchesAndRejectsFullAutoThreads() throws Exception {
-        DurableVoiceProtocol protocol = DurableVoiceProtocol.forThread("thread-1");
+        CarThreadVoicePolicy protocol = CarThreadVoicePolicy.forThread("thread-1");
         StringBuilder changes = new StringBuilder("[");
         for (int i = 0; i < 21; i++) {
             if (i > 0) changes.append(',');
