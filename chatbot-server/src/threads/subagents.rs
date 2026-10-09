@@ -122,7 +122,7 @@ async fn spawn(context: CollabContext, args: &Value) -> Result<Value, String> {
     let workspace = context.workspace.clone().map(|mut workspace| { workspace.thread_id = child.id; workspace.grants = child.grants.clone(); workspace });
     let (turn_id, _) = actor.start_or_queue(
         vec![UserInput::Text { text: args.prompt }],
-        TurnBackend::Native(context.provider.clone(), workspace, None, None), false,
+        TurnBackend::Native(context.provider.clone(), workspace, None, None, None), false,
     ).await.ok_or_else(|| "could not start child turn".to_owned())?;
     Ok(json!({"thread_id": child.id, "turn_id": turn_id}))
 }

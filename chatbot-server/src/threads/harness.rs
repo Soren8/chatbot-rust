@@ -24,6 +24,7 @@ pub enum TurnBackend {
         Option<super::runner_tools::RunnerWorkspace>,
         Option<String>,
         Option<super::subagents::CollabContext>,
+        Option<Arc<dyn chatbot_agent::builtin::SearchBackend>>,
     ),
     /// A review turn on a child history (super::review).
     Review(ResolvedProvider, super::runner_tools::RunnerWorkspace),

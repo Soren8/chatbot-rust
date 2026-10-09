@@ -1111,6 +1111,14 @@ pub(crate) async fn turn_backend(
             } else {
                 String::new()
             };
+            let search_backend = if destination_is_eligible(privacy, PrivacyLevel::NonPrivate) {
+                services.generation_deps().brave_client().map(|client| {
+                    Arc::new(crate::agent_search::BraveSearchBackend::new(client))
+                        as Arc<dyn chatbot_agent::builtin::SearchBackend>
+                })
+            } else {
+                None
+            };
             Ok(TurnBackend::Native(
                 provider.clone(),
                 workspace.clone(),
@@ -1123,6 +1131,7 @@ pub(crate) async fn turn_backend(
                     provider,
                     workspace,
                 }),
+                search_backend,
             ))
         }
         (runtime, _) => {

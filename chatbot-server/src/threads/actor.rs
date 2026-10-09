@@ -251,6 +251,7 @@ fn start_run(
     collab: Option<super::subagents::CollabContext>,
     review: bool,
     memories: Option<String>,
+    search_backend: Option<Arc<dyn chatbot_agent::builtin::SearchBackend>>,
     log: &Arc<AgentLog>,
     thread: &Arc<LoadedThread>,
 ) {
@@ -281,6 +282,11 @@ fn start_run(
     };
     if let Some(collab) = collab.filter(|_| !review) {
         handlers.extend(super::subagents::handlers(collab));
+    }
+    if let Some(backend) = search_backend {
+        if !review {
+            handlers.push(Arc::new(chatbot_agent::builtin::WebSearchTool::new(backend)));
+        }
     }
     if let Some(workspace) = workspace {
         handlers.extend(super::runner_tools::handlers(
@@ -460,7 +466,7 @@ async fn run(
         if active.is_none() && completion.is_none() {
             if let Some((turn_id, input, backend)) = pending.pop_front() {
                 match backend {
-                    TurnBackend::Native(provider, workspace, memories, collab) => start_run(
+                    TurnBackend::Native(provider, workspace, memories, collab, search_backend) => start_run(
                         &mut history,
                         &mut active,
                         &mut completion,
@@ -472,6 +478,7 @@ async fn run(
                         collab,
                         false,
                         memories,
+                        search_backend,
                         &log,
                         &thread,
                     ),
@@ -486,6 +493,7 @@ async fn run(
                         Some(workspace),
                         None,
                         true,
+                        None,
                         None,
                         &log,
                         &thread,
