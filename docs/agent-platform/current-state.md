@@ -110,6 +110,12 @@ later document closes.
 - Android polls pending agent requests while its activity is started and posts
   content-free approval notifications; notification decisions are limited to
   exec requests, with pending-request reconciliation dismissing resolved items.
+- Optional Firebase Cloud Messaging sends data-only approval events. Operators
+  configure `fcm.service_account_path` and `fcm.project_id` in `.config.yml`,
+  and provide the Android build's `google-services.json`; without server
+  configuration, push sending is disabled and Android polling remains the
+  fallback. The service-account file must be available to the server at runtime
+  and kept secret.
 
 ## Agent-platform implementation status
 

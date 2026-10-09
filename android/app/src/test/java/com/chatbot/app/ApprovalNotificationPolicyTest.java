@@ -15,6 +15,13 @@ public class ApprovalNotificationPolicyTest {
         assertFalse(ApprovalNotificationPolicy.canDecide(new JSONObject("{}")));
     }
 
+    @Test public void acceptsOnlyCompleteApprovalPushData() {
+        assertTrue(ApprovalNotificationPolicy.validPushData("approval", "thread", "request"));
+        assertFalse(ApprovalNotificationPolicy.validPushData("question", "thread", "request"));
+        assertFalse(ApprovalNotificationPolicy.validPushData("approval", "", "request"));
+        assertFalse(ApprovalNotificationPolicy.validPushData("approval", "thread", ""));
+    }
+
     @Test public void deduplicatesByThreadAndApprovalUntilResolved() {
         ApprovalNotificationPolicy policy = new ApprovalNotificationPolicy();
         assertTrue(policy.shouldNotify("t1", "r1"));

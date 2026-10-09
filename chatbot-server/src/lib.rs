@@ -200,6 +200,18 @@ pub fn compose_services(
             tracing::warn!("agent runner enabled but credential environment variable is missing");
         }
     }
+    if let (Some(service_account_path), Some(project_id)) = (
+        app_config.fcm.service_account_path.clone(),
+        app_config.fcm.project_id.clone(),
+    ) {
+        let sender = agent_push::FcmSender::new(agent_push::FcmConfig {
+            service_account_path,
+            project_id,
+            token_url: app_config.fcm.token_url.clone(),
+            fcm_base_url: app_config.fcm.fcm_base_url.clone().unwrap_or_else(|| "https://fcm.googleapis.com".into()),
+        })?;
+        services = services.with_push_sender(Arc::new(sender));
+    }
     Ok(services)
 }
 

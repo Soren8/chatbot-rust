@@ -18,6 +18,11 @@ public final class ApprovalNotificationPolicy {
         return kind != null && "exec".equals(kind.optString("type"));
     }
 
+    public static boolean validPushData(String kind, String threadId, String requestId) {
+        return "approval".equals(kind) && threadId != null && !threadId.isEmpty()
+                && requestId != null && !requestId.isEmpty();
+    }
+
     public static String dedupeKey(String threadId, String requestId) {
         return threadId + ":" + requestId;
     }

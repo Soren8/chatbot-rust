@@ -47,6 +47,16 @@ pub struct GithubAppSettings {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct FcmSettings {
+    pub service_account_path: Option<PathBuf>,
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub token_url: Option<String>,
+    #[serde(default)]
+    pub fcm_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExternalConnectionsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -296,6 +306,7 @@ pub struct AppConfig {
     pub external_connections: ExternalConnectionsConfig,
     pub agent_runner: AgentRunnerConfig,
     pub github_app: GithubAppSettings,
+    pub fcm: FcmSettings,
     pub secret_key: String,
     pub agent_thread_master_key: Option<EncryptionKey>,
     pub host_data_dir: PathBuf,
@@ -397,6 +408,8 @@ struct RawConfig {
     agent_runner: AgentRunnerConfig,
     #[serde(default)]
     github_app: GithubAppSettings,
+    #[serde(default)]
+    fcm: FcmSettings,
     #[serde(default)]
     external_connections: ExternalConnectionsConfig,
     #[serde(default)]
@@ -680,6 +693,7 @@ fn load_app_config() -> AppConfig {
         external_connections: raw_config.external_connections.validate().unwrap_or_else(|e| panic!("{e}")),
         agent_runner: raw_config.agent_runner.validate().unwrap_or_else(|e| panic!("{e}")),
         github_app: raw_config.github_app,
+        fcm: raw_config.fcm,
         secret_key,
         agent_thread_master_key,
         host_data_dir,

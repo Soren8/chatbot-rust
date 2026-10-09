@@ -198,6 +198,12 @@ public class MainActivity extends BridgeActivity {
         super.onStart();
         if (approvalPoller == null) approvalPoller = new ApprovalNotificationPoller(this);
         approvalPoller.start();
+        try {
+            com.google.firebase.messaging.FirebaseMessaging.getInstance().getToken()
+                    .addOnSuccessListener(token -> DeviceTokenRegistrar.register(getApplicationContext(), token));
+        } catch (IllegalStateException ignored) {
+            // Firebase is optional when this build has no google-services.json.
+        }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 4902);

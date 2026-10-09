@@ -34,7 +34,7 @@ pub struct LoadedThread {
     pub events: broadcast::Sender<Arc<ThreadEvent>>,
     pub grants: Arc<super::grants::ExecGrants>,
     resume_pending: AsyncMutex<bool>,
-    push: Option<(Arc<[String]>, Arc<dyn super::super::agent_push::PushSender>)>,
+    push: Option<(chatbot_core::agent_push::AgentPushService, Arc<dyn super::super::agent_push::PushSender>, String, EncryptionKey)>,
 }
 
 impl ThreadHub {
@@ -83,9 +83,8 @@ impl ThreadHub {
         let log = self.log.clone();
         let owner_owned = owner.to_owned();
         let key = key.clone();
-        let push = self.push.lock().unwrap_or_else(|error| error.into_inner()).clone().and_then(|(store, sender)| {
-            let tokens = store.devices(owner, &key).ok()?.into_iter().map(|device| device.token).collect::<Vec<_>>();
-            (!tokens.is_empty()).then(|| (Arc::from(tokens), sender))
+        let push = self.push.lock().unwrap_or_else(|error| error.into_inner()).clone().map(|(store, sender)| {
+            (store, sender, owner.to_owned(), key.clone())
         });
         let index = self.log.get_thread(owner, id)?.ok_or(LogError::NotFound)?;
         let master_key = self.server_master_key.clone();
@@ -464,8 +463,8 @@ impl LoadedThread {
             .collect::<Vec<_>>();
         for event in &events {
             let _ = self.events.send(Arc::new(event.clone()));
-            if let Some((tokens, sender)) = &push {
-                super::super::agent_push::notify_event(tokens.clone(), sender.clone(), &event.body, self.id);
+            if let Some((store, sender, user, key)) = &push {
+                super::super::agent_push::notify_event(store.clone(), sender.clone(), user, key, &event.body, self.id);
             }
         }
         Ok(events)

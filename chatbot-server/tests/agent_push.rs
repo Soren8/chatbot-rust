@@ -67,9 +67,9 @@ async fn authenticated_user_can_register_a_device_token() {
 struct RecordingSender(std::sync::Mutex<Vec<(String, Value)>>);
 
 impl chatbot_server::agent_push::PushSender for RecordingSender {
-    fn send<'a>(&'a self, token: &'a str, payload: chatbot_server::agent_push::PushPayload) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    fn send<'a>(&'a self, token: &'a str, payload: chatbot_server::agent_push::PushPayload) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         self.0.lock().unwrap().push((token.to_owned(), serde_json::to_value(payload).unwrap()));
-        Box::pin(async {})
+        Box::pin(async { false })
     }
 }
 
