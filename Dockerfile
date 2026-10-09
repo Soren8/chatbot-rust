@@ -85,7 +85,7 @@ FROM rust-tools AS test
 # python3 + python3-yaml + minimal FastAPI run the CPU-only voice-service
 # lifecycle tests (injected fakes, no torch/GPU) driven by cargo in
 # voice_service_lifecycle.rs.
-RUN apt-get update && apt-get install -y --no-install-recommends git openjdk-17-jdk-headless nodejs python3 python3-pip python3-yaml \
+RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap=0.8.0-2+deb12u1 git openjdk-17-jdk-headless nodejs python3 python3-pip python3-yaml \
     && rm -rf /var/lib/apt/lists/*
 # Toolchain lives outside /app so the dev bind-mount (./:/app) cannot hide cargo on CI.
 ENV CARGO_HOME=/opt/cargo
