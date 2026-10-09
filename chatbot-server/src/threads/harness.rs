@@ -46,6 +46,8 @@ impl HarnessTarget {
             RuntimeKind::Codex => Some("codex"),
             RuntimeKind::Opencode => Some("opencode"),
             RuntimeKind::Acp => Some("acp"),
+            RuntimeKind::Gemini => Some("gemini"),
+            RuntimeKind::Hermes => Some("hermes"),
             RuntimeKind::Native | RuntimeKind::Terminal => None,
         }
     }
@@ -80,10 +82,11 @@ impl HarnessTarget {
                 "approval_policy": "on-request",
                 "sandbox": "workspace-write",
             }),
-            "acp" => json!({
+            "acp" | "gemini" | "hermes" => json!({
                 "turn_id": turn_id.to_string(),
                 "cwd": cwd,
                 "text": text,
+                "session_id": session,
             }),
             _ => json!({
                 "turn_id": turn_id.to_string(),
@@ -93,10 +96,10 @@ impl HarnessTarget {
                 "permission": {"bash": "ask"},
             }),
         };
-        if self.harness != "acp" && !images.is_empty() {
+        if !matches!(self.harness, "acp" | "gemini" | "hermes") && !images.is_empty() {
             payload["images"] = json!(images);
         }
-        if self.harness != "acp" {
+        if !matches!(self.harness, "acp" | "gemini" | "hermes") {
             if let Some(model) = &self.model {
                 payload["model"] = match (self.harness, model.split_once('/')) {
                     ("opencode", Some((provider, model))) => {
@@ -482,7 +485,7 @@ fn approval_request(
             changes: serde_json::from_value(body["changes"].clone()).unwrap_or_default(),
             grant_root: text("grantRoot"),
         },
-        "tool" if target.harness == "acp" => ApprovalKind::McpTool {
+        "tool" if matches!(target.harness, "acp" | "gemini" | "hermes") => ApprovalKind::McpTool {
             server: "acp".to_owned(),
             tool: "permission".to_owned(),
             args: json!({"options": params["options"]}),

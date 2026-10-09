@@ -80,6 +80,14 @@ later document closes.
   matching pin fail closed; control-plane SSH connection configuration remains
   unavailable.
 
+## Agent platform
+
+- The agent runner supports generic ACP over stdio, selectable as Gemini CLI
+  (`gemini --acp`), Hermes (`hermes acp`), or a configured command
+  (`AGENT_RUNNER_ACP_COMMAND`, defaulting to Gemini). ACP authentication uses
+  only the user's own provider login; permission choices map to advertised ACP
+  options and the runner records the provider session for resume when supported.
+
 ## Frontend
 
 - Server-rendered Minijinja (`home.rs`, `static/templates/chat.html`) plus

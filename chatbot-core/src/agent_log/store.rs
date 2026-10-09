@@ -93,6 +93,8 @@ pub enum RuntimeKind {
     Codex,
     Claude,
     Acp,
+    Gemini,
+    Hermes,
     Terminal,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

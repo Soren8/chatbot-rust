@@ -11,11 +11,31 @@ use tokio::sync::mpsc;
 
 pub use super::NormalizedEvent;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpLaunchProfile {
+    Gemini,
+    Hermes,
+    Configured(String),
+}
+
+impl AcpLaunchProfile {
+    pub fn command(&self) -> &str {
+        match self {
+            Self::Gemini => "gemini --acp",
+            Self::Hermes => "hermes acp",
+            Self::Configured(command) => command,
+        }
+    }
+}
+
 pub fn initialize_request() -> Value {
     json!({"id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"chatbot-rust","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}})
 }
 pub fn session_new_request(cwd: &str) -> Value {
     json!({"id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}})
+}
+pub fn session_load_request(session_id: &str, cwd: &str) -> Value {
+    json!({"id":2,"method":"session/load","params":{"sessionId":session_id,"cwd":cwd,"mcpServers":[]}})
 }
 pub fn session_prompt_request(session_id: &str, text: &str) -> Value {
     json!({"id":3,"method":"session/prompt","params":{"sessionId":session_id,"prompt":[{"type":"text","text":text}]}})
@@ -208,6 +228,16 @@ impl AcpProcess {
         cwd: String,
         text: String,
     ) -> io::Result<Self> {
+        Self::spawn_session(program, turn_id, cwd, text, None).await
+    }
+
+    pub async fn spawn_session(
+        program: &str,
+        turn_id: String,
+        cwd: String,
+        text: String,
+        resume_session: Option<String>,
+    ) -> io::Result<Self> {
         let mut command_parts = program.split_whitespace();
         let executable = command_parts
             .next()
@@ -235,6 +265,7 @@ impl AcpProcess {
             turn_id,
             cwd,
             text,
+            resume_session,
             stderr.clone(),
         ));
         Ok(Self {
@@ -328,14 +359,17 @@ async fn run_protocol(
     turn_id: String,
     cwd: String,
     text: String,
+    resume_session: Option<String>,
     stderr: Arc<Mutex<Vec<u8>>>,
 ) {
     let mut input = BufWriter::new(stdin);
     let mut lines = BufReader::new(stdout).lines();
     let mut mapper = AcpMapper::new(turn_id);
-    let _ = write_msg(&mut input, &initialize_request()).await;
     let mut session = String::new();
     let mut awaiting: HashMap<String, Value> = HashMap::new();
+    let mut load_supported = false;
+    let mut session_request_id = 2;
+    let _ = write_msg(&mut input, &initialize_request()).await;
 
     loop {
         let line = tokio::select! {
@@ -412,13 +446,27 @@ async fn run_protocol(
                 return;
             }
             if value.get("result").is_some() {
-                let _ = write_msg(&mut input, &session_new_request(&cwd)).await;
+                load_supported = value.pointer("/result/agentCapabilities/loadSession")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(session_id) = resume_session.as_deref().filter(|_| load_supported) {
+                    session_request_id = 2;
+                    let _ = write_msg(&mut input, &session_load_request(session_id, &cwd)).await;
+                } else {
+                    session_request_id = 2;
+                    let _ = write_msg(&mut input, &session_new_request(&cwd)).await;
+                }
             }
-        } else if value.get("id") == Some(&json!(2)) {
+        }
+        if value.get("id") == Some(&json!(session_request_id)) {
             if let Some(error) = value.get("error") {
+                if error["code"] == -32601 && resume_session.is_some() {
+                    let _ = write_msg(&mut input, &session_new_request(&cwd)).await;
+                    continue;
+                }
                 let message = error["message"]
                     .as_str()
-                    .unwrap_or("ACP session/new failed");
+                    .unwrap_or("ACP session creation failed");
                 for event in mapper.finish_with_error(
                     "runner_unavailable",
                     Some(message),
@@ -433,6 +481,7 @@ async fn run_protocol(
                 session = value
                     .pointer("/result/sessionId")
                     .and_then(Value::as_str)
+                    .or(resume_session.as_deref().filter(|_| load_supported))
                     .unwrap_or_default()
                     .to_owned();
                 let _ = tx

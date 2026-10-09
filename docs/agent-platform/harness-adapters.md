@@ -465,7 +465,17 @@ reconnect, refetch `/session/:id/message` and reconcile by message/part ids.
 
 ## 6. ACP agents (Gemini CLI, Hermes, others)
 
-- Launch `gemini --acp`, `hermes acp`, or a configured command over stdio.
+- Launch `gemini --acp`, `hermes acp`, or a configured command over stdio. The
+  runtime choices `gemini` and `hermes` select those profiles; `acp` selects
+  `AGENT_RUNNER_ACP_COMMAND` (default `gemini --acp`). Commands run in the
+  user's runner harness home and may use only that user's own Gemini/Hermes
+  login; do not inject shared credentials or service accounts.
+- The runner stores the ACP `sessionId` as the harness session and resumes it
+  with `session/load` when the agent advertised `loadSession`; otherwise it
+  starts a new session. `accept` selects `allow_once`,
+  `acceptForSession` selects `allow_always` then `allow_once`, and `decline`
+  selects `reject_once` then `reject_always`; explicit option ids take
+  precedence and unsupported decisions cancel the request.
 - `initialize` with `protocolVersion` and client capabilities. The runner
   offers `fs` and `terminal` client capabilities for ACP v1 agents (served
   inside the workspace through the same executors as native tools, under the

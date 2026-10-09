@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::time::Instant;
 
-use super::acp::AcpProcess;
+use super::acp::{AcpLaunchProfile, AcpProcess};
 use super::opencode::{OpenCodeClient, OpenCodeSession};
 
 use agent_runner_protocol::{FrameId, HarnessSessionId, RunnerBody};
@@ -29,6 +29,17 @@ pub struct HarnessPrograms {
     pub codex: String,
     pub opencode: String,
     pub acp: String,
+}
+
+impl HarnessPrograms {
+    pub fn acp_profile(&self, harness: &str) -> Option<AcpLaunchProfile> {
+        match harness {
+            "gemini" => Some(AcpLaunchProfile::Gemini),
+            "hermes" => Some(AcpLaunchProfile::Hermes),
+            "acp" => Some(AcpLaunchProfile::Configured(self.acp.clone())),
+            _ => None,
+        }
+    }
 }
 
 impl Default for HarnessPrograms {
@@ -116,6 +127,7 @@ struct AcpPayload {
     turn_id: String,
     cwd: String,
     text: String,
+    session_id: Option<String>,
 }
 
 enum Process {
@@ -253,16 +265,21 @@ impl HarnessSessions {
                 }
                 Err(err) => Err(PayloadError::Invalid(err.to_string())),
             },
-            "acp" => match serde_json::from_value::<AcpPayload>(payload) {
-                Ok(payload) => AcpProcess::spawn(
-                    &programs.acp,
-                    payload.turn_id,
-                    payload.cwd,
-                    payload.text,
-                )
-                .await
-                .map(Process::Acp)
-                .map_err(PayloadError::Spawn),
+            "acp" | "gemini" | "hermes" => match serde_json::from_value::<AcpPayload>(payload) {
+                Ok(payload) => {
+                    let profile = programs.acp_profile(&harness).unwrap();
+                    let program = profile.command();
+                    AcpProcess::spawn_session(
+                        program,
+                        payload.turn_id,
+                        payload.cwd,
+                        payload.text,
+                        payload.session_id,
+                    )
+                        .await
+                        .map(Process::Acp)
+                        .map_err(PayloadError::Spawn)
+                }
                 Err(err) => Err(PayloadError::Invalid(err.to_string())),
             },
             "codex" => match serde_json::from_value::<CodexPayload>(payload) {

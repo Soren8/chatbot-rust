@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use agent_runner::harness::acp::{
-    initialize_request, permission_response, session_cancel_request, session_new_request,
+    initialize_request, permission_response, session_cancel_request, session_load_request,
+    session_new_request,
     session_prompt_request, AcpMapper, AcpProcess,
 };
 use serde_json::{json, Value};
@@ -212,6 +213,78 @@ done
     assert_eq!(permission["result"]["outcome"]["optionId"], "allow");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_resumes_session_when_agent_advertises_load_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("fake-acp-resume");
+    let log = dir.path().join("stdin.jsonl");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nLOG='{}'\n{}",
+            log.display(),
+            r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":1,"result":{"agentCapabilities":{"loadSession":true}}}' ;;
+    *'"method":"session/load"'*) echo '{"id":2,"result":{"sessionId":"session-resumed"}}' ;;
+    *'"method":"session/new"'*) echo '{"id":2,"result":{"sessionId":"session-new"}}' ;;
+    *'"method":"session/prompt"'*) echo '{"id":3,"result":{"stopReason":"end_turn"}}'; exit 0 ;;
+  esac
+done
+"#
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut process = AcpProcess::spawn_session(
+        program.to_str().unwrap(),
+        "turn-resume".into(),
+        dir.path().to_string_lossy().into_owned(),
+        "hello again".into(),
+        Some("previous-session".into()),
+    )
+    .await
+    .unwrap();
+    let mut session = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = process.recv().await {
+            if event.body["type"] == "harness_session" {
+                session = Some(event.body["session"].clone());
+            }
+            if event.body["type"] == "turn_completed" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("resumed turn timed out");
+    assert_eq!(session.unwrap(), "session-resumed");
+    let requests: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(requests.iter().any(|request| request["method"] == "session/load"
+        && request["params"]["sessionId"] == "previous-session"));
+    assert!(requests.iter().any(|request| request["method"] == "session/prompt"
+        && request["params"]["sessionId"] == "session-resumed"));
+}
+
+#[test]
+fn provider_profiles_select_acp_commands() {
+    use agent_runner::harness::acp::AcpLaunchProfile;
+
+    assert_eq!(AcpLaunchProfile::Gemini.command(), "gemini --acp");
+    assert_eq!(AcpLaunchProfile::Hermes.command(), "hermes acp");
+    assert_eq!(AcpLaunchProfile::Configured("fake-acp --fixture".into()).command(), "fake-acp --fixture");
+    assert_eq!(agent_runner::harness::session::HarnessPrograms::default().acp_profile("gemini"), Some(AcpLaunchProfile::Gemini));
+    assert_eq!(agent_runner::harness::session::HarnessPrograms::default().acp_profile("hermes"), Some(AcpLaunchProfile::Hermes));
+    assert_eq!(agent_runner::harness::session::HarnessPrograms::default().acp_profile("acp"), Some(AcpLaunchProfile::Configured("gemini --acp".into())));
+}
+
 #[test]
 fn builders_match_acp_shapes() {
     let init = initialize_request();
@@ -221,10 +294,9 @@ fn builders_match_acp_shapes() {
         init["params"]["clientCapabilities"]["fs"]["readTextFile"],
         false
     );
-    assert_eq!(
-        session_new_request("/work")["params"]["mcpServers"],
-        json!([])
-    );
+    assert_eq!(session_new_request("/work")["params"]["mcpServers"], json!([]));
+    assert_eq!(session_load_request("s1", "/work")["method"], "session/load");
+    assert_eq!(session_load_request("s1", "/work")["params"]["sessionId"], "s1");
     assert_eq!(
         session_prompt_request("s1", "hi")["params"]["prompt"][0]["text"],
         "hi"

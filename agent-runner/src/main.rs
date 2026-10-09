@@ -107,6 +107,8 @@ async fn main() -> ExitCode {
             }
         };
         let mut config = RunnerConfig::new(credential.clone());
+        config.harnesses.acp = env::var("AGENT_RUNNER_ACP_COMMAND")
+            .unwrap_or_else(|_| "gemini --acp".to_owned());
         config.sandbox = sandbox.clone();
         config.journal = journal.clone();
         config.orphaned_calls = orphaned_calls.clone();
