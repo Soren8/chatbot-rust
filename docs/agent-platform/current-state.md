@@ -112,7 +112,14 @@ later document closes.
 - `POST /threads/{id}/turns/{turn_id}/undo` confirms sorted changed paths, restores the snapshot and records an undo notice plus developer history. `POST /threads/{id}/fork` copies pre-turn history and forks a worktree from a turn snapshot; absent snapshots and shared scratch directories produce history-only forks.
 - The runner excludes ignored and oversized untracked paths from snapshots. `SnapshotTaken.not_restorable` is persisted per turn and replayed from the event log; undo includes those paths in confirmation and its `skipped` result, passing them to the runner's restore keep-list so oversized untracked files survive. Turn diffs are exact binary Git diffs; no path-list field is included in the `TurnDiff` event.
 
-## Gaps
+## Sandbox escape validation
+
+- `agent-runner/tests/sandbox_escape.rs` checks bwrap workspace-write containment
+  for shell writes and symlinks, host `/tmp`, host-loopback networking in `None`
+  mode, and hidden helper sockets. It also checks file reads and `apply_patch`
+  against symlink escapes; bwrap-dependent checks use the sandbox suite's explicit
+  probe-and-report skip behavior when enforcement is unavailable.
+
 
 | # | Gap | Closed by |
 |---|---|---|
