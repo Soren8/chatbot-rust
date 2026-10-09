@@ -346,3 +346,8 @@ normal turn-start request consumes it and starts a new turn with a continuation
 note before the user's input; the interrupted turn remains recorded as
 `interrupted`. Attended threads do not get this automatic continuation and wait
 for the user to restart the work.
+
+Once an authenticated view unlocks a Run-key thread after recovery, the control
+plane starts the continuation automatically using the thread's stored settings,
+without waiting for another user turn. If the automatic start cannot be prepared,
+the pending continuation remains available to the next normal turn-start request.

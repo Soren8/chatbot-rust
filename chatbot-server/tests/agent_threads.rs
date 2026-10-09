@@ -47,7 +47,33 @@ struct Setup {
     _workspace: common::TestWorkspace,
     app: Router,
     identity: Arc<HttpSessionStore>,
+    accounts: AccountService,
+    chat: ChatService,
     hub: Arc<ThreadHub>,
+}
+
+fn test_generation_deps() -> chatbot_server::generation_deps::GenerationDeps {
+    let mut provider = chatbot_core::config::app_config()
+        .provider("default")
+        .unwrap()
+        .clone();
+    provider.privacy_level = chatbot_core::config::PrivacyLevel::NonPrivate;
+    let mut private_provider = provider.clone();
+    private_provider.privacy_level = chatbot_core::config::PrivacyLevel::Private;
+    let providers = [
+        ("default".to_owned(), provider),
+        ("gpt-test".to_owned(), private_provider.clone()),
+        ("model-a".to_owned(), private_provider),
+    ]
+    .into_iter()
+    .collect();
+    chatbot_server::generation_deps::GenerationDeps::new(
+        providers,
+        "default".into(),
+        false,
+        false,
+        None,
+    )
 }
 
 impl Setup {
@@ -65,6 +91,7 @@ llms:
     model_name: gpt-test
     base_url: https://api.openai.com/v1
     api_key: "${{OPENAI_API_KEY}}"
+    privacy_level: private
 external_connections:
   enabled: true
   allowed_users: [{ALICE}, {BOB}]
@@ -94,8 +121,9 @@ external_connections:
             identity.clone(),
             true,
         ))
-        .with_chat_service(chat)
-        .with_account_service(accounts)
+        .with_generation_deps(test_generation_deps())
+        .with_chat_service(chat.clone())
+        .with_account_service(accounts.clone())
         .with_agent_settings_service(settings)
         .with_thread_hub(hub.clone());
         let app = build_router_with_services(resolve_static_root(), services);
@@ -103,6 +131,8 @@ external_connections:
             _workspace: workspace,
             app,
             identity,
+            accounts,
+            chat,
             hub,
         }
     }
@@ -195,6 +225,90 @@ external_connections:
 
 fn thread_path(result: &Value) -> String {
     format!("/threads/{}", result["thread"]["id"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn run_key_restart_resumes_automatically_when_events_attach() {
+    use chatbot_core::{
+        agent_log::{CustodyMode, NewThread, RuntimeKind, TurnId},
+        agent_thread::{EventBody, EventOrigin, TurnStatus, TurnSummary},
+        config::PrivacyLevel,
+        enc_key::EncryptionKey,
+    };
+
+    let _guard = serial();
+    let mut setup = Setup::new();
+    let _alice = setup.actor(ALICE, KEY_A);
+    let key = EncryptionKey::from_header_value(KEY_A).unwrap();
+    let (index, _) = setup.hub.log().create_thread(
+        NewThread {
+            owner: ALICE.into(),
+            conversation_id: None,
+            runtime: RuntimeKind::Native,
+            privacy: PrivacyLevel::Private,
+            custody: CustodyMode::RunKey,
+            parent_thread_id: None,
+            agent_path: None,
+        },
+        &key,
+        1,
+    ).unwrap();
+    let loaded = setup.hub.load(ALICE, index.id, &key).await.unwrap();
+    let interrupted_turn = TurnId::new();
+    loaded.emit_many(setup.hub.log(), None, EventOrigin::Control, vec![
+        EventBody::ThreadStarted { thread: chatbot_core::agent_thread::ThreadSummary {
+            id: index.id, runtime: RuntimeKind::Native, privacy: "private".into(),
+            custody: CustodyMode::RunKey,
+            settings: chatbot_core::agent_thread::ThreadSettings {
+                model: "gpt-test".into(), reasoning_effort: None,
+                collaboration_mode: None, permission_profile: None, model_profile: None,
+            },
+            status: chatbot_core::agent_log::ThreadStatus::Running,
+            created_at_ms: 1, updated_at_ms: 1,
+            parent_thread_id: None, agent_path: None,
+        }},
+        EventBody::TurnStarted { turn: TurnSummary {
+            id: interrupted_turn, ordinal: 0, status: TurnStatus::InProgress,
+            started_at_ms: 2, completed_at_ms: None, usage: Default::default(), model: "model-a".into(),
+        }},
+    ], 2).await.unwrap();
+
+    let log = setup.hub.log();
+    setup.hub = Arc::new(ThreadHub::new(log.clone()));
+    let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
+        setup.identity.clone(), true,
+    ))
+    .with_generation_deps(test_generation_deps())
+    .with_chat_service(setup.chat.clone())
+    .with_account_service(setup.accounts.clone())
+    .with_thread_hub(setup.hub.clone());
+    setup.app = build_router_with_services(resolve_static_root(), services);
+    let alice = setup.actor(ALICE, KEY_A);
+
+    let response = setup.app.clone().oneshot(
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/threads/{}/events?after_seq=0", index.id))
+            .header(header::COOKIE, &alice.cookie)
+            .header("X-Enc-Key", &alice.key)
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let records = log.read(ALICE, index.id, &loaded.run_key, 0, usize::MAX).unwrap();
+            let events = records.iter().map(|record| chatbot_core::agent_thread::decode(index.id, record).unwrap()).collect::<Vec<_>>();
+            if events.iter().any(|event| matches!(&event.body,
+                EventBody::ItemCompleted { item: chatbot_core::agent_thread::ThreadItem::UserMessage { content, .. } }
+                    if content.iter().any(|input| matches!(input, chatbot_core::agent_thread::UserInput::Text { text } if text.contains("The previous turn was interrupted by a server restart")))
+            )) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("restart continuation should start without a new POST");
 }
 
 #[tokio::test]

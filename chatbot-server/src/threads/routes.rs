@@ -766,6 +766,28 @@ pub async fn events(request: Request<Body>) -> Result<Response<Body>, HttpError>
         .load(verified.username(), id, verified.key())
         .await
         .map_err(map_log)?;
+    if loaded.take_resume_pending().await {
+        match resume_backend(&services, &hub, verified.username(), verified.key(), &loaded, id).await {
+            Ok(backend) => match loaded.actor(hub.log()).await {
+                Ok(actor) => {
+                    let input = vec![agent_thread::UserInput::Text {
+                        text: "The previous turn was interrupted by a server restart. Continue the task from where it stopped.".into(),
+                    }];
+                    if actor.start_or_queue(input, backend, false).await.is_none() {
+                        loaded.restore_resume_pending().await;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, thread = %id, "starting restart continuation actor failed");
+                    loaded.restore_resume_pending().await;
+                }
+            },
+            Err(error) => {
+                tracing::warn!(?error, thread = %id, "preparing restart continuation failed");
+                loaded.restore_resume_pending().await;
+            }
+        }
+    }
     let mut receiver = loaded.events.subscribe();
     let owner = verified.username().to_owned();
     let log = hub.log();
@@ -883,6 +905,195 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+async fn resume_backend(
+    services: &AppServices,
+    hub: &Arc<super::hub::ThreadHub>,
+    owner: &str,
+    key: &EncryptionKey,
+    loaded: &Arc<super::hub::LoadedThread>,
+    id: ThreadId,
+) -> Result<TurnBackend, HttpError> {
+    let (settings, privacy) = thread_settings(hub.log(), owner.to_owned(), loaded.clone(), id).await?;
+    turn_backend(services, hub, owner, key, loaded, id, settings, privacy).await
+}
+
+async fn turn_backend(
+    services: &AppServices,
+    hub: &Arc<super::hub::ThreadHub>,
+    owner: &str,
+    key: &EncryptionKey,
+    loaded: &Arc<super::hub::LoadedThread>,
+    id: ThreadId,
+    settings: ThreadSettings,
+    privacy: PrivacyLevel,
+) -> Result<TurnBackend, HttpError> {
+    let user_settings = if let Some(store) = services.agent_settings().cloned() {
+        let user = owner.to_owned();
+        let key = key.clone();
+        match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
+            Ok(Ok(settings)) => settings,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "loading user agent settings failed");
+                chatbot_core::agent_settings::UserAgentSettings::default()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "loading user agent settings task failed");
+                chatbot_core::agent_settings::UserAgentSettings::default()
+            }
+        }
+    } else {
+        chatbot_core::agent_settings::UserAgentSettings::default()
+    };
+    let mut settings = settings;
+    if let Some(profile_name) = settings.model_profile.as_deref() {
+        let profile = user_settings.model_profiles.get(profile_name).ok_or_else(|| {
+            api_error(StatusCode::BAD_REQUEST, "unknown_model_profile")
+        })?;
+        settings.model = profile.model.clone();
+        settings.reasoning_effort = profile.effort.clone();
+    }
+    let profile_name = settings.permission_profile.as_deref()
+        .or(user_settings.default_permission_profile.as_deref());
+    let requested_profile = match profile_name {
+        None => None,
+        value => Some(super::runner_tools::PermissionProfile::parse(value).ok_or_else(|| {
+            api_error(StatusCode::BAD_REQUEST, "unsupported_permission_profile")
+        })?),
+    };
+    let user_rules = if let Some(store) = services.agent_rules().cloned() {
+        let user = owner.to_owned();
+        let key = key.clone();
+        match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "loading user agent rules failed");
+                String::new()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "loading user agent rules task failed");
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
+    match thread_runtime(hub, owner, id, key).await? {
+        (RuntimeKind::Opencode, Some(connection_id)) => {
+            if privacy != PrivacyLevel::NonPrivate {
+                return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
+            }
+            let connections = services
+                .connections()
+                .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"))?;
+            let (_, credentials) = connections
+                .credentials(owner, key, connection_id)
+                .map_err(crate::agent_connections::map_connection)?;
+            let remote = Arc::new(crate::opencode_remote::RemoteOpenCode::new(
+                app_config().external_connections.clone(),
+                owner,
+                credentials.base_url.clone(),
+                credentials.username.clone(),
+                credentials.password.clone(),
+            ));
+            Ok(TurnBackend::RemoteOpenCode { connection_id, remote })
+        }
+        (RuntimeKind::Native, _) => {
+            let provider_config = services
+                .generation_deps()
+                .get_provider_config(Some(&settings.model))
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "provider_not_found"))?;
+            let provider = super::provider::resolve(provider_config, &settings, privacy).map_err(|code| {
+                api_error(if code == "privacy_denied" { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST }, code)
+            })?;
+            let workspace = if let Some(registry) = services.runner_registry().cloned().filter(|registry| registry.allows(owner)) {
+                let (cwd, trusted, attached) = thread_location(hub, &registry, owner, id, key).await?;
+                let profile = requested_profile.unwrap_or(if trusted {
+                    super::runner_tools::PermissionProfile::Auto
+                } else {
+                    super::runner_tools::PermissionProfile::ReadOnly
+                });
+                tokio::fs::create_dir_all(&cwd).await.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+                let client = registry.client().await.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+                let mut effective_profile = profile;
+                let mut disabled_tools = user_settings.disabled_tools.clone();
+                let mut policy = super::runner_tools::effective_policy_with_user(&[], false, &user_rules);
+                let mut hooks = Vec::new();
+                if trusted {
+                    match client.read_context_files(cwd.to_string_lossy(), 32 * 1024).await {
+                        Ok((_, _, _, config, rules)) => {
+                            if let Some(config) = config {
+                                if let Some(repo_config) = super::runner_tools::parse_repo_config(&config) {
+                                    if let Some(repo_profile) = repo_config.profile {
+                                        effective_profile = super::runner_tools::stricter_profile(profile, repo_profile);
+                                    }
+                                    disabled_tools.extend(repo_config.disabled_tools);
+                                    disabled_tools.sort();
+                                    disabled_tools.dedup();
+                                    hooks = repo_config.hooks;
+                                }
+                            }
+                            policy = super::runner_tools::effective_policy_with_user(&rules, true, &user_rules);
+                        }
+                        Err(error) => tracing::warn!(%error, "reading repository agent config failed"),
+                    }
+                }
+                Some(super::runner_tools::RunnerWorkspace {
+                    client, cwd, thread_id: id, profile: effective_profile, trusted, disabled_tools, policy, hooks,
+                    grants: loaded.grants.clone(),
+                    git: attached.then(|| super::repositories::GitAccess {
+                        services: services.clone(), user: owner.to_owned(), key: key.clone(),
+                    }),
+                })
+            } else { None };
+            let memories = if let Some(store) = services.agent_memories().cloned() {
+                let user = owner.to_owned();
+                let key = key.clone();
+                match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "loading user agent memories failed");
+                        String::new()
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "loading user agent memories task failed");
+                        String::new()
+                    }
+                }
+            } else {
+                String::new()
+            };
+            Ok(TurnBackend::Native(
+                provider.clone(),
+                workspace.clone(),
+                Some(memories),
+                Some(super::subagents::CollabContext {
+                    hub: hub.clone(),
+                    owner: owner.to_owned(),
+                    parent: id,
+                    key: key.clone(),
+                    provider,
+                    workspace,
+                }),
+            ))
+        }
+        (runtime, _) => {
+            let harness = HarnessTarget::harness_name(runtime).ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"))?;
+            if !destination_is_eligible(privacy, PrivacyLevel::NonPrivate) {
+                return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
+            }
+            let registry = services.runner_registry().cloned().filter(|registry| registry.allows(owner))
+                .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
+            let cwd = thread_cwd(hub, &registry, owner, id, key).await?;
+            tokio::fs::create_dir_all(&cwd).await.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+            let client = registry.client().await.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
+            Ok(TurnBackend::Harness(HarnessTarget {
+                client, harness, cwd,
+                model: Some(settings.model).filter(|model| !model.is_empty()),
+            }))
+        }
+    }
+}
+
 async fn thread_settings(
     log: Arc<chatbot_core::agent_log::AgentLog>,
     owner: String,
@@ -995,208 +1206,17 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     if let Some(next) = requested_settings.clone() {
         settings = next;
     }
-    let user_settings = if let Some(store) = services.agent_settings().cloned() {
-        let user = verified.username().to_owned();
-        let key = verified.key().clone();
-        match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
-            Ok(Ok(settings)) => settings,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "loading user agent settings failed");
-                chatbot_core::agent_settings::UserAgentSettings::default()
-            }
-            Err(error) => {
-                tracing::warn!(%error, "loading user agent settings task failed");
-                chatbot_core::agent_settings::UserAgentSettings::default()
-            }
-        }
-    } else {
-        chatbot_core::agent_settings::UserAgentSettings::default()
-    };
-    if settings.model_profile.is_some() {
-        let profile_name = settings.model_profile.as_deref().unwrap();
-        let profile = user_settings.model_profiles.get(profile_name).ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unknown_model_profile"))?;
-        settings.model = profile.model.clone();
-        settings.reasoning_effort = profile.effort.clone();
-    }
-    let profile_name = settings.permission_profile.as_deref().or(user_settings.default_permission_profile.as_deref());
-    let requested_profile = match profile_name {
-        None => None,
-        value => Some(
-            super::runner_tools::PermissionProfile::parse(value).ok_or_else(|| {
-                api_error(StatusCode::BAD_REQUEST, "unsupported_permission_profile")
-            })?,
-        ),
-    };
-    let backend = match thread_runtime(&hub, verified.username(), id, verified.key()).await? {
-        (RuntimeKind::Opencode, Some(connection_id)) => {
-            if privacy != PrivacyLevel::NonPrivate {
-                return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
-            }
-            let connections = services.connections().ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"))?;
-            let (_, credentials) = connections.credentials(verified.username(), verified.key(), connection_id).map_err(crate::agent_connections::map_connection)?;
-            let remote = Arc::new(crate::opencode_remote::RemoteOpenCode::new(
-                app_config().external_connections.clone(), verified.username(), credentials.base_url.clone(), credentials.username.clone(), credentials.password.clone(),
-            ));
-            TurnBackend::RemoteOpenCode { connection_id, remote }
-        }
-        (RuntimeKind::Native, _) => {
-            let provider_config = services
-                .generation_deps()
-                .get_provider_config(Some(&settings.model))
-                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "provider_not_found"))?;
-            let provider =
-                super::provider::resolve(provider_config, &settings, privacy).map_err(|code| {
-                    api_error(
-                        if code == "privacy_denied" {
-                            StatusCode::FORBIDDEN
-                        } else {
-                            StatusCode::BAD_REQUEST
-                        },
-                        code,
-                    )
-                })?;
-            let user_rules = if let Some(store) = services.agent_rules().cloned() {
-                let user = verified.username().to_owned();
-                let key = verified.key().clone();
-                match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
-                    Ok(Ok(text)) => text,
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "loading user agent rules failed");
-                        String::new()
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "loading user agent rules task failed");
-                        String::new()
-                    }
-                }
-            } else {
-                String::new()
-            };
-            let memories = if let Some(store) = services.agent_memories().cloned() {
-                let user = verified.username().to_owned();
-                let key = verified.key().clone();
-                match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
-                    Ok(Ok(text)) => text,
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "loading user agent memories failed");
-                        String::new()
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "loading user agent memories task failed");
-                        String::new()
-                    }
-                }
-            } else {
-                String::new()
-            };
-            let workspace = if let Some(registry) = services
-                .runner_registry()
-                .cloned()
-                .filter(|registry| registry.allows(verified.username()))
-            {
-                let (cwd, trusted, attached) =
-                    thread_location(&hub, &registry, verified.username(), id, verified.key()).await?;
-                let profile = requested_profile.unwrap_or(if trusted {
-                    super::runner_tools::PermissionProfile::Auto
-                } else {
-                    super::runner_tools::PermissionProfile::ReadOnly
-                });
-                tokio::fs::create_dir_all(&cwd)
-                    .await
-                    .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
-                let client = registry
-                    .client()
-                    .await
-                    .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
-                let mut effective_profile = profile;
-                let mut disabled_tools = user_settings.disabled_tools.clone();
-                let mut policy = super::runner_tools::effective_policy_with_user(&[], false, &user_rules);
-                let mut hooks = Vec::new();
-                if trusted {
-                    match client
-                        .read_context_files(cwd.to_string_lossy(), 32 * 1024)
-                        .await
-                    {
-                        Ok((_, _, _, config, rules)) => {
-                            if let Some(config) = config {
-                                if let Some(repo_config) =
-                                    super::runner_tools::parse_repo_config(&config)
-                                {
-                                    if let Some(repo_profile) = repo_config.profile {
-                                        effective_profile = super::runner_tools::stricter_profile(profile, repo_profile);
-                                    }
-                                    disabled_tools.extend(repo_config.disabled_tools);
-                                    disabled_tools.sort();
-                                    disabled_tools.dedup();
-                                    hooks = repo_config.hooks;
-                                }
-                            }
-                            policy = super::runner_tools::effective_policy_with_user(&rules, true, &user_rules);
-                        }
-                        Err(error) => tracing::warn!(%error, "reading repository agent config failed"),
-                    }
-                }
-                Some(super::runner_tools::RunnerWorkspace {
-                    client,
-                    cwd,
-                    thread_id: id,
-                    profile: effective_profile,
-                    trusted,
-                    disabled_tools,
-                    policy,
-                    hooks,
-                    grants: loaded.grants.clone(),
-                    git: attached.then(|| super::repositories::GitAccess {
-                        services: services.clone(),
-                        user: verified.username().to_owned(),
-                        key: verified.key().clone(),
-                    }),
-                })
-            } else {
-                None
-            };
-            TurnBackend::Native(
-                provider.clone(),
-                workspace.clone(),
-                Some(memories),
-                Some(super::subagents::CollabContext {
-                    hub: hub.clone(),
-                    owner: verified.username().to_owned(),
-                    parent: id,
-                    key: verified.key().clone(),
-                    provider,
-                    workspace,
-                }),
-            )
-        }
-        (runtime, _) => {
-            let harness = HarnessTarget::harness_name(runtime)
-                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"))?;
-            // Harnesses send the thread to their vendor's cloud models.
-            if !destination_is_eligible(privacy, PrivacyLevel::NonPrivate) {
-                return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
-            }
-            let registry = services
-                .runner_registry()
-                .cloned()
-                .filter(|registry| registry.allows(verified.username()))
-                .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_runner_unavailable"))?;
-            let cwd = thread_cwd(&hub, &registry, verified.username(), id, verified.key()).await?;
-            tokio::fs::create_dir_all(&cwd)
-                .await
-                .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
-            let client = registry
-                .client()
-                .await
-                .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
-            TurnBackend::Harness(HarnessTarget {
-                client,
-                harness,
-                cwd,
-                model: Some(settings.model.clone()).filter(|model| !model.is_empty()),
-            })
-        }
-    };
+    let backend = turn_backend(
+        &services,
+        &hub,
+        verified.username(),
+        verified.key(),
+        &loaded,
+        id,
+        settings,
+        privacy,
+    )
+    .await?;
     if let Some(settings) = requested_settings {
         loaded
             .emit(
@@ -1230,6 +1250,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
         json!({"turn_id":turn_id,"queued":queued}),
     )
 }
+
 
 #[derive(Deserialize)]
 struct ReviewInput {

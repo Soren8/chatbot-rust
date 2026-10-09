@@ -275,6 +275,10 @@ impl LoadedThread {
         std::mem::take(&mut *pending)
     }
 
+    pub async fn restore_resume_pending(&self) {
+        *self.resume_pending.lock().await = true;
+    }
+
     pub async fn actor(
         self: &Arc<Self>,
         log: Arc<AgentLog>,
