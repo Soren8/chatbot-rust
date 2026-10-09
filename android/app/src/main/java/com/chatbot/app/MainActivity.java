@@ -16,6 +16,8 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+
+import org.json.JSONObject;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -46,6 +48,8 @@ public class MainActivity extends BridgeActivity {
     private static final String PREF_NATIVE_UNLOCK_REQUIRED = "native_unlock_required";
     private static boolean processHasStartedActivity = false;
     private static final int SETTINGS_REQUEST = 4071;
+    static final String EXTRA_APPROVAL_THREAD = "approval_thread_id";
+    private ApprovalNotificationPoller approvalPoller;
     private long backgroundedAt = 0;
     private boolean isLocked = false;
     private boolean entryLocked = false;
@@ -192,6 +196,12 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStart() {
         super.onStart();
+        if (approvalPoller == null) approvalPoller = new ApprovalNotificationPoller(this);
+        approvalPoller.start();
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 4902);
+        }
         WebView webView = getBridge().getWebView();
         if (webView != null) {
             webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
@@ -204,6 +214,7 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         checkResumeLock();
         updateWindowSecurity(hasWindowFocus());
+        handleApprovalNavigation();
     }
 
     @Override
@@ -228,7 +239,25 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStop() {
         super.onStop();
+        if (approvalPoller != null) approvalPoller.stop();
         keepVoiceWebViewRunning();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleApprovalNavigation();
+    }
+
+    private void handleApprovalNavigation() {
+        String threadId = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_APPROVAL_THREAD);
+        if (threadId != null && getBridge() != null && getBridge().getWebView() != null) {
+            String quoted = JSONObject.quote(threadId);
+            getBridge().getWebView().evaluateJavascript(
+                    "(function(){var n=0;var t=setInterval(function(){if(window.ChatAgentPanelInstance && window.ChatAgentPanelInstance.openThread){clearInterval(t);window.ChatAgentPanelInstance.openThread(" + quoted + ");}else if(++n>40){clearInterval(t);}},250);})();", null);
+            getIntent().removeExtra(EXTRA_APPROVAL_THREAD);
+        }
     }
 
     private void checkResumeLock() {
@@ -249,6 +278,8 @@ public class MainActivity extends BridgeActivity {
             getPreferences(MODE_PRIVATE).edit().remove(PREF_NATIVE_BACKGROUND_ELAPSED).apply();
         }
     }
+
+    String approvalServerUrl() { return resolveServerUrl(); }
 
     // Selected native origin for every consumer: flavor resource through the
     // resolver plus a persisted user override owned by ServerUrlSettingStore.

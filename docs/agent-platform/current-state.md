@@ -94,6 +94,9 @@ later document closes.
   (`PaneTemplate`) speaking `DurableVoiceProtocol`.
 - JavaScript tests are Rust tests that run Node fixtures under
   `chatbot-server/tests/fixtures`.
+- Android polls pending agent requests while its activity is started and posts
+  content-free approval notifications; notification decisions are limited to
+  exec requests, with pending-request reconciliation dismissing resolved items.
 
 ## Agent-platform implementation status
 

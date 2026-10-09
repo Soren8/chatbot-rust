@@ -180,15 +180,22 @@
       }
     }
     if (toggle) toggle.addEventListener('click', function () { setOpen(!opened, true); });
+    if (win && win.addEventListener) win.addEventListener('agent-approval-open', function (event) {
+      var threadId = event && event.detail && event.detail.threadId;
+      if (!threadId) return;
+      setOpen(true, true);
+      buildView();
+      if (view) view.open(threadId);
+    });
     setOpen(restore(), false);
-    return { open: function () { setOpen(true, true); }, close: function () { setOpen(false, true); }, state: function () { return opened; } };
+    return { open: function () { setOpen(true, true); }, openThread: function (id) { setOpen(true, true); buildView(); if (view) return view.open(id); }, close: function () { setOpen(false, true); }, state: function () { return opened; } };
   }
 
   function ready() {
     if (typeof document === 'undefined' || !document.getElementById('agents-toggle')) return;
     var start = function () {
       if (!root.ChatThreadView) return;
-      createAgentPanel({ document: document, window: root, fetch: root.fetch, storage: root.localStorage });
+      root.ChatAgentPanelInstance = createAgentPanel({ document: document, window: root, fetch: root.fetch, storage: root.localStorage });
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
     else start();
