@@ -441,6 +441,7 @@ async fn snapshot_restore_and_git_op_frames_reply() {
                     force: false,
                 },
                 token_ref: "secret-token".into(),
+                ssh_credential: None,
             },
         ),
     )

@@ -131,6 +131,9 @@ pub enum RunnerBody {
         /// The broker-minted token for this operation only; empty for anonymous access.
         #[serde(default)]
         token_ref: String,
+        /// An SSH deploy key and pinned known_hosts line for this operation only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh_credential: Option<SshCredential>,
     },
     HelloReply {
         protocol_version: u32,
@@ -241,6 +244,13 @@ pub struct EnvironmentSpec {
     pub network_policy: Value,
     pub env: BTreeMap<String, String>,
     pub granted_overrides: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshCredential {
+    pub private_key: String,
+    pub known_hosts: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

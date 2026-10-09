@@ -1,5 +1,6 @@
 use std::{
     fs, io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -37,6 +38,111 @@ pub struct RestoreReport {
     pub restored: Vec<String>,
     pub deleted: Vec<String>,
     pub skipped: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SshCredential<'a> {
+    pub(crate) private_key: &'a str,
+    pub(crate) known_hosts: &'a str,
+}
+
+struct SshTempDir(PathBuf);
+
+impl Drop for SshTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SshConfig {
+    command: String,
+    _temp: SshTempDir,
+}
+
+fn ssh_url_host(url: &str) -> Option<String> {
+    let host = if let Some(rest) = url.strip_prefix("ssh://") {
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let authority = authority.rsplit('@').next()?;
+        if authority.starts_with('[') {
+            authority.split(']').next()?.trim_start_matches('[').to_owned()
+        } else {
+            authority.split(':').next()?.to_owned()
+        }
+    } else {
+        if url.contains("://") {
+            return None;
+        }
+        let (authority, _) = url.split_once(':')?;
+        authority.rsplit('@').next()?.to_owned()
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn ssh_config(url: &str, private_key: &str, known_hosts: &str) -> Result<SshConfig, GitError> {
+    let host = ssh_url_host(url)
+        .ok_or_else(|| GitError::InvalidOutput("invalid or unsupported SSH remote".into()))?;
+    let pinned = known_hosts.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let Some(hosts) = fields.next() else { return false };
+        let Some(key_type) = fields.next() else { return false };
+        let Some(key) = fields.next() else { return false };
+        !key_type.is_empty()
+            && !key.is_empty()
+            && hosts.split(',').any(|entry| {
+                entry.eq_ignore_ascii_case(&host)
+                    || entry.eq_ignore_ascii_case(&format!("[{host}]:22"))
+            })
+    });
+    if !pinned || private_key.trim().is_empty() {
+        return Err(GitError::InvalidOutput(
+            "SSH credential does not pin the remote host".into(),
+        ));
+    }
+    let mut temp_path = std::env::temp_dir();
+    let id = TEMP_INDEX_ID.fetch_add(1, Ordering::Relaxed);
+    temp_path.push(format!("agent-git-ssh-{}-{id}", std::process::id()));
+    let mut temp_builder = fs::DirBuilder::new();
+    temp_builder.mode(0o700);
+    temp_builder.create(&temp_path)?;
+    let temp = SshTempDir(temp_path);
+    let key_path = temp.0.join("id_key");
+    let known_hosts_path = temp.0.join("known_hosts");
+    let mut key_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_path)?;
+    use std::io::Write;
+    key_file.write_all(private_key.as_bytes())?;
+    key_file.write_all(b"\n")?;
+    fs::write(&known_hosts_path, known_hosts)?;
+    let command = format!(
+        "ssh -i '{}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='{}'",
+        key_path.display().to_string().replace('\'', "'\\''"),
+        known_hosts_path.display().to_string().replace('\'', "'\\''"),
+    );
+    Ok(SshConfig {
+        command,
+        _temp: temp,
+    })
+}
+
+fn ssh_env(url: &str, credential: Option<SshCredential<'_>>) -> Result<(Vec<(String, String)>, Option<SshConfig>), GitError> {
+    let Some(credential) = credential else {
+        if ssh_url_host(url).is_some() {
+            return Err(GitError::InvalidOutput("SSH remote requires a pinned credential".into()));
+        }
+        return Ok((Vec::new(), None));
+    };
+    let config = ssh_config(url, credential.private_key, credential.known_hosts)?;
+    Ok((vec![("GIT_SSH_COMMAND".into(), config.command.clone())], Some(config)))
 }
 
 pub fn credential_config(url: &str, token: Option<&str>) -> (Vec<String>, Vec<(String, String)>) {
@@ -489,7 +595,20 @@ pub async fn clone(
     filter: &str,
     token: Option<&str>,
 ) -> Result<(), GitError> {
-    let (creds, envs) = credential_config(url, token);
+    clone_with_ssh(url, dest, branch, filter, token, None).await
+}
+
+pub(crate) async fn clone_with_ssh(
+    url: &str,
+    dest: &Path,
+    branch: Option<&str>,
+    filter: &str,
+    token: Option<&str>,
+    ssh: Option<SshCredential<'_>>,
+) -> Result<(), GitError> {
+    let (creds, mut envs) = credential_config(url, token);
+    let (mut ssh_envs, _ssh_files) = ssh_env(url, ssh)?;
+    envs.append(&mut ssh_envs);
     let mut args = vec!["clone".into()];
     if !filter.is_empty() {
         args.push(format!("--filter={filter}"));
@@ -554,8 +673,18 @@ pub async fn worktree_add(
 }
 
 pub async fn fetch(repo: &Path, token: Option<&str>) -> Result<(), GitError> {
+    fetch_with_ssh(repo, token, None).await
+}
+
+pub(crate) async fn fetch_with_ssh(
+    repo: &Path,
+    token: Option<&str>,
+    ssh: Option<SshCredential<'_>>,
+) -> Result<(), GitError> {
     let url = remote_url(repo).await?;
-    let (creds, envs) = credential_config(&url, token);
+    let (creds, mut envs) = credential_config(&url, token);
+    let (mut ssh_envs, _ssh_files) = ssh_env(&url, ssh)?;
+    envs.append(&mut ssh_envs);
     run_git_configured(repo, &["fetch".into(), "origin".into()], &creds, &envs).await?;
     Ok(())
 }
@@ -565,6 +694,16 @@ pub async fn push(
     remote_branch: &str,
     force: bool,
     token: Option<&str>,
+) -> Result<(), GitError> {
+    push_with_ssh(worktree, remote_branch, force, token, None).await
+}
+
+pub(crate) async fn push_with_ssh(
+    worktree: &Path,
+    remote_branch: &str,
+    force: bool,
+    token: Option<&str>,
+    ssh: Option<SshCredential<'_>>,
 ) -> Result<(), GitError> {
     if remote_branch.starts_with('-') || remote_branch.contains("..") {
         return Err(GitError::InvalidOutput("invalid remote branch name".into()));
@@ -581,7 +720,9 @@ pub async fn push(
     .await
     .map_err(|_| GitError::InvalidOutput("invalid remote branch name".into()))?;
     let url = remote_url(worktree).await?;
-    let (creds, envs) = credential_config(&url, token);
+    let (creds, mut envs) = credential_config(&url, token);
+    let (mut ssh_envs, _ssh_files) = ssh_env(&url, ssh)?;
+    envs.append(&mut ssh_envs);
     let mut args = vec!["push".into()];
     if force {
         args.push("--force-with-lease".into());
@@ -598,6 +739,58 @@ pub struct Status {
     /// Commits on `HEAD` but not on the base, and on the base but not `HEAD`.
     pub divergence: Option<(u32, u32)>,
     pub changed: u32,
+}
+
+#[cfg(test)]
+mod ssh_tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use super::{ssh_config, ssh_url_host, SshCredential, ssh_env};
+
+    #[test]
+    fn builds_strict_ssh_command_for_pinned_host() {
+        let config = ssh_config(
+            "git@example.test:owner/repo.git",
+            "PRIVATE KEY",
+            "example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePinnedKey",
+        )
+        .expect("matching pinned host should be accepted");
+        assert!(config.command.contains("StrictHostKeyChecking=yes"));
+        assert!(config.command.contains("IdentitiesOnly=yes"));
+        assert!(config.command.contains("UserKnownHostsFile="));
+        let key_path = config._temp.0.join("id_key");
+        let hosts_path = config._temp.0.join("known_hosts");
+        assert_eq!(fs::metadata(key_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(hosts_path).unwrap().contains("example.test ssh-ed25519"));
+    }
+
+    #[test]
+    fn refuses_unpinned_host_missing_pin_and_non_ssh_url() {
+        let pinned = "example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePinnedKey";
+        assert!(ssh_config("git@other.test:owner/repo.git", "KEY", pinned).is_err());
+        assert!(ssh_config("git@example.test:owner/repo.git", "KEY", "").is_err());
+        assert!(ssh_config("https://example.test/owner/repo.git", "KEY", pinned).is_err());
+        assert!(ssh_env("git@example.test:owner/repo.git", None).is_err());
+    }
+
+    #[test]
+    fn parses_supported_ssh_remote_hosts() {
+        assert_eq!(ssh_url_host("git@example.test:owner/repo.git").as_deref(), Some("example.test"));
+        assert_eq!(ssh_url_host("ssh://git@example.test/owner/repo.git").as_deref(), Some("example.test"));
+        assert!(ssh_url_host("https://example.test/owner/repo.git").is_none());
+    }
+
+    #[test]
+    fn ssh_credentials_are_not_returned_as_arguments_or_environment_values() {
+        let credential = SshCredential {
+            private_key: "secret private key",
+            known_hosts: "example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePinnedKey",
+        };
+        let (envs, files) = ssh_env("git@example.test:owner/repo.git", Some(credential)).unwrap();
+        assert!(envs[0].1.contains("StrictHostKeyChecking=yes"));
+        assert!(!envs[0].1.contains("secret private key"));
+        assert!(files.is_some());
+    }
 }
 
 pub async fn status(worktree: &Path, base: Option<&str>) -> Result<Status, GitError> {

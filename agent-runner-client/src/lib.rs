@@ -480,11 +480,21 @@ impl RunnerClient {
     }
 
     pub async fn git_op(&self, op: GitOpKind, token: &str) -> Result<(), ClientError> {
+        self.git_op_with_ssh(op, token, None).await
+    }
+
+    pub async fn git_op_with_ssh(
+        &self,
+        op: GitOpKind,
+        token: &str,
+        ssh_credential: Option<agent_runner_protocol::SshCredential>,
+    ) -> Result<(), ClientError> {
         match self
             .request_within(
                 RunnerBody::GitOp {
                     op,
                     token_ref: token.to_owned(),
+                    ssh_credential,
                 },
                 self.git_timeout,
             )

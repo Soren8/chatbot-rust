@@ -244,9 +244,15 @@ come back to the model as failed tool output with the error body.
 
 ### 4.5 SSH and other remotes
 
-SSH remotes are not supported for agent-initiated operations in phase 1.
-Generic HTTPS remotes with a user-provided token use the same broker path with
-the token sealed per connection.
+For runner-side SSH operations, the broker may provide a private key and a
+pinned `known_hosts` entry with the operation. The runner validates that the
+entry matches the SSH URL, writes both values to a per-operation temporary
+directory (the private key is mode `0600`), and invokes Git with
+`GIT_SSH_COMMAND` configured for `IdentitiesOnly=yes`, strict host-key checking,
+and that pinned host file. The temporary files are removed when the operation
+finishes; the key is not exposed to the agent workspace. SSH connections are
+not yet configurable from the control plane, so broker operations currently
+cannot supply these credentials.
 
 ## 5. Snapshots and undo
 

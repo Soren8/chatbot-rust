@@ -506,11 +506,18 @@ async fn handle_frame(
                 let _ = send(&tx, reply_to, body).await;
             });
         }
-        RunnerBody::GitOp { op, token_ref } => {
+        RunnerBody::GitOp {
+            op,
+            token_ref,
+            ssh_credential,
+        } => {
             let tx = tx.clone();
             tokio::spawn(async move {
                 let token = Zeroizing::new(token_ref);
                 let token = (!token.is_empty()).then_some(token.as_str());
+                let ssh_credential = ssh_credential.map(|credential| {
+                    (Zeroizing::new(credential.private_key), Zeroizing::new(credential.known_hosts))
+                });
                 let result = match op {
                     GitOpKind::Clone {
                         url,
@@ -518,9 +525,28 @@ async fn handle_frame(
                         branch,
                         filter,
                     } => {
-                        git::clone(&url, Path::new(&dest), branch.as_deref(), &filter, token).await
+                        git::clone_with_ssh(
+                            &url,
+                            Path::new(&dest),
+                            branch.as_deref(),
+                            &filter,
+                            token,
+                            ssh_credential.as_ref().map(|(key, hosts)| git::SshCredential {
+                                private_key: key.as_str(),
+                                known_hosts: hosts.as_str(),
+                            }),
+                        )
+                        .await
                     }
-                    GitOpKind::Fetch { repo } => git::fetch(Path::new(&repo), token).await,
+                    GitOpKind::Fetch { repo } => git::fetch_with_ssh(
+                        Path::new(&repo),
+                        token,
+                        ssh_credential.as_ref().map(|(key, hosts)| git::SshCredential {
+                            private_key: key.as_str(),
+                            known_hosts: hosts.as_str(),
+                        }),
+                    )
+                    .await,
                     GitOpKind::Worktree {
                         repo,
                         dest,
@@ -539,7 +565,17 @@ async fn handle_frame(
                         worktree,
                         remote_branch,
                         force,
-                    } => git::push(Path::new(&worktree), &remote_branch, force, token).await,
+                    } => git::push_with_ssh(
+                        Path::new(&worktree),
+                        &remote_branch,
+                        force,
+                        token,
+                        ssh_credential.as_ref().map(|(key, hosts)| git::SshCredential {
+                            private_key: key.as_str(),
+                            known_hosts: hosts.as_str(),
+                        }),
+                    )
+                    .await,
                 };
                 let body = match result {
                     Ok(()) => RunnerBody::GitOpDone,

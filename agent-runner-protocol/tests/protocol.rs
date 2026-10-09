@@ -130,12 +130,14 @@ fn serde_round_trip_every_variant_and_tool_call_shape() {
                 filter: "blob:none".into(),
             },
             token_ref: "tok".into(),
+            ssh_credential: None,
         },
         RunnerBody::GitOp {
             op: GitOpKind::Fetch {
                 repo: "/work/b".into(),
             },
             token_ref: "tok".into(),
+            ssh_credential: None,
         },
         RunnerBody::GitOp {
             op: GitOpKind::Push {
@@ -144,6 +146,7 @@ fn serde_round_trip_every_variant_and_tool_call_shape() {
                 force: false,
             },
             token_ref: "tok".into(),
+            ssh_credential: None,
         },
         RunnerBody::HelloReply {
             protocol_version: 1,
