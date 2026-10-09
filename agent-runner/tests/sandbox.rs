@@ -43,6 +43,7 @@ fn bwrap_workspace_bindings_and_network_flags() {
         &root,
         std::slice::from_ref(&root),
         std::slice::from_ref(&hidden),
+        None,
     );
     let args: Vec<_> = args
         .iter()
@@ -64,7 +65,7 @@ fn bwrap_workspace_bindings_and_network_flags() {
         );
     }
     assert!(args.contains(&"--unshare-net".into()));
-    let full = sandbox::bwrap_args(SandboxProfile::ReadOnly, &NetworkMode::Full, &root, &[], &[]);
+    let full = sandbox::bwrap_args(SandboxProfile::ReadOnly, &NetworkMode::Full, &root, &[], &[], None);
     assert!(!full.iter().any(|arg| arg == "--unshare-net"));
 
     let git_file = dir.path().join("git-file");
@@ -76,10 +77,25 @@ fn bwrap_workspace_bindings_and_network_flags() {
         &git_file,
         std::slice::from_ref(&git_file),
         &[],
+        None,
     );
     assert!(!args
         .iter()
         .any(|arg| arg.to_string_lossy().contains(".git/config")));
+
+    let proxy_dir = dir.path().join("proxy");
+    std::fs::create_dir(&proxy_dir).unwrap();
+    let proxy = sandbox::bwrap_args(
+        SandboxProfile::ReadOnly,
+        &NetworkMode::Proxy { allow: vec!["allowed.example".into()] },
+        &root,
+        &[],
+        &[],
+        Some(&proxy_dir),
+    );
+    let proxy: Vec<_> = proxy.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    assert!(proxy.contains(&"--unshare-net".into()));
+    assert!(proxy.windows(3).any(|window| window == ["--ro-bind", proxy_dir.to_str().unwrap(), proxy_dir.to_str().unwrap()]));
 }
 
 #[test]
@@ -254,6 +270,33 @@ async fn bwrap_seccomp_denies_unshare_but_allows_true() {
         .await;
     assert!(!denied.success, "{}", denied.model);
     assert!(denied.model.contains("Operation not permitted"), "{}", denied.model);
+}
+
+#[tokio::test]
+async fn bwrap_proxy_network_is_restricted_to_egress_proxy() {
+    let program = PathBuf::from("bwrap");
+    if let Err(reason) = sandbox::probe(&program) {
+        eprintln!("skipping bwrap proxy network test: {reason}");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let sessions = ExecSessions::with_proxy_forwarder(PathBuf::from(env!("CARGO_BIN_EXE_agent-runner")));
+    let outcome = sessions.exec_command_with_context(
+        json!({"cmd":"set -e; exec 3<>/dev/tcp/127.0.0.1/18765; printf 'CONNECT forbidden.example:443 HTTP/1.1\\r\\nHost: forbidden.example:443\\r\\n\\r\\n' >&3; IFS= read -r response <&3; response=${response%$'\\r'}; test \"$response\" = \"HTTP/1.1 403 Forbidden\"; exec 3>&-; if (exec 4<>/dev/tcp/1.1.1.1/80) 2>/dev/null; then exit 1; fi; echo PROXY_OK", "login":false}),
+        dir.path(),
+        dir.path(),
+        &ExecContext {
+            sandbox: SandboxMode::Bwrap { program },
+            profile: SandboxProfile::ReadOnly,
+            network: NetworkMode::Proxy { allow: vec!["allowed.example".into()] },
+            env: std::env::vars().collect(),
+            hidden: Vec::new(),
+            probe_error: None,
+            limits: agent_runner::limits::ResourceLimits::default(),
+        },
+    ).await;
+    assert!(outcome.success, "{}", outcome.model);
+    assert!(outcome.model.contains("PROXY_OK"), "command did not run: {}", outcome.model);
 }
 
 #[tokio::test]

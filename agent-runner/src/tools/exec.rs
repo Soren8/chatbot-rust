@@ -59,12 +59,13 @@ struct Session {
 pub struct ExecSessions {
     state: Arc<tokio::sync::Mutex<State>>,
     idle_timeout: Duration,
+    proxy_forwarder: std::path::PathBuf,
 }
 
 struct State {
     sessions: HashMap<u64, Session>,
     next_id: u64,
-    proxies: HashMap<Vec<String>, Arc<EgressProxy>>,
+    proxies: HashMap<(Vec<String>, bool), Arc<EgressProxy>>,
 }
 
 impl Default for ExecSessions {
@@ -79,6 +80,14 @@ impl ExecSessions {
     }
 
     pub fn with_idle_timeout(idle: Duration) -> Self {
+        Self::with_idle_timeout_and_proxy_forwarder(idle, std::env::current_exe().unwrap_or_else(|_| Path::new("/proc/self/exe").to_path_buf()))
+    }
+
+    pub fn with_proxy_forwarder(path: std::path::PathBuf) -> Self {
+        Self::with_idle_timeout_and_proxy_forwarder(Duration::from_secs(300), path)
+    }
+
+    fn with_idle_timeout_and_proxy_forwarder(idle: Duration, proxy_forwarder: std::path::PathBuf) -> Self {
         let state = Arc::new(tokio::sync::Mutex::new(State {
             sessions: HashMap::new(),
             next_id: 1,
@@ -96,7 +105,7 @@ impl ExecSessions {
                 reap_idle(&state, idle).await;
             }
         });
-        Self { state, idle_timeout: idle }
+        Self { state, idle_timeout: idle, proxy_forwarder }
     }
 
     pub async fn exec_command(&self, input: Value, root: &Path, default_cwd: &Path) -> ToolOutcome {
@@ -107,25 +116,39 @@ impl ExecSessions {
         reap_idle(&self.state, self.idle_timeout).await;
         let ExecContext { sandbox: sandbox_mode, profile, network, env, hidden, probe_error, limits } = context;
         let mut command_env = env.clone();
+        let mut proxy_socket_dir = None;
+        let mut proxy_socket = None;
         if let NetworkMode::Proxy { allow } = network {
+            let bwrap_proxy = matches!(sandbox_mode, SandboxMode::Bwrap { .. }) && *profile != SandboxProfile::DangerFullAccess;
             let proxy = {
+                let key = (allow.clone(), bwrap_proxy);
                 let mut state = self.state.lock().await;
-                if let Some(proxy) = state.proxies.get(allow) {
+                if let Some(proxy) = state.proxies.get(&key) {
                     proxy.clone()
                 } else {
                     let allowlist = match Allowlist::parse(allow) {
                         Ok(allowlist) => allowlist,
                         Err(error) => return ToolOutcome::new(error, false),
                     };
-                    let proxy = match EgressProxy::start(allowlist).await {
+                    let proxy = match if bwrap_proxy {
+                        EgressProxy::start_with_unix(allowlist).await
+                    } else {
+                        EgressProxy::start(allowlist).await
+                    } {
                         Ok(proxy) => Arc::new(proxy),
                         Err(error) => return ToolOutcome::new(format!("failed to start egress proxy: {error}"), false),
                     };
-                    state.proxies.insert(allow.clone(), proxy.clone());
+                    state.proxies.insert(key, proxy.clone());
                     proxy
                 }
             };
-            let address = format!("http://{}", proxy.local_addr());
+            let address = if bwrap_proxy {
+                proxy_socket_dir = proxy.unix_socket().and_then(|socket| socket.parent().map(Path::to_path_buf));
+                proxy_socket = proxy.unix_socket().map(Path::to_path_buf);
+                "http://127.0.0.1:18765".to_owned()
+            } else {
+                format!("http://{}", proxy.local_addr())
+            };
             for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"] {
                 command_env.insert(key.into(), address.clone());
             }
@@ -154,8 +177,13 @@ impl ExecSessions {
         let (program, mut args): (OsString, Vec<OsString>) = match sandbox_mode {
             SandboxMode::Bwrap { program } if *profile != SandboxProfile::DangerFullAccess => {
                 let roots = if *profile == SandboxProfile::WorkspaceWrite { vec![cwd.clone()] } else { Vec::new() };
-                let mut args = sandbox::bwrap_args(*profile, network, &cwd, &roots, hidden);
-                args.extend(["--".into(), "bash".into(), if parsed.login { "-lc".into() } else { "-c".into() }, parsed.cmd.clone().into()]);
+                let mut args = sandbox::bwrap_args(*profile, network, &cwd, &roots, hidden, proxy_socket_dir.as_deref());
+                if let Some(socket) = &proxy_socket {
+                    let runner = self.proxy_forwarder.clone();
+                    args.extend(["--".into(), runner.into_os_string(), "proxy-forward".into(), socket.as_os_str().into(), "18765".into(), "--".into(), "bash".into(), if parsed.login { "-lc".into() } else { "-c".into() }, parsed.cmd.clone().into()]);
+                } else {
+                    args.extend(["--".into(), "bash".into(), if parsed.login { "-lc".into() } else { "-c".into() }, parsed.cmd.clone().into()]);
+                }
                 (program.as_os_str().into(), args)
             }
             _ => (

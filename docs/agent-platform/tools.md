@@ -537,9 +537,10 @@ sandboxed execution and reports `sandbox_unavailable` at `Hello` time; the
 control plane marks the workspace degraded and disables exec tools. The runner
 probes bwrap at connection start and reports `bwrap` only when available; a seccomp
 filter denies ptrace, namespace, mount, kernel module, keyring, BPF, perf-event,
-and cross-process memory syscalls. Proxy networking is available to exec commands;
-network namespace isolation for Proxy mode is still pending because the proxy
-socket is not yet bridged into a private network namespace.
+and cross-process memory syscalls. Proxy networking uses a private network
+namespace with a mounted Unix-socket egress bridge to the cached proxy; the
+runner-side forwarder exposes that bridge only on sandbox loopback. Direct
+network connections from the command are unavailable.
 
 ### 7.3 Network egress
 
@@ -559,10 +560,12 @@ network policy:
 The current build includes a standalone runner proxy module with allowlist
 matching and post-resolution address checks. `Proxy` mode starts a cached
 proxy per distinct allowlist and configures the command's HTTP, HTTPS, and ALL
-proxy environment variables (with `NO_PROXY` empty). In this first slice,
-Proxy mode does not pass `--unshare-net` to bubblewrap so the command can reach
-the host-loopback listener. Bridging the proxy socket into a private network
-namespace remains pending.
+proxy environment variables (with `NO_PROXY` empty). Under bubblewrap, the
+command runs in a private network namespace; a runner forwarder accepts proxy
+traffic on sandbox loopback and relays it over a bind-mounted Unix socket to the
+same allowlist-enforcing proxy. Direct network access from the sandbox is
+therefore unavailable. With sandboxing disabled, Proxy mode retains its TCP
+loopback proxy listener.
 
 ### 7.4 Shell environment policy
 

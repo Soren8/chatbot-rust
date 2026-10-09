@@ -142,6 +142,7 @@ pub fn bwrap_args(
     cwd: &Path,
     writable_roots: &[PathBuf],
     hidden: &[PathBuf],
+    proxy_socket_dir: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--new-session",
@@ -154,7 +155,7 @@ pub fn bwrap_args(
     .into_iter()
     .map(OsString::from)
     .collect();
-    if *network == NetworkMode::None {
+    if *network == NetworkMode::None || matches!(network, NetworkMode::Proxy { .. }) {
         args.push("--unshare-net".into());
     }
     args.extend(["--ro-bind".into(), "/".into(), "/".into()]);
@@ -196,6 +197,9 @@ pub fn bwrap_args(
         if path.exists() {
             args.extend(["--tmpfs".into(), path.as_os_str().into()]);
         }
+    }
+    if let Some(socket_dir) = proxy_socket_dir {
+        args.extend(["--ro-bind".into(), socket_dir.as_os_str().into(), socket_dir.as_os_str().into()]);
     }
     args.extend(["--chdir".into(), cwd.as_os_str().into()]);
     args
