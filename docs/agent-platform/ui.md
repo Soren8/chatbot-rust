@@ -270,7 +270,10 @@ completion of runs longer than 30 s.
 - Capacitor push notifications through FCM, registered per device
   (`POST /devices {platform, token}`), sealed per user.
 - Payloads contain no content: `{kind: approval|question|done|failed,
-  thread_id, request_id?}`. The app fetches details after unlock with the
+  thread_id, request_id?}`. The server sends these for approval requests,
+  user-input requests, completed turns, and failed turns to each registered
+  device. Registration is authenticated and CSRF-protected; device tokens are
+  stored encrypted per user. The app fetches details after unlock with the
   normal session, so privacy levels and encryption are unaffected by the push
   provider.
 - Notification actions "Approve" and "Deny" are offered for exec and patch

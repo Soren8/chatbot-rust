@@ -17,6 +17,7 @@ mod agent_connections;
 mod agent_memories;
 mod agent_rules;
 pub mod opencode_remote;
+pub mod agent_push;
 pub mod agent_search;
 mod background;
 mod github_connections;
@@ -132,6 +133,13 @@ pub fn compose_services(
                 accounts.clone(),
             )
             .map_err(|err| anyhow::anyhow!("Unable to open agent memories storage: {err}"))?,
+        )
+        .with_agent_push_service(
+            chatbot_core::agent_push::AgentPushService::open(
+                &app_config.host_data_dir,
+                accounts.clone(),
+            )
+            .map_err(|err| anyhow::anyhow!("Unable to open agent push storage: {err}"))?,
         )
         .with_github_connection_service(
             chatbot_core::github_connections::GithubConnectionService::open(
@@ -477,6 +485,8 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
             "/agent/rules",
             get(agent_rules::get).put(agent_rules::put),
         )
+        .route("/devices", post(agent_push::register))
+        .route("/devices", axum::routing::delete(agent_push::remove))
         .route(
             "/agent/memories",
             get(agent_memories::get).put(agent_memories::put),

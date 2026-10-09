@@ -14,6 +14,7 @@ pub struct ThreadHub {
     log: Arc<AgentLog>,
     server_master_key: Option<EncryptionKey>,
     loaded: Mutex<HashMap<ThreadId, Arc<LoadedThread>>>,
+    push: Mutex<Option<(chatbot_core::agent_push::AgentPushService, Arc<dyn super::super::agent_push::PushSender>)>>,
 }
 
 pub struct LoadedThread {
@@ -26,9 +27,18 @@ pub struct LoadedThread {
     pub events: broadcast::Sender<Arc<ThreadEvent>>,
     pub grants: Arc<super::grants::ExecGrants>,
     resume_pending: AsyncMutex<bool>,
+    push: Option<(Arc<[String]>, Arc<dyn super::super::agent_push::PushSender>)>,
 }
 
 impl ThreadHub {
+    pub fn configure_push(
+        &self,
+        store: chatbot_core::agent_push::AgentPushService,
+        sender: Arc<dyn super::super::agent_push::PushSender>,
+    ) {
+        *self.push.lock().unwrap_or_else(|error| error.into_inner()) = Some((store, sender));
+    }
+
     pub fn new(log: Arc<AgentLog>) -> Self {
         Self::with_server_master_key(log, None)
     }
@@ -41,6 +51,7 @@ impl ThreadHub {
             log,
             server_master_key,
             loaded: Mutex::new(HashMap::new()),
+            push: Mutex::new(None),
         }
     }
 
@@ -65,6 +76,10 @@ impl ThreadHub {
         let log = self.log.clone();
         let owner_owned = owner.to_owned();
         let key = key.clone();
+        let push = self.push.lock().unwrap_or_else(|error| error.into_inner()).clone().and_then(|(store, sender)| {
+            let tokens = store.devices(owner, &key).ok()?.into_iter().map(|device| device.token).collect::<Vec<_>>();
+            (!tokens.is_empty()).then(|| (Arc::from(tokens), sender))
+        });
         let index = self.log.get_thread(owner, id)?.ok_or(LogError::NotFound)?;
         let master_key = self.server_master_key.clone();
         let run_key = tokio::task::spawn_blocking(move || {
@@ -87,6 +102,7 @@ impl ThreadHub {
             events: broadcast::channel(1024).0,
             grants: Arc::new(super::grants::ExecGrants::default()),
             resume_pending: AsyncMutex::new(false),
+            push,
         });
         {
             let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -329,6 +345,7 @@ impl LoadedThread {
         .await
         .map_err(|e| LogError::Storage(e.to_string()))??;
         let first_seq = last_seq + 1 - count;
+        let push = self.push.clone();
         let events = bodies
             .into_iter()
             .enumerate()
@@ -343,6 +360,9 @@ impl LoadedThread {
             .collect::<Vec<_>>();
         for event in &events {
             let _ = self.events.send(Arc::new(event.clone()));
+            if let Some((tokens, sender)) = &push {
+                super::super::agent_push::notify_event(tokens.clone(), sender.clone(), &event.body, self.id);
+            }
         }
         Ok(events)
     }

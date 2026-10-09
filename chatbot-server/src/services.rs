@@ -80,6 +80,8 @@ pub struct AppServices {
     connections: Option<ConnectionService>,
     agent_rules: Option<chatbot_core::agent_rules::AgentRulesService>,
     agent_memories: Option<chatbot_core::agent_memories::AgentMemoriesService>,
+    agent_push: Option<chatbot_core::agent_push::AgentPushService>,
+    push_sender: Arc<dyn crate::agent_push::PushSender>,
     github_connections: Option<GithubConnectionService>,
     workspaces: Option<WorkspaceService>,
     github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
@@ -113,6 +115,8 @@ impl AppServices {
             connections: None,
             agent_rules: None,
             agent_memories: None,
+            agent_push: None,
+            push_sender: Arc::new(crate::agent_push::NoopPushSender),
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -151,6 +155,8 @@ impl AppServices {
             connections: None,
             agent_rules: None,
             agent_memories: None,
+            agent_push: None,
+            push_sender: Arc::new(crate::agent_push::NoopPushSender),
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -194,6 +200,8 @@ impl AppServices {
             connections: None,
             agent_rules: None,
             agent_memories: None,
+            agent_push: None,
+            push_sender: Arc::new(crate::agent_push::NoopPushSender),
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -245,6 +253,9 @@ impl AppServices {
 
     /// Back this router with an explicit thread hub.
     pub fn with_thread_hub(mut self, thread_hub: Arc<ThreadHub>) -> Self {
+        if let Some(store) = &self.agent_push {
+            thread_hub.configure_push(store.clone(), self.push_sender.clone());
+        }
         self.thread_hub = Some(thread_hub);
         self
     }
@@ -292,6 +303,30 @@ impl AppServices {
 
     pub(crate) fn connections(&self) -> Option<&ConnectionService> {
         self.connections.as_ref()
+    }
+
+    pub fn with_push_sender(mut self, sender: Arc<dyn crate::agent_push::PushSender>) -> Self {
+        self.push_sender = sender.clone();
+        if let (Some(hub), Some(store)) = (&self.thread_hub, &self.agent_push) {
+            hub.configure_push(store.clone(), sender);
+        }
+        self
+    }
+
+    pub(crate) fn push_sender(&self) -> Arc<dyn crate::agent_push::PushSender> {
+        self.push_sender.clone()
+    }
+
+    pub fn with_agent_push_service(mut self, push: chatbot_core::agent_push::AgentPushService) -> Self {
+        if let Some(hub) = &self.thread_hub {
+            hub.configure_push(push.clone(), self.push_sender.clone());
+        }
+        self.agent_push = Some(push);
+        self
+    }
+
+    pub(crate) fn agent_push(&self) -> Option<&chatbot_core::agent_push::AgentPushService> {
+        self.agent_push.as_ref()
     }
 
     pub fn with_agent_rules_service(mut self, rules: chatbot_core::agent_rules::AgentRulesService) -> Self {
