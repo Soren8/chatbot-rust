@@ -28,6 +28,7 @@ use crate::{
     sink::EventSink,
     tools::{ToolInvocation, ToolPayload, ToolResult, ToolRouter},
 };
+use futures_util::future::BoxFuture;
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
@@ -109,6 +110,7 @@ pub struct TurnDeps {
     pub tools: Arc<dyn ToolRouter>,
     pub sink: Arc<dyn EventSink>,
     pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub stop: Option<Arc<dyn Fn(String) -> BoxFuture<'static, Option<String>> + Send + Sync>>,
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +366,7 @@ pub async fn run_turn(
     let mut final_status = TurnStatus::Completed;
     let mut step = 0;
     let mut compacted_this_step = false;
+    let mut stop_continuations = 0;
     loop {
         if cancel.is_cancelled() {
             final_status = TurnStatus::Interrupted;
@@ -444,6 +447,28 @@ pub async fn run_turn(
                 }
                 if !queue.is_empty() {
                     continue;
+                }
+                if stop_continuations < 3 {
+                    if let (Some(callback), Some(message)) = (&deps.stop, last_agent_message.clone()) {
+                        if let Some(reason) = callback(message).await {
+                            let entry = HistoryEntry {
+                                item: ResponseItem::Message {
+                                    id: None,
+                                    role: Role::User,
+                                    content: vec![ContentItem::InputText(reason)],
+                                    phase: None,
+                                },
+                                provider: None,
+                            };
+                            if record(cfg, deps, history, vec![entry], Vec::new()).await.is_err() {
+                                terminal_error = Some(TurnError::Internal { reference: "event_sink".into() });
+                                final_status = TurnStatus::Failed(terminal_error.clone().unwrap());
+                                break;
+                            }
+                            stop_continuations += 1;
+                            continue;
+                        }
+                    }
                 }
                 break;
             }

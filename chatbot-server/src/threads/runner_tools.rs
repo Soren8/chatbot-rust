@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 use agent_runner_client::RunnerClient;
 use agent_runner_protocol::{CallId, EnvironmentSpec, SkillEntry};
@@ -281,6 +281,40 @@ pub async fn turn_hooks(
         }
     }
     Ok(context)
+}
+
+pub async fn stop_hook(
+    workspace: &RunnerWorkspace,
+    last_agent_message: String,
+    turn_id: chatbot_core::agent_log::TurnId,
+    sink: &Arc<dyn EventSink>,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    if !workspace.trusted {
+        return None;
+    }
+    let event = "Stop";
+    static STOP_HOOK_INVOCATION: AtomicUsize = AtomicUsize::new(0);
+    let call = ToolInvocation {
+        turn_id,
+        call_id: chatbot_agent::model::CallId(format!(
+            "{}:{event}:{}",
+            turn_id,
+            STOP_HOOK_INVOCATION.fetch_add(1, Ordering::Relaxed)
+        )),
+        name: event.into(),
+        payload: ToolPayload::Function { arguments: json!({"last_agent_message": last_agent_message}).to_string() },
+    };
+    let payload = json!({"event": event, "last_agent_message": last_agent_message, "thread_id": workspace.thread_id.to_string(), "turn_id": turn_id.to_string()});
+    for (index, hook) in workspace.hooks.iter().enumerate().filter(|(_, hook)| hook.event == event) {
+        let (_, output) = run_hook(workspace, &call, sink, hook, index, &payload, cancel).await;
+        if let Ok(value) = hook_json(&output) {
+            if value["decision"] == "block" {
+                return Some(value["reason"].as_str().unwrap_or("blocked by hook").to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// The skills catalog (developer message), project docs (user instructions

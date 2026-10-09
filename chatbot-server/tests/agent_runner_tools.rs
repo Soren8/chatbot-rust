@@ -1540,6 +1540,31 @@ command = "echo '{\"decision\":\"block\",\"reason\":\"prompt rejected\"}'"
 }
 
 #[tokio::test]
+async fn stop_hook_block_continues_turn_with_reason() {
+    let _guard = serial();
+    let (port, requests) = model_server(vec![message("first answer"), message("finished")]).await;
+    let setup = Setup::new(port);
+    let alice = setup.actor();
+    let (path, id) = setup.thread(&alice).await;
+    let mut events = setup.events(id).await;
+    let workspace = setup.workspace(id);
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join(".agents/config.toml"), r#"
+[[hooks]]
+event = "Stop"
+command = "if test ! -f .stop-marker; then touch .stop-marker; echo '{\"decision\":\"block\",\"reason\":\"check the final answer\"}'; fi"
+"#).unwrap();
+
+    setup.start(&alice, &path, "hello").await;
+    run_turn(&setup, &alice, &path, &mut events, |_| panic!("unexpected approval")).await;
+
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].to_string().contains("check the final answer"));
+}
+
+#[tokio::test]
 async fn user_prompt_submit_hook_adds_context_to_the_model_request() {
     let _guard = serial();
     let (port, requests) = model_server(vec![message("done")]).await;

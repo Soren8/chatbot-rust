@@ -165,6 +165,7 @@ pub fn setup(
         tools: Arc::new(FakeTools),
         sink: sink.clone(),
         now_ms: Arc::new(|| 1_000),
+        stop: None,
     };
     (config, deps, client, sink)
 }

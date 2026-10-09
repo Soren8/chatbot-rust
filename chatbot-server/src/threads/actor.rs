@@ -262,6 +262,7 @@ fn start_run(
         tools: Arc::new(tools),
         sink: sink.clone(),
         now_ms: Arc::new(now_ms),
+        stop: None,
     };
     let mut cfg = chatbot_agent::turn::TurnConfig::new(
         turn_id,
@@ -280,6 +281,20 @@ fn start_run(
     let cancel_run = cancel.clone();
     let hook_sink = sink.clone();
     let hook_cancel = cancel.clone();
+    if !review {
+        if let Some(workspace) = context_workspace.clone().filter(|workspace| workspace.trusted) {
+            let sink = hook_sink.clone();
+            let cancel = hook_cancel.clone();
+            deps.stop = Some(Arc::new(move |message| {
+                let workspace = workspace.clone();
+                let sink = sink.clone();
+                let cancel = cancel.clone();
+                Box::pin(async move {
+                    super::runner_tools::stop_hook(&workspace, message, turn_id, &sink, &cancel).await
+                })
+            }));
+        }
+    }
     let (done_tx, done_rx) = oneshot::channel();
     let mut history = std::mem::take(history);
     tokio::spawn(async move {
@@ -487,6 +502,7 @@ async fn run(
                             tools: Arc::new(ToolRegistry::new()),
                             sink,
                             now_ms: Arc::new(now_ms),
+                            stop: None,
                         };
                         let mut cfg = chatbot_agent::turn::TurnConfig::new(
                             turn_id,

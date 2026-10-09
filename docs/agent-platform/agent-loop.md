@@ -644,8 +644,10 @@ name (`*` or absent matches all), `command`, and optional `timeout_ms`.
 add model context. Pre hooks can block a tool with a JSON `decision: "block"`
 and reason; Post hooks can append `additional_context` or set `mark_failure`.
 Hook execution is recorded as `ThreadItem::Hook` items. Review turns and
-untrusted workspaces do not run repository hooks. `Stop` continuation handling
-is pending for native turns.
+untrusted workspaces do not run repository hooks. On a native turn's final
+answer, `Stop` hooks receive `last_agent_message`; a blocking decision adds its
+reason as a user-role continuation and resumes sampling, at most three times per
+turn. Hooks are skipped when follow-up work or queued steer input remains.
 
 ## 11. Configuration
 
