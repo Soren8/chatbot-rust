@@ -139,6 +139,8 @@ fn summary(index: &ThreadIndex, settings: ThreadSettings) -> ThreadSummary {
         runtime: index.runtime,
         privacy: format!("{:?}", index.privacy).to_lowercase(),
         custody: index.custody,
+        parent_thread_id: index.parent_thread_id,
+        agent_path: index.agent_path.clone(),
         settings,
         status: index.status,
         created_at_ms: index.created_at_ms,
@@ -482,6 +484,8 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
                 runtime: input.runtime,
                 privacy: input.privacy,
                 custody: input.custody,
+                parent_thread_id: None,
+                agent_path: None,
             },
             &key,
             now,
@@ -1077,7 +1081,19 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
             } else {
                 None
             };
-            TurnBackend::Native(provider, workspace, Some(memories))
+            TurnBackend::Native(
+                provider.clone(),
+                workspace.clone(),
+                Some(memories),
+                Some(super::subagents::CollabContext {
+                    hub: hub.clone(),
+                    owner: verified.username().to_owned(),
+                    parent: id,
+                    key: verified.key().clone(),
+                    provider,
+                    workspace,
+                }),
+            )
         }
         runtime => {
             let harness = HarnessTarget::harness_name(runtime)
@@ -1407,6 +1423,8 @@ pub async fn fork(request: Request<Body>) -> Result<Response<Body>, HttpError> {
         runtime: point.index.runtime,
         privacy: point.index.privacy,
         custody: point.index.custody,
+        parent_thread_id: None,
+        agent_path: None,
     };
     let now = now_ms();
     let (index, _run_key) =

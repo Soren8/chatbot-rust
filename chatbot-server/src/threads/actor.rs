@@ -221,6 +221,7 @@ fn start_run(
     input: Vec<UserInput>,
     provider: ResolvedProvider,
     workspace: Option<super::runner_tools::RunnerWorkspace>,
+    collab: Option<super::subagents::CollabContext>,
     review: bool,
     memories: Option<String>,
     log: &Arc<AgentLog>,
@@ -251,6 +252,9 @@ fn start_run(
             )),
         ]
     };
+    if let Some(collab) = collab.filter(|_| !review) {
+        handlers.extend(super::subagents::handlers(collab));
+    }
     if let Some(workspace) = workspace {
         handlers.extend(super::runner_tools::handlers(
             workspace,
@@ -416,7 +420,7 @@ async fn run(
         if active.is_none() && completion.is_none() {
             if let Some((turn_id, input, backend)) = pending.pop_front() {
                 match backend {
-                    TurnBackend::Native(provider, workspace, memories) => start_run(
+                    TurnBackend::Native(provider, workspace, memories, collab) => start_run(
                         &mut history,
                         &mut active,
                         &mut completion,
@@ -425,6 +429,7 @@ async fn run(
                         input,
                         provider,
                         workspace,
+                        collab,
                         false,
                         memories,
                         &log,
@@ -439,6 +444,7 @@ async fn run(
                         input,
                         provider,
                         Some(workspace),
+                        None,
                         true,
                         None,
                         &log,

@@ -22,6 +22,8 @@ async fn approval_broker_persists_decisions_and_cancels_turns() {
                 runtime: RuntimeKind::Native,
                 privacy: PrivacyLevel::Private,
                 custody: chatbot_core::agent_log::CustodyMode::Attended,
+                parent_thread_id: None,
+                agent_path: None,
             },
             &key,
             1,

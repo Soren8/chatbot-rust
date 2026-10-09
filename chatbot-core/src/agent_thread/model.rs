@@ -39,6 +39,10 @@ pub struct ThreadSummary {
     pub runtime: RuntimeKind,
     pub privacy: String,
     pub custody: CustodyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_path: Option<String>,
     pub settings: ThreadSettings,
     pub status: ThreadStatus,
     pub created_at_ms: u64,

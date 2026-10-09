@@ -16,6 +16,8 @@ fn new_thread(owner: &str) -> NewThread {
         runtime: RuntimeKind::Native,
         privacy: PrivacyLevel::Private,
         custody: CustodyMode::Attended,
+        parent_thread_id: None,
+        agent_path: None,
     }
 }
 fn log() -> (tempfile::TempDir, AgentLog) {

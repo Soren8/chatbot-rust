@@ -228,6 +228,8 @@ fn thread_summary() -> ThreadSummary {
         runtime: RuntimeKind::Native,
         privacy: "private".into(),
         custody: CustodyMode::Attended,
+        parent_thread_id: None,
+        agent_path: None,
         settings: ThreadSettings {
             model: "m".into(),
             reasoning_effort: None,
@@ -487,6 +489,8 @@ fn codec_round_trips_through_agent_log() {
                 runtime: RuntimeKind::Native,
                 privacy: PrivacyLevel::Private,
                 custody: CustodyMode::Attended,
+                parent_thread_id: None,
+                agent_path: None,
             },
             &key,
             1,

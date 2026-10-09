@@ -122,6 +122,10 @@ pub struct ThreadIndex {
     pub runtime: RuntimeKind,
     pub privacy: PrivacyLevel,
     pub custody: CustodyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_path: Option<String>,
     pub status: ThreadStatus,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -138,6 +142,8 @@ pub struct NewThread {
     pub runtime: RuntimeKind,
     pub privacy: PrivacyLevel,
     pub custody: CustodyMode,
+    pub parent_thread_id: Option<ThreadId>,
+    pub agent_path: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TurnIndex {
@@ -228,6 +234,8 @@ impl AgentLog {
             runtime: new.runtime,
             privacy: new.privacy,
             custody: new.custody,
+            parent_thread_id: new.parent_thread_id,
+            agent_path: new.agent_path,
             status: ThreadStatus::Idle,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,

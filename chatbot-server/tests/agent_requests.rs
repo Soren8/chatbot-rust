@@ -20,6 +20,8 @@ async fn broker_persists_answers_and_cancels_turns() {
         runtime: RuntimeKind::Native,
         privacy: PrivacyLevel::Private,
         custody: chatbot_core::agent_log::CustodyMode::Attended,
+        parent_thread_id: None,
+        agent_path: None,
     }, &key, 1).unwrap();
     let broker = Arc::new(ServerRequestBroker::new("alice".into(), thread.id, log.clone()));
     let request_id = RequestId::new();
@@ -53,6 +55,7 @@ async fn pending_requests_are_scoped_to_owner() {
     let (thread, _) = log.create_thread(NewThread {
         owner: "alice".into(), conversation_id: None, runtime: RuntimeKind::Native,
         privacy: PrivacyLevel::Private, custody: chatbot_core::agent_log::CustodyMode::Attended,
+        parent_thread_id: None, agent_path: None,
     }, &key, 1).unwrap();
     let broker = ServerRequestBroker::new("alice".into(), thread.id, log.clone());
     let request_id = RequestId::new();

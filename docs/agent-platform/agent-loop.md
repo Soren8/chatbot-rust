@@ -615,8 +615,13 @@ Roles are config overlays with `description` and `nickname_candidates`, e.g.
 
 Each child is a thread with `parent_thread_id` and `agent_path`. The agent graph
 (edges `Open|Closed`) is part of the root thread's state in the log. Child
-threads are listed under their root in the UI and are not separate
-conversations.
+threads are not separate conversations.
+
+The current native-tool slice exposes `spawn_agent`, `wait_agent`, `list_agents`,
+and `close_agent` on native non-review turns. Children inherit the parent's
+resolved provider and workspace, carry `parent_thread_id`/`agent_path` metadata,
+and cannot spawn grandchildren; wait returns the final message/status or
+`running` on timeout, while wait/close reject threads not owned by the caller.
 
 ## 10. Hooks
 

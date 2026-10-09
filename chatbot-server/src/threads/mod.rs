@@ -11,6 +11,7 @@ pub mod runner_tools;
 mod routes;
 pub mod sink;
 pub mod snapshots;
+pub mod subagents;
 pub mod terminals;
 
 pub use routes::{
