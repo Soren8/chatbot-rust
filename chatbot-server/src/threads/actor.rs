@@ -158,11 +158,13 @@ enum Completion {
     Turn(oneshot::Receiver<(ContextManager, chatbot_agent::turn::TurnOutcome)>),
     Compact(oneshot::Receiver<(ContextManager, bool)>),
     Harness(oneshot::Receiver<Option<String>>),
+    RemoteOpenCode(oneshot::Receiver<Option<String>>),
 }
 
 enum Finished {
     History(ContextManager),
     Harness(Option<String>),
+    RemoteOpenCode(Option<String>),
 }
 
 /// The running turn. Harness turns have no input queue because the external
@@ -178,6 +180,28 @@ pub struct ThreadReplay {
     pub history: Vec<HistoryEntry>,
     pub next_ordinal: u32,
     pub harness_session: Option<String>,
+}
+
+fn start_remote_opencode_run(
+    active: &mut Option<ActiveRun>,
+    completion: &mut Option<Completion>,
+    turn_id: TurnId,
+    ordinal: u32,
+    input: Vec<UserInput>,
+    connection_id: uuid::Uuid,
+    remote: Arc<crate::opencode_remote::RemoteOpenCode>,
+    session: Option<String>,
+    log: &Arc<AgentLog>,
+    thread: &Arc<LoadedThread>,
+) {
+    let cancel = CancellationToken::new();
+    let (done_tx, done_rx) = oneshot::channel();
+    let run = super::harness::run_remote_opencode_turn(
+        log.clone(), thread.clone(), connection_id, remote, turn_id, ordinal, input, session, cancel.clone(),
+    );
+    tokio::spawn(async move { let _ = done_tx.send(run.await); });
+    *active = Some(ActiveRun { turn_id, cancel, queue: None });
+    *completion = Some(Completion::RemoteOpenCode(done_rx));
 }
 
 fn start_harness_run(
@@ -452,6 +476,20 @@ async fn run(
                         &log,
                         &thread,
                     ),
+                    TurnBackend::RemoteOpenCode { connection_id, remote } => {
+                        start_remote_opencode_run(
+                            &mut active,
+                            &mut completion,
+                            turn_id,
+                            next_ordinal,
+                            input,
+                            connection_id,
+                            remote,
+                            harness_session.clone(),
+                            &log,
+                            &thread,
+                        );
+                    }
                     TurnBackend::Harness(target) => start_harness_run(
                         &mut active,
                         &mut completion,
@@ -603,11 +641,13 @@ async fn run(
                     Completion::Turn(receiver) => receiver.await.map(|(history, _)| Finished::History(history)),
                     Completion::Compact(receiver) => receiver.await.map(|(history, _)| Finished::History(history)),
                     Completion::Harness(receiver) => receiver.await.map(Finished::Harness),
+                    Completion::RemoteOpenCode(receiver) => receiver.await.map(Finished::RemoteOpenCode),
                 }
             }, if completion.is_some() => {
                 match result {
                     Ok(Finished::History(next_history)) => history = next_history,
                     Ok(Finished::Harness(session)) => harness_session = session,
+                    Ok(Finished::RemoteOpenCode(session)) => harness_session = session,
                     Err(_) => {}
                 }
                 completion = None;

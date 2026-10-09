@@ -196,6 +196,12 @@ A thread created with `runtime` `claude`, `codex`, `opencode` or `acp` runs each
   The runner also keeps them by Claude session id while it runs, so later
   turns that resume the session start with its grants; a runner restart
   clears them.
+- Remote OpenCode threads bind an owned connection at creation and require
+  `non_private` privacy with no workspace; the connection's session is created
+  on the first turn and reused on later turns. The server subscribes to SSE
+  before prompting, maps remote events into thread items, brokers `bash` and
+  `edit` permissions through thread approvals (`once`/`always`/`reject`), and
+  aborts the remote session when the turn is interrupted.
 - Runner-spawned OpenCode servers start with `OPENCODE_CONFIG_CONTENT`
   `{"permission":{"bash":"ask"}}`. OpenCode `permission.asked` (or the older
   `permission.updated`) `bash` and `edit` requests become exec and patch
@@ -414,6 +420,15 @@ subscription. Each request resolves and authorizes destination IPs through the
 egress validator, disables redirects and ambient proxies, pins the connection,
 and keeps the validated response connection alive while consuming the SSE
 stream.
+
+A thread created with `connection_id` binds to that owned OpenCode connection
+and runs remotely instead of on the agent runner. Remote threads must use the
+OpenCode runtime, have `non_private` privacy, and cannot bind a workspace. The
+session id is persisted in `HarnessSession` and reused on later turns. The
+control plane subscribes to SSE before `prompt_async`, maps events to thread
+items and approvals, and translates approval decisions to OpenCode permission
+responses (`once`, `always`, or `reject`). Interrupting a turn aborts the
+remote session.
 
 ### 5.2 API subset
 

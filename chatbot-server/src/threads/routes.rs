@@ -7,7 +7,7 @@ use chatbot_core::{
         CustodyMode, LogError, NewThread, RuntimeKind, ThreadId, ThreadIndex, ThreadStatus,
     },
     agent_thread::{self, AmendScope, Answer, EventBody, EventOrigin, ReviewDecision, ThreadRepository, ThreadSettings, ThreadSummary},
-    config::{destination_is_eligible, PrivacyLevel},
+    config::{destination_is_eligible, app_config, PrivacyLevel},
     enc_key::EncryptionKey,
 };
 use serde::Deserialize;
@@ -35,6 +35,7 @@ struct CreateInput {
     settings: ThreadSettings,
     title: Option<String>,
     workspace_id: Option<uuid::Uuid>,
+    connection_id: Option<uuid::Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -465,6 +466,16 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
     let data = mutation_context(&services, &parts.headers)?;
     let verified = authorized(&services, &data)?;
     let input: CreateInput = parse(body).await?;
+    if let Some(connection_id) = input.connection_id {
+        if input.runtime != RuntimeKind::Opencode || input.privacy != PrivacyLevel::NonPrivate || input.workspace_id.is_some() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "invalid_remote_opencode_thread"));
+        }
+        if !app_config().external_connections.enabled {
+            return Err(api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"));
+        }
+        let connections = services.connections().ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"))?;
+        connections.credentials(verified.username(), verified.key(), connection_id).map_err(crate::agent_connections::map_connection)?;
+    }
     if let Some(workspace_id) = input.workspace_id {
         let workspaces = services
             .workspaces()
@@ -478,6 +489,7 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
         }
     }
     let workspace_id = input.workspace_id;
+    let connection_id = input.connection_id;
     let owner = verified.username().to_owned();
     let key = verified.key().clone();
     let log = hub.log();
@@ -524,6 +536,9 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
         )
         .await
         .map_err(map_log)?;
+    if let Some(connection_id) = connection_id {
+        loaded.emit(hub.log(), None, EventOrigin::Control, EventBody::AgentConnectionAttached { connection_id }, now).await.map_err(map_log)?;
+    }
     if let Some(workspace_id) = workspace_id {
         loaded
             .emit(
@@ -907,13 +922,21 @@ async fn thread_runtime(
     hub: &super::hub::ThreadHub,
     owner: &str,
     id: ThreadId,
-) -> Result<RuntimeKind, HttpError> {
+    key: &EncryptionKey,
+) -> Result<(RuntimeKind, Option<uuid::Uuid>), HttpError> {
     let log = hub.log();
     let owner = owner.to_owned();
+    let key = key.clone();
     tokio::task::spawn_blocking(move || {
-        log.get_thread(&owner, id)?
-            .map(|index| index.runtime)
-            .ok_or(LogError::NotFound)
+        let index = log.get_thread(&owner, id)?.ok_or(LogError::NotFound)?;
+        let run_key = log.unlock(&owner, id, &key)?;
+        let mut connection_id = None;
+        for record in log.read(&owner, id, &run_key, 0, usize::MAX)? {
+            if let EventBody::AgentConnectionAttached { connection_id: attached } = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?.body {
+                connection_id = Some(attached);
+            }
+        }
+        Ok::<_, LogError>((index.runtime, connection_id))
     })
     .await
     .map_err(|_| {
@@ -978,8 +1001,19 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
             })?,
         ),
     };
-    let backend = match thread_runtime(&hub, verified.username(), id).await? {
-        RuntimeKind::Native => {
+    let backend = match thread_runtime(&hub, verified.username(), id, verified.key()).await? {
+        (RuntimeKind::Opencode, Some(connection_id)) => {
+            if privacy != PrivacyLevel::NonPrivate {
+                return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
+            }
+            let connections = services.connections().ok_or_else(|| api_error(StatusCode::FORBIDDEN, "agent_connections_forbidden"))?;
+            let (_, credentials) = connections.credentials(verified.username(), verified.key(), connection_id).map_err(crate::agent_connections::map_connection)?;
+            let remote = Arc::new(crate::opencode_remote::RemoteOpenCode::new(
+                app_config().external_connections.clone(), verified.username(), credentials.base_url.clone(), credentials.username.clone(), credentials.password.clone(),
+            ));
+            TurnBackend::RemoteOpenCode { connection_id, remote }
+        }
+        (RuntimeKind::Native, _) => {
             let provider_config = services
                 .generation_deps()
                 .get_provider_config(Some(&settings.model))
@@ -1107,7 +1141,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                 }),
             )
         }
-        runtime => {
+        (runtime, _) => {
             let harness = HarnessTarget::harness_name(runtime)
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"))?;
             // Harnesses send the thread to their vendor's cloud models.
@@ -1188,7 +1222,7 @@ pub async fn review(request: Request<Body>) -> Result<Response<Body>, HttpError>
         .load(verified.username(), id, verified.key())
         .await
         .map_err(map_log)?;
-    if thread_runtime(&hub, verified.username(), id).await? != RuntimeKind::Native {
+    if thread_runtime(&hub, verified.username(), id, verified.key()).await? != (RuntimeKind::Native, None) {
         return Err(api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"));
     }
     let (settings, privacy) = thread_settings(
@@ -1563,7 +1597,7 @@ pub async fn compact_thread(request: Request<Body>) -> Result<Response<Body>, Ht
     let data = mutation_context(&services, request.headers())?;
     let verified = authorized(&services, &data)?;
     let id = parse_id(request.uri())?;
-    if thread_runtime(&hub, verified.username(), id).await? != RuntimeKind::Native {
+    if thread_runtime(&hub, verified.username(), id, verified.key()).await? != (RuntimeKind::Native, None) {
         return Err(api_error(StatusCode::BAD_REQUEST, "unsupported_runtime"));
     }
     let loaded = hub

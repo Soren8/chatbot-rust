@@ -172,6 +172,10 @@ pub enum EventBody {
         harness: String,
         session: String,
     },
+    /// Remote OpenCode connection selected for this thread.
+    AgentConnectionAttached {
+        connection_id: uuid::Uuid,
+    },
     /// Workspace selected for this thread.
     WorkspaceAttached {
         workspace_id: uuid::Uuid,

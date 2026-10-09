@@ -145,7 +145,7 @@ fn mutation_context(services: &AppServices, headers: &axum::http::HeaderMap) -> 
     context(services, headers, cookie.as_deref())
 }
 
-fn map_connection(err: ConnectionError) -> HttpError {
+pub(crate) fn map_connection(err: ConnectionError) -> HttpError {
     match err {
         ConnectionError::InvalidInput => api_error(StatusCode::BAD_REQUEST, "invalid_connection_input"),
         ConnectionError::InvalidKey => api_error(StatusCode::UNAUTHORIZED, "Invalid encryption key."),

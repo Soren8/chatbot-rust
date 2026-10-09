@@ -11,6 +11,7 @@ path = "src/lib.rs"
 anyhow = "1.0.99"
 agent-runner-client = { path = "../agent-runner-client" }
 agent-runner-protocol = { path = "../agent-runner-protocol" }
+agent-runner = { path = "../agent-runner" }
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
 uuid = { version = "1", features = ["v7"] }
 chatbot-core = { path = "../chatbot-core" }
@@ -46,7 +47,6 @@ ogg = "0.9.2"
 zeroize = "1.8.1"
 
 [dev-dependencies]
-agent-runner = { path = "../agent-runner" }
 tokio-tungstenite = "0.29.0"
 image = { version = "0.25.6", default-features = false, features = ["png", "jpeg"] }
 serde_yaml = "0.9.34"

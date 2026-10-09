@@ -1,6 +1,8 @@
 use std::{path::PathBuf, sync::Arc};
 
 use agent_runner_client::RunnerClient;
+use agent_runner::harness::opencode::OpenCodeMapper;
+use futures_util::StreamExt;
 use chatbot_agent::requests::{ApprovalBroker, UserInputBroker, UserInputRequest};
 use chatbot_core::{
     agent_log::{AgentLog, RequestId, RuntimeKind, TurnId},
@@ -26,6 +28,7 @@ pub enum TurnBackend {
     /// A review turn on a child history (super::review).
     Review(ResolvedProvider, super::runner_tools::RunnerWorkspace),
     Harness(HarnessTarget),
+    RemoteOpenCode { connection_id: uuid::Uuid, remote: Arc<crate::opencode_remote::RemoteOpenCode> },
 }
 
 /// An external agent harness that runs a turn on the agent runner.
@@ -308,6 +311,150 @@ pub async fn run_harness_turn(
             turn: summary(status, Some(now_ms())),
         }])
         .await;
+    }
+    session
+}
+
+/// Runs a turn directly against a caller-owned remote OpenCode server.
+pub async fn run_remote_opencode_turn(
+    log: Arc<AgentLog>,
+    thread: Arc<LoadedThread>,
+    connection_id: uuid::Uuid,
+    remote: Arc<crate::opencode_remote::RemoteOpenCode>,
+    turn_id: TurnId,
+    ordinal: u32,
+    input: Vec<UserInput>,
+    mut session: Option<String>,
+    cancel: CancellationToken,
+) -> Option<String> {
+    let started = now_ms();
+    let model = "opencode".to_owned();
+    let summary = |status, completed_at_ms| TurnSummary {
+        id: turn_id, ordinal, status, started_at_ms: started, completed_at_ms,
+        usage: TokenUsage::default(), model: model.clone(),
+    };
+    let emit = |bodies: Vec<EventBody>| {
+        let log = log.clone();
+        let thread = thread.clone();
+        async move { let _ = thread.emit_many(log, Some(turn_id), EventOrigin::Native, bodies, now_ms()).await; }
+    };
+    let text = input.iter().filter_map(|item| match item {
+        UserInput::Text { text } => Some(text.clone()),
+        UserInput::FileMention { path } => Some(format!("@{path}")),
+        UserInput::Image { .. } => None,
+    }).collect::<Vec<_>>().join("\n");
+    emit(vec![EventBody::TurnStarted { turn: summary(TurnStatus::InProgress, None) },
+        EventBody::ItemCompleted { item: ThreadItem::UserMessage { id: ItemId(format!("{turn_id}:user")), content: input, kind: UserMessageKind::Initial } }]).await;
+    if session.is_none() {
+        match remote.create_session().await {
+            Ok(created) => {
+                session = Some(created.clone());
+                emit(vec![EventBody::HarnessSession { harness: format!("remote_opencode:{}", connection_id), session: created }]).await;
+            }
+            Err(_) => {
+                emit(vec![EventBody::TurnCompleted { turn: summary(TurnStatus::Failed(TurnError::RunnerUnavailable), Some(now_ms())) }]).await;
+                return session;
+            }
+        }
+    }
+    let session_id = session.clone().unwrap_or_default();
+    let mut mapper = OpenCodeMapper::new(turn_id.to_string(), session_id.clone());
+    // Subscribe before prompting; the remote server can emit the first turn
+    // events as soon as prompt_async returns.
+    let stream = match remote.events().await {
+        Ok(stream) => stream,
+        Err(_) => {
+            emit(vec![EventBody::TurnCompleted { turn: summary(TurnStatus::Failed(TurnError::RunnerUnavailable), Some(now_ms())) }]).await;
+            return session;
+        }
+    };
+    tokio::pin!(stream);
+    if remote.prompt_async(&session_id, &text).await.is_err() {
+        emit(vec![EventBody::TurnCompleted { turn: summary(TurnStatus::Failed(TurnError::RunnerUnavailable), Some(now_ms())) }]).await;
+        return session;
+    }
+    let mut completed = false;
+    loop {
+        let event = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = remote.abort(&session_id).await;
+                emit(vec![EventBody::TurnCompleted { turn: summary(TurnStatus::Interrupted, Some(now_ms())) }]).await;
+                completed = true;
+                break;
+            }
+            event = stream.next() => event,
+        };
+        let Some(Ok(event)) = event else { break };
+        for normalized in mapper.map(&event) {
+            let mut body = normalized.body;
+            match body.get("type").and_then(Value::as_str) {
+                Some("approval_requested") => {
+                    let permission = body["permission_id"].as_str().unwrap_or_default().to_owned();
+                    let kind = body["kind"].as_str().unwrap_or_default();
+                    let params = &body["params"];
+                    let command = params["command"].as_str().unwrap_or_default().to_owned();
+                    let cwd = params["cwd"].as_str().unwrap_or_default().to_owned();
+                    let approval_kind = match kind {
+                        "patch" => ApprovalKind::Patch {
+                            changes: serde_json::from_value(body["changes"].clone()).unwrap_or_default(),
+                            grant_root: None,
+                        },
+                        "exec" => ApprovalKind::Exec {
+                            argv: vec![command], cwd: cwd.clone(), reason: params["description"].as_str().map(str::to_owned), proposed_prefix: None,
+                        },
+                        _ => ApprovalKind::McpTool {
+                            server: "opencode".into(),
+                            tool: params["permission"].as_str().unwrap_or("permission").to_owned(),
+                            args: params.clone(),
+                        },
+                    };
+                    let request = ApprovalRequest {
+                        id: RequestId::new(), thread_id: thread.id, turn_id, agent_path: None,
+                        kind: approval_kind,
+                        policy_version: 0, sandbox_profile: "remote_opencode".into(), cwd,
+                        created_at_ms: now_ms(), expires_at_ms: None,
+                    };
+                    emit(vec![EventBody::ApprovalRequested { request: request.clone() }]).await;
+                    let decision = tokio::select! {
+                        _ = cancel.cancelled() => ReviewDecision::Abort,
+                        result = thread.requests.request_approval(request.clone()) => result.unwrap_or(ReviewDecision::Abort),
+                    };
+                    let response = match &decision {
+                        ReviewDecision::Approved | ReviewDecision::ApprovedExecpolicyAmendment { .. } => "once",
+                        ReviewDecision::ApprovedForSession | ReviewDecision::NetworkPolicyAmendment { .. } => "always",
+                        ReviewDecision::Denied { .. } | ReviewDecision::TimedOut => "reject",
+                        ReviewDecision::Abort => {
+                            let _ = remote.abort(&session_id).await;
+                            emit(vec![EventBody::ApprovalResolved { request_id: request.id, decision }]).await;
+                            emit(vec![EventBody::TurnCompleted { turn: summary(TurnStatus::Interrupted, Some(now_ms())) }]).await;
+                            completed = true;
+                            break;
+                        }
+                    };
+                    let _ = remote.answer_permission(&session_id, &permission, response).await;
+                    emit(vec![EventBody::ApprovalResolved { request_id: request.id, decision }]).await;
+                }
+                Some("turn_completed") => {
+                    let turn = &mut body["turn"];
+                    turn["ordinal"] = json!(ordinal);
+                    turn["started_at_ms"] = json!(started);
+                    turn["completed_at_ms"] = json!(now_ms());
+                    turn["model"] = json!(model);
+                    if let Ok(EventBody::TurnCompleted { turn }) = serde_json::from_value(body) {
+                        emit(vec![EventBody::TurnCompleted { turn }]).await;
+                        completed = true;
+                    }
+                }
+                _ => if let Ok(body) = serde_json::from_value::<EventBody>(body) {
+                    if forwarded(&body) { emit(vec![body]).await; }
+                }
+            }
+        }
+        if completed { break; }
+    }
+    if !completed {
+        let status = if cancel.is_cancelled() { TurnStatus::Interrupted } else { TurnStatus::Failed(TurnError::RunnerUnavailable) };
+        emit(vec![EventBody::TurnCompleted { turn: summary(status, Some(now_ms())) }]).await;
     }
     session
 }
