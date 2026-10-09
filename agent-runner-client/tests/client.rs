@@ -360,6 +360,7 @@ async fn runner_with_claude(script: &str) -> (RunnerClient, tempfile::TempDir) {
             claude: path.to_string_lossy().into_owned(),
             codex: "codex-not-installed".into(),
             opencode: "opencode-not-installed".into(),
+            acp: "acp-not-installed".into(),
         },
         ..RunnerConfig::default()
     };
