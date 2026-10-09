@@ -122,7 +122,7 @@ fn seek_sequence_handles_long_and_empty_patterns_and_eof_fallback() {
         None
     );
     assert_eq!(seek_sequence(&lines, &[], 1, false), Some(1));
-    assert_eq!(seek_sequence(&lines, &["a".into()], 0, true), Some(0));
+    assert_eq!(seek_sequence(&lines, &["a".into()], 0, true), None);
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn update_move_then_update_destination_uses_overlay() {
 
 #[test]
 fn grammar_and_error_cases() {
-    assert!(parse_patch("*** Begin Patch\n*** End Patch\n").is_err());
+    assert!(parse_patch("*** Begin Patch\n*** End Patch\n").is_ok());
     let p=parse_patch("*** Begin Patch\n*** Add File: a\n+x\n*** Delete File: b\n*** Update File: c\n*** Move to: d\n@@ fn foo\n-old\n+new\n*** End of File\n*** End Patch").unwrap();
     assert_eq!(p.len(), 3);
     match &p[2] {
@@ -283,7 +283,7 @@ fn seek_sequence_uses_all_normalization_passes() {
     );
     assert_eq!(
         seek_sequence(&["x".into(), "y".into()], &["x".into()], 0, true),
-        Some(0)
+        None
     );
 }
 

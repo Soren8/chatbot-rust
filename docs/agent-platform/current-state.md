@@ -95,6 +95,14 @@ later document closes.
 - JavaScript tests are Rust tests that run Node fixtures under
   `chatbot-server/tests/fixtures`.
 
+## Agent-platform implementation status
+
+- The `apply-patch` crate accepts Codex-style whitespace around patch boundary
+  markers and empty patches, strips valid heredoc wrappers without synthesizing
+  missing patch markers, and matches Codex `seek_sequence` exact, whitespace,
+  Unicode punctuation/space, and EOF-anchored lookup behavior. Parity fixtures
+  live in `apply-patch/tests/codex_parity.rs`.
+
 ## Gaps
 
 | # | Gap | Closed by |

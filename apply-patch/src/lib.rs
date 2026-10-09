@@ -78,6 +78,8 @@ pub enum Error {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Apply(#[from] ApplyError),
+    #[error("No files were modified.")]
+    NoFilesModified,
 }
 
 fn parse_lines(text: &str) -> Vec<&str> {
@@ -94,12 +96,12 @@ fn perr(line: usize, message: impl Into<String>) -> ParseError {
 
 pub fn parse_patch(text: &str) -> Result<Vec<Hunk>, ParseError> {
     let lines = parse_lines(text);
-    if lines.first() != Some(&"*** Begin Patch") {
+    if lines.first().map(|line| line.trim()) != Some("*** Begin Patch") {
         return Err(perr(1, "expected *** Begin Patch"));
     }
     let mut out = Vec::new();
     let mut i = 1;
-    while i < lines.len() && lines[i] != "*** End Patch" {
+    while i < lines.len() && lines[i].trim() != "*** End Patch" {
         let line = lines[i];
         if let Some(path) = line.strip_prefix("*** Add File: ") {
             i += 1;
@@ -195,9 +197,6 @@ pub fn parse_patch(text: &str) -> Result<Vec<Hunk>, ParseError> {
     if i >= lines.len() {
         return Err(perr(lines.len() + 1, "missing *** End Patch"));
     }
-    if out.is_empty() {
-        return Err(perr(2, "patch must contain at least one hunk"));
-    }
     if i + 1 < lines.len() {
         return Err(perr(i + 2, "unexpected content after *** End Patch"));
     }
@@ -205,17 +204,27 @@ pub fn parse_patch(text: &str) -> Result<Vec<Hunk>, ParseError> {
 }
 
 pub fn parse_patch_lenient(text: &str) -> Result<Vec<Hunk>, ParseError> {
-    let mut s = text.trim_end_matches('\n').to_owned();
-    if let Some(start) = s.find("apply_patch <<") {
-        let tail = &s[start..];
-        if let Some(nl) = tail.find('\n') {
-            let delimiter = tail[..nl]
-                .trim()
-                .strip_prefix("apply_patch <<")
-                .unwrap_or("")
-                .trim_matches('\'')
-                .trim_matches('"');
-            let body = &tail[nl + 1..];
+    let mut s = text.trim().to_owned();
+    let first_line_end = s.find('\n').unwrap_or(s.len());
+    let opener = s[..first_line_end].trim();
+    let marker = opener
+        .strip_prefix("apply_patch ")
+        .unwrap_or(opener)
+        .strip_prefix("<<");
+    if let (Some(marker), true) = (marker, first_line_end < s.len()) {
+        let marker = marker.trim();
+        let delimiter = if marker.len() >= 2
+            && ((marker.starts_with('\'') && marker.ends_with('\''))
+                || (marker.starts_with('"') && marker.ends_with('"')))
+        {
+            &marker[1..marker.len() - 1]
+        } else if !marker.starts_with('\'') && !marker.starts_with('"') {
+            marker
+        } else {
+            ""
+        };
+        if !delimiter.is_empty() {
+            let body = &s[first_line_end + 1..];
             let endmark = format!("\n{delimiter}");
             s = body
                 .strip_suffix(&endmark)
@@ -227,19 +236,16 @@ pub fn parse_patch_lenient(text: &str) -> Result<Vec<Hunk>, ParseError> {
     if !s.starts_with("*** Begin Patch") {
         return Err(perr(1, "expected *** Begin Patch"));
     }
-    if !s.lines().any(|l| l == "*** End Patch") {
-        s.push_str("\n*** End Patch");
-    }
     parse_patch(&s)
 }
 
 fn normalize(s: &str) -> String {
     s.chars()
         .map(|c| match c {
-            '‘' | '’' | '‚' | '‛' => '\'',
-            '“' | '”' | '„' | '‟' => '"',
-            '–' | '—' | '‒' | '−' => '-',
-            c if c.is_whitespace() => ' ',
+            '\u{2018}'..='\u{201b}' => '\'',
+            '\u{201c}'..='\u{201f}' => '"',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{00a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
             c => c,
         })
         .collect()
@@ -251,18 +257,20 @@ pub fn seek_sequence(
     eof: bool,
 ) -> Option<usize> {
     if pattern.is_empty() {
-        return Some(start.min(lines.len()));
+        return Some(start);
     }
     if pattern.len() > lines.len() || start > lines.len() {
         return None;
     }
     let max_start = lines.len() - pattern.len();
-    let mut candidates = Vec::new();
-    if eof {
-        candidates.push(max_start);
-    }
-    candidates.extend(start..=max_start);
-    candidates.dedup();
+    let candidates: Vec<usize> = if eof {
+        let anchored_start = start.max(max_start);
+        (anchored_start..=max_start).collect()
+    } else if start <= max_start {
+        (start..=max_start).collect()
+    } else {
+        Vec::new()
+    };
     for pass in 0..4 {
         for &i in &candidates {
             if pattern.iter().enumerate().all(|(j, p)| {
@@ -552,6 +560,9 @@ pub fn apply_changes(_root: &Path, changes: &[FileChange]) -> Result<(), ApplyEr
 }
 pub fn apply_patch(root: &Path, text: &str) -> Result<Vec<FileChange>, Error> {
     let h = parse_patch_lenient(text)?;
+    if h.is_empty() {
+        return Err(Error::NoFilesModified);
+    }
     let changes = compute_changes(root, &h)?;
     apply_changes(root, &changes)?;
     Ok(changes)
