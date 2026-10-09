@@ -146,8 +146,16 @@ pub(super) async fn native_backend(
     let collab = key.map(|key| super::subagents::CollabContext {
         hub: hub.clone(), owner: owner.to_owned(), parent: id, key: key.clone(), provider: provider.clone(), workspace: workspace.clone(),
     });
+    let search_backend = if chatbot_core::config::destination_is_eligible(privacy, PrivacyLevel::NonPrivate) {
+        services.generation_deps().brave_client().map(|client| {
+            Arc::new(crate::agent_search::BraveSearchBackend::new(client))
+                as Arc<dyn chatbot_agent::builtin::SearchBackend>
+        })
+    } else {
+        None
+    };
     Ok(TurnBackend::Native(
-        provider, workspace, Some(memories), collab,
+        provider, workspace, Some(memories), collab, search_backend,
     ))
 }
 
