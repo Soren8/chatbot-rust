@@ -279,8 +279,6 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    String approvalServerUrl() { return resolveServerUrl(); }
-
     // Selected native origin for every consumer: flavor resource through the
     // resolver plus a persisted user override owned by ServerUrlSettingStore.
     private String resolveServerUrl() {
@@ -291,6 +289,8 @@ public class MainActivity extends BridgeActivity {
             return ServerUrlSettingStore.flavorDefault(this);
         }
     }
+
+    String approvalServerUrl() { return resolveServerUrl(); }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
