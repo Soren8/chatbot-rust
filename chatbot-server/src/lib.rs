@@ -147,10 +147,13 @@ pub fn compose_services(
             )
             .map_err(|err| anyhow::anyhow!("Unable to open workspace storage: {err}"))?,
         )
-        .with_thread_hub(Arc::new(threads::hub::ThreadHub::new(Arc::new(
-            chatbot_core::agent_log::AgentLog::open(&app_config.host_data_dir)
-                .map_err(|err| anyhow::anyhow!("Unable to open agent thread storage: {err}"))?,
-        ))));
+        .with_thread_hub(Arc::new(threads::hub::ThreadHub::with_server_master_key(
+            Arc::new(
+                chatbot_core::agent_log::AgentLog::open(&app_config.host_data_dir)
+                    .map_err(|err| anyhow::anyhow!("Unable to open agent thread storage: {err}"))?,
+            ),
+            app_config.agent_thread_master_key.clone(),
+        )));
     if let (Some(app_id), Some(key_env)) = (
         app_config.github_app.app_id.clone(),
         app_config.github_app.private_key_env.as_deref(),

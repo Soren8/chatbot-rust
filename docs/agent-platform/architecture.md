@@ -280,7 +280,7 @@ must persist events. Three custody modes, chosen per thread:
 |---|---|---|
 | **Attended** | The data key is held in control-plane RAM only while at least one authenticated view of the thread is attached or for a grace window (default 10 minutes) after the last view detaches, capped by the existing 30-minute generation lifetime extended to a configurable run lifetime (default 4 hours). When the key expires mid-turn, the turn pauses at the next step boundary with status `awaiting_key`; events produced meanwhile are buffered sealed under an ephemeral run key (§5.4). | `private` threads |
 | **Run key** | A random per-thread run key encrypts the thread's event log. The run key is wrapped by the user's data key (stored) and, while a run is active, held in RAM. Unattended runs continue after the user leaves; on restart they wait for the user to unlock. | `standard` threads |
-| **Server-managed** | The run key is wrapped by a server master key, enabling restart-resilient unattended runs. Matches the not-yet-implemented "Recoverable" mode in `design-privacy.md`. Requires explicit opt-in per thread. | none |
+| **Server-managed** | The run key is wrapped by a server master key, enabling restart-resilient unattended runs. Requires an explicitly configured server master key and explicit opt-in per thread; without the key, creation is rejected. On restart, the server unwraps the run key and resumes pending continuations without user attachment. | none |
 
 ### 5.4 Ephemeral run key
 

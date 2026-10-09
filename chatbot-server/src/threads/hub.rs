@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 pub struct ThreadHub {
     log: Arc<AgentLog>,
+    server_master_key: Option<EncryptionKey>,
     loaded: Mutex<HashMap<ThreadId, Arc<LoadedThread>>>,
 }
 
@@ -29,8 +30,16 @@ pub struct LoadedThread {
 
 impl ThreadHub {
     pub fn new(log: Arc<AgentLog>) -> Self {
+        Self::with_server_master_key(log, None)
+    }
+
+    pub fn with_server_master_key(
+        log: Arc<AgentLog>,
+        server_master_key: Option<EncryptionKey>,
+    ) -> Self {
         Self {
             log,
+            server_master_key,
             loaded: Mutex::new(HashMap::new()),
         }
     }
@@ -56,7 +65,16 @@ impl ThreadHub {
         let log = self.log.clone();
         let owner_owned = owner.to_owned();
         let key = key.clone();
-        let run_key = tokio::task::spawn_blocking(move || log.unlock(&owner_owned, id, &key))
+        let index = self.log.get_thread(owner, id)?.ok_or(LogError::NotFound)?;
+        let master_key = self.server_master_key.clone();
+        let run_key = tokio::task::spawn_blocking(move || {
+            if index.custody == chatbot_core::agent_log::CustodyMode::ServerManaged {
+                let master_key = master_key.ok_or(LogError::Unsupported)?;
+                log.unlock_server_managed(&owner_owned, id, &master_key)
+            } else {
+                log.unlock(&owner_owned, id, &key)
+            }
+        })
             .await
             .map_err(|e| LogError::Storage(e.to_string()))??;
         let loaded = Arc::new(LoadedThread {
@@ -137,7 +155,13 @@ impl ThreadHub {
         turn.status = agent_thread::TurnStatus::Interrupted;
         turn.completed_at_ms = Some(now);
         let turn_id = turn.id;
-        let resume = custody == Some(chatbot_core::agent_log::CustodyMode::RunKey);
+        let resume = matches!(
+            custody,
+            Some(
+                chatbot_core::agent_log::CustodyMode::RunKey
+                    | chatbot_core::agent_log::CustodyMode::ServerManaged
+            )
+        );
         let mut events: Vec<EventBody> = approvals
             .into_iter()
             .map(|request_id| EventBody::ApprovalResolved {
@@ -222,6 +246,10 @@ impl ThreadHub {
 
     pub fn log(&self) -> Arc<AgentLog> {
         self.log.clone()
+    }
+
+    pub fn server_master_key(&self) -> Option<EncryptionKey> {
+        self.server_master_key.clone()
     }
 }
 

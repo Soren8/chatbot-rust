@@ -153,9 +153,14 @@ fn view(
     owner: &str,
     id: ThreadId,
     key: &EncryptionKey,
+    master_key: Option<&EncryptionKey>,
 ) -> Result<Value, LogError> {
     let index = log.get_thread(owner, id)?.ok_or(LogError::NotFound)?;
-    let run = log.unlock(owner, id, key)?;
+    let run = if index.custody == CustodyMode::ServerManaged {
+        log.unlock_server_managed(owner, id, master_key.ok_or(LogError::Unsupported)?)?
+    } else {
+        log.unlock(owner, id, key)?
+    };
     let records = log.read(owner, id, &run, 0, usize::MAX)?;
     let title = log.title(owner, id, &run)?;
     let mut settings = None;
@@ -186,8 +191,9 @@ async fn view_blocking(
     owner: String,
     id: ThreadId,
     key: EncryptionKey,
+    master_key: Option<EncryptionKey>,
 ) -> Result<Value, HttpError> {
-    tokio::task::spawn_blocking(move || view(&log, &owner, id, &key))
+    tokio::task::spawn_blocking(move || view(&log, &owner, id, &key, master_key.as_ref()))
         .await
         .map_err(|_| {
             api_error(
@@ -220,13 +226,13 @@ pub(super) async fn thread_location(
 ) -> Result<(std::path::PathBuf, bool, bool), HttpError> {
     let log = hub.log();
     let path_owner = owner.to_owned();
+    let loaded = hub.load(owner, id, key).await.map_err(map_log)?;
+    let run_key = loaded.run_key.clone();
     let event_owner = path_owner.clone();
-    let key = key.clone();
     let (workspace_id, repository) = tokio::task::spawn_blocking(move || {
-        let run = log.unlock(&event_owner, id, &key)?;
         let mut workspace_id = None;
         let mut repository = None;
-        for record in log.read(&event_owner, id, &run, 0, usize::MAX)? {
+        for record in log.read(&event_owner, id, &run_key, 0, usize::MAX)? {
             let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
             match event.body {
                 EventBody::WorkspaceAttached { workspace_id: next } => workspace_id = Some(next),
@@ -476,8 +482,9 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
     let key = verified.key().clone();
     let log = hub.log();
     let now = now_ms();
+    let master_key = hub.server_master_key();
     let (index, _run_key) = tokio::task::spawn_blocking(move || {
-        log.create_thread(
+        log.create_thread_with_master_key(
             NewThread {
                 owner: owner.clone(),
                 conversation_id: None,
@@ -488,6 +495,7 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
                 agent_path: None,
             },
             &key,
+            master_key.as_ref(),
             now,
         )
     })
@@ -547,6 +555,7 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
         verified.username().to_owned(),
         id,
         verified.key().clone(),
+        hub.server_master_key(),
     )
     .await?;
     json_response(StatusCode::CREATED, result)
@@ -577,6 +586,7 @@ pub async fn list(request: Request<Body>) -> Result<Response<Body>, HttpError> {
                 verified.username().to_owned(),
                 index.id,
                 verified.key().clone(),
+                hub.server_master_key(),
             )
             .await?,
         );
@@ -590,11 +600,13 @@ pub async fn get(request: Request<Body>) -> Result<Response<Body>, HttpError> {
     let data = context(&services, request.headers(), cookie.as_deref())?;
     let verified = authorized(&services, &data)?;
     let id = parse_id(&request.uri())?;
+    let hub = hub(&services)?;
     let result = view_blocking(
-        hub(&services)?.log(),
+        hub.log(),
         verified.username().to_owned(),
         id,
         verified.key().clone(),
+        hub.server_master_key(),
     )
     .await?;
     json_response(StatusCode::OK, result)
@@ -681,6 +693,7 @@ pub async fn patch(request: Request<Body>) -> Result<Response<Body>, HttpError> 
         verified.username().to_owned(),
         id,
         verified.key().clone(),
+        hub.server_master_key(),
     )
     .await?;
     json_response(StatusCode::OK, result)
@@ -739,13 +752,12 @@ pub async fn events(request: Request<Body>) -> Result<Response<Body>, HttpError>
         .map_err(map_log)?;
     let mut receiver = loaded.events.subscribe();
     let owner = verified.username().to_owned();
-    let key = verified.key().clone();
     let log = hub.log();
     let (_index, run_key, replay) = tokio::task::spawn_blocking(move || {
         let index = log.get_thread(&owner, id)?.ok_or(LogError::NotFound)?;
-        let run = log.unlock(&owner, id, &key)?;
-        let records = log.read(&owner, id, &run, after, usize::MAX)?;
-        Ok::<_, LogError>((index, run, records))
+        let run_key = loaded.run_key.clone();
+        let records = log.read(&owner, id, &run_key, after, usize::MAX)?;
+        Ok::<_, LogError>((index, run_key, records))
     })
     .await
     .map_err(|_| {
@@ -1427,8 +1439,11 @@ pub async fn fork(request: Request<Body>) -> Result<Response<Body>, HttpError> {
         agent_path: None,
     };
     let now = now_ms();
+    let master_key = hub.server_master_key();
     let (index, _run_key) =
-        tokio::task::spawn_blocking(move || log.create_thread(new_thread, &key, now))
+        tokio::task::spawn_blocking(move || {
+            log.create_thread_with_master_key(new_thread, &key, master_key.as_ref(), now)
+        })
             .await
             .map_err(|_| {
                 api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable")
@@ -1496,6 +1511,7 @@ pub async fn fork(request: Request<Body>) -> Result<Response<Body>, HttpError> {
         verified.username().to_owned(),
         fork_id,
         verified.key().clone(),
+        hub.server_master_key(),
     )
     .await?;
     json_response(StatusCode::CREATED, result)

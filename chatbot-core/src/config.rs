@@ -1,3 +1,4 @@
+use crate::enc_key::EncryptionKey;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -296,6 +297,7 @@ pub struct AppConfig {
     pub agent_runner: AgentRunnerConfig,
     pub github_app: GithubAppSettings,
     pub secret_key: String,
+    pub agent_thread_master_key: Option<EncryptionKey>,
     pub host_data_dir: PathBuf,
     pub log_level: String,
     pub tts_base_url: String,
@@ -534,6 +536,10 @@ fn load_app_config() -> AppConfig {
     }
 
     let secret_key = require_secret_key();
+    let agent_thread_master_key = env::var("AGENT_THREAD_MASTER_KEY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| EncryptionKey::from_header_value(&value));
     let host_data_dir =
         PathBuf::from(env::var("HOST_DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
     let log_level = env::var("LOG_LEVEL").unwrap_or_else(|_| "INFO".to_string());
@@ -675,6 +681,7 @@ fn load_app_config() -> AppConfig {
         agent_runner: raw_config.agent_runner.validate().unwrap_or_else(|e| panic!("{e}")),
         github_app: raw_config.github_app,
         secret_key,
+        agent_thread_master_key,
         host_data_dir,
         log_level,
         tts_base_url,

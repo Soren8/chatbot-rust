@@ -51,6 +51,10 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
+        Self::with_master_key(None)
+    }
+
+    fn with_master_key(master_key: Option<chatbot_core::enc_key::EncryptionKey>) -> Self {
         std::env::set_var("SECRET_KEY", "agent-thread-integration-test-secret");
         let config = format!(
             r#"
@@ -83,7 +87,7 @@ external_connections:
             accounts.clone(),
         );
         let log = Arc::new(AgentLog::open(workspace.path()).unwrap());
-        let hub = Arc::new(ThreadHub::new(log));
+        let hub = Arc::new(ThreadHub::with_server_master_key(log, master_key));
         let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
             identity.clone(),
             true,
@@ -629,6 +633,94 @@ async fn forbidden_users_and_invalid_keys_are_rejected() {
     bad_key.key = KEY_A.into();
     assert_eq!(setup.call(Some(&alice), Method::POST, "/threads", json!({"runtime":"native","privacy":"private","custody":"attended","settings":{"model":"m"}})).await.0, StatusCode::CREATED);
     assert_eq!(created["thread"]["id"].is_string(), true);
+}
+
+#[tokio::test]
+async fn server_managed_thread_create_and_get_with_master_key() {
+    let _guard = serial();
+    let master_key = chatbot_core::enc_key::EncryptionKey::from_header_value("server-master-key").unwrap();
+    let setup = Setup::with_master_key(Some(master_key));
+    let alice = setup.actor(ALICE, KEY_A);
+    let (status, created) = setup.call(Some(&alice), Method::POST, "/threads", json!({
+        "runtime":"native", "privacy":"private", "custody":"server_managed",
+        "title":"Server managed", "settings":{"model":"model-a"}
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["thread"]["custody"], "server_managed");
+    let (status, detail) = setup
+        .call(Some(&alice), Method::GET, &thread_path(&created), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["thread"]["custody"], "server_managed");
+    assert_eq!(detail["title"], "Server managed");
+}
+
+#[tokio::test]
+async fn server_managed_thread_create_without_master_key_is_rejected() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let (status, error) = setup.call(Some(&alice), Method::POST, "/threads", json!({
+        "runtime":"native", "privacy":"private", "custody":"server_managed",
+        "settings":{"model":"model-a"}
+    })).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    assert_eq!(error["error"], "thread_storage_unavailable");
+}
+
+#[tokio::test]
+async fn server_managed_restart_recovery_queues_continuation() {
+    use chatbot_core::{
+        agent_log::{CustodyMode, NewThread, RuntimeKind, TurnId},
+        agent_thread::{EventBody, EventOrigin, TurnStatus, TurnSummary},
+        config::PrivacyLevel,
+    };
+
+    let _guard = serial();
+    let master_key = chatbot_core::enc_key::EncryptionKey::from_header_value("server-master-recovery-key").unwrap();
+    let setup = Setup::with_master_key(Some(master_key.clone()));
+    let data_key = chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap();
+    let (index, _) = setup.hub.log().create_thread_with_master_key(
+        NewThread {
+            owner: ALICE.into(),
+            conversation_id: None,
+            runtime: RuntimeKind::Native,
+            privacy: PrivacyLevel::Private,
+            custody: CustodyMode::ServerManaged,
+        },
+        &data_key,
+        Some(&master_key),
+        1,
+    ).unwrap();
+    let turn_id = TurnId::new();
+    let loaded = setup.hub.load(ALICE, index.id, &data_key).await.unwrap();
+    loaded.emit(
+        setup.hub.log(),
+        Some(turn_id),
+        EventOrigin::Native,
+        EventBody::TurnStarted {
+            turn: TurnSummary {
+                id: turn_id,
+                ordinal: 0,
+                status: TurnStatus::InProgress,
+                started_at_ms: 2,
+                completed_at_ms: None,
+                usage: Default::default(),
+                model: "local".into(),
+            },
+        },
+        2,
+    ).await.unwrap();
+
+    let restarted = ThreadHub::with_server_master_key(setup.hub.log(), Some(master_key));
+    let recovered = restarted.load(ALICE, index.id, &data_key).await.unwrap();
+    assert!(recovered.take_resume_pending().await);
+    assert!(!recovered.take_resume_pending().await);
+    let events = restarted.log().read(ALICE, index.id, &recovered.run_key, 0, usize::MAX).unwrap();
+    let events: Vec<_> = events.iter().map(|record| chatbot_core::agent_thread::decode(index.id, record).unwrap()).collect();
+    assert!(events.iter().any(|event| matches!(&event.body,
+        EventBody::TurnCompleted { turn } if turn.id == turn_id && turn.status == TurnStatus::Interrupted
+    )));
 }
 
 async fn next_line<S>(stream: &mut S, pending: &mut Vec<u8>) -> String

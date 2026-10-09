@@ -50,6 +50,13 @@ pub(crate) fn epoch_key(owner: &str, id: super::ThreadId, epoch: u32) -> Vec<u8>
     key
 }
 
+pub(crate) fn server_epoch_key(owner: &str, id: super::ThreadId, epoch: u32) -> Vec<u8> {
+    let mut key = user_thread_key(owner, id);
+    key.push(u8::MAX);
+    key.extend_from_slice(&epoch.to_be_bytes());
+    key
+}
+
 pub(crate) fn event_key(id: super::ThreadId, seq: u64) -> [u8; 24] {
     let mut key = [0; 24];
     key[..16].copy_from_slice(id.as_bytes());

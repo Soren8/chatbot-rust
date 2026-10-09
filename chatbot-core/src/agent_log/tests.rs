@@ -494,12 +494,45 @@ fn reopen_persists_and_new_schema_is_rejected() {
 }
 
 #[test]
-fn server_managed_is_not_supported() {
+fn server_managed_reopens_without_data_key_after_run_key_is_dropped() {
+    let dir = tempdir().unwrap();
+    let master_key = EncryptionKey::from_header_value("server-master").unwrap();
+    let log = AgentLog::open(dir.path()).unwrap();
+    let mut new = new_thread("alice");
+    new.custody = CustodyMode::ServerManaged;
+    let (thread, run_key) = log
+        .create_thread_with_master_key(new, &data_key("user-data"), Some(&master_key), 1)
+        .unwrap();
+    log.append(
+        "alice",
+        thread.id,
+        &run_key,
+        &[NewRecord {
+            kind: 1,
+            plaintext: b"persisted server-managed event".to_vec(),
+        }],
+        Durability::Immediate,
+        2,
+    )
+    .unwrap();
+    drop(run_key);
+    drop(log);
+
+    let reopened = AgentLog::open(dir.path()).unwrap();
+    let unlocked = reopened
+        .unlock_server_managed("alice", thread.id, &master_key)
+        .unwrap();
+    let records = reopened.read("alice", thread.id, &unlocked, 0, 1).unwrap();
+    assert_eq!(records[0].plaintext, b"persisted server-managed event");
+}
+
+#[test]
+fn server_managed_is_rejected_without_master_key() {
     let (_dir, log) = log();
     let mut new = new_thread("alice");
     new.custody = CustodyMode::ServerManaged;
     assert_eq!(
-        log.create_thread(new, &data_key("k"), 1).unwrap_err(),
+        log.create_thread_with_master_key(new, &data_key("k"), None, 1).unwrap_err(),
         LogError::Unsupported
     );
 }

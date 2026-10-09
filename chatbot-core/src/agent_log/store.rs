@@ -221,8 +221,18 @@ impl AgentLog {
         data_key: &EncryptionKey,
         now_ms: u64,
     ) -> Result<(ThreadIndex, RunKey), LogError> {
+        self.create_thread_with_master_key(new, data_key, None, now_ms)
+    }
+
+    pub fn create_thread_with_master_key(
+        &self,
+        new: NewThread,
+        data_key: &EncryptionKey,
+        server_master_key: Option<&EncryptionKey>,
+        now_ms: u64,
+    ) -> Result<(ThreadIndex, RunKey), LogError> {
         validate_owner(&new.owner)?;
-        if new.custody == CustodyMode::ServerManaged {
+        if new.custody == CustodyMode::ServerManaged && server_master_key.is_none() {
             return Err(LogError::Unsupported);
         }
         let id = ThreadId::new();
@@ -250,13 +260,24 @@ impl AgentLog {
         };
         let idx = serde_json::to_vec(&index).map_err(|e| LogError::Storage(e.to_string()))?;
         let wrapped = keys::wrap(&index.owner, id, 0, &key, data_key)?;
+        let server_wrapped = server_master_key
+            .map(|master_key| keys::server_wrap(&index.owner, id, 0, &key, master_key))
+            .transpose()?;
         let tx = self.db.begin_write()?;
         tx.open_table(THREADS)?
             .insert(user_thread_key(&index.owner, id).as_slice(), idx.as_slice())?;
-        tx.open_table(THREAD_KEYS)?.insert(
+        let mut wrapped_keys = tx.open_table(THREAD_KEYS)?;
+        wrapped_keys.insert(
             epoch_key(&index.owner, id, 0).as_slice(),
             wrapped.as_slice(),
         )?;
+        if let Some(server_wrapped) = server_wrapped {
+            wrapped_keys.insert(
+                server_epoch_key(&index.owner, id, 0).as_slice(),
+                server_wrapped.as_slice(),
+            )?;
+        }
+        drop(wrapped_keys);
         tx.commit()?;
         Ok((index, key))
     }
@@ -275,6 +296,25 @@ impl AgentLog {
             .get(epoch_key(owner, thread, index.key_epoch).as_slice())?
             .ok_or(LogError::NotFound)?;
         keys::unwrap(owner, thread, index.key_epoch, value.value(), data_key)
+    }
+
+    pub fn unlock_server_managed(
+        &self,
+        owner: &str,
+        thread: ThreadId,
+        master_key: &EncryptionKey,
+    ) -> Result<RunKey, LogError> {
+        validate_owner(owner)?;
+        let index = self.get_thread(owner, thread)?.ok_or(LogError::NotFound)?;
+        if index.custody != CustodyMode::ServerManaged {
+            return Err(LogError::Unsupported);
+        }
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(THREAD_KEYS)?;
+        let value = table
+            .get(server_epoch_key(owner, thread, index.key_epoch).as_slice())?
+            .ok_or(LogError::NotFound)?;
+        keys::server_unwrap(owner, thread, index.key_epoch, value.value(), master_key)
     }
 
     pub fn get_thread(

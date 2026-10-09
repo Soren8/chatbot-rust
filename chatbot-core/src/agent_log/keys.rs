@@ -17,6 +17,7 @@ use super::LogError;
 
 const NONCE_LEN: usize = 12;
 const WRAP_INFO: &[u8] = b"agent-log/wrap/v1";
+const SERVER_WRAP_INFO: &[u8] = b"agent-log/server-wrap/v1";
 
 pub struct RunKey(pub(crate) Zeroizing<[u8; 32]>);
 
@@ -109,6 +110,53 @@ pub(crate) fn unwrap(
 ) -> Result<RunKey, LogError> {
     let key = aes_open(&kek(data_key)[..], &wrap_aad(owner, thread, epoch), wrapped)
         .map_err(|_| LogError::KeyRejected)?;
+    let bytes: [u8; 32] = key.try_into().map_err(|_| LogError::Corrupt)?;
+    Ok(RunKey(Zeroizing::new(bytes)))
+}
+
+fn server_kek(master_key: &EncryptionKey) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(None, master_key.as_bytes());
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(SERVER_WRAP_INFO, &mut out[..])
+        .expect("valid HKDF output size");
+    out
+}
+
+fn server_wrap_aad(owner: &str, thread: ThreadId, epoch: u32) -> Vec<u8> {
+    let mut aad = SERVER_WRAP_INFO.to_vec();
+    aad.extend_from_slice(&user_prefix(owner));
+    aad.extend_from_slice(thread.as_bytes());
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+pub(crate) fn server_wrap(
+    owner: &str,
+    thread: ThreadId,
+    epoch: u32,
+    run_key: &RunKey,
+    master_key: &EncryptionKey,
+) -> Result<Vec<u8>, LogError> {
+    aes_seal(
+        &server_kek(master_key)[..],
+        &server_wrap_aad(owner, thread, epoch),
+        &run_key.0[..],
+    )
+}
+
+pub(crate) fn server_unwrap(
+    owner: &str,
+    thread: ThreadId,
+    epoch: u32,
+    wrapped: &[u8],
+    master_key: &EncryptionKey,
+) -> Result<RunKey, LogError> {
+    let key = aes_open(
+        &server_kek(master_key)[..],
+        &server_wrap_aad(owner, thread, epoch),
+        wrapped,
+    )
+    .map_err(|_| LogError::KeyRejected)?;
     let bytes: [u8; 32] = key.try_into().map_err(|_| LogError::Corrupt)?;
     Ok(RunKey(Zeroizing::new(bytes)))
 }
