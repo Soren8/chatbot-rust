@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const sync = require(process.argv[2]);
 const chatPath = process.argv[3];
-assert(chatPath, 'usage: bun chat_thread_sync_test.js <thread-chat-sync.js> <chat.js>');
+assert(chatPath, 'usage: node chat_thread_sync_test.js <thread-chat-sync.js> <chat.js>');
 const source = fs.readFileSync(chatPath, 'utf8');
 
 // Keep the response discriminator independently testable and tied to the
