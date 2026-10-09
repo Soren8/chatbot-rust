@@ -40,6 +40,7 @@ pub mod identity;
 mod login;
 mod logout;
 mod memory;
+mod mcp;
 pub mod policy;
 mod preferences;
 mod providers;
@@ -506,6 +507,7 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
             "/workspaces/{id}",
             get(workspaces::get).delete(workspaces::delete),
         )
+        .route("/workspaces/{id}/mcp", post(mcp::handle))
         .route(
             "/threads",
             get(threads::list)

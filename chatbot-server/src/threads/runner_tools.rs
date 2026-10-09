@@ -781,6 +781,10 @@ impl ToolHandler for PolicyGate {
     }
 }
 
+pub fn direct_tool(workspace: RunnerWorkspace, name: &'static str) -> Arc<dyn ToolHandler> {
+    Arc::new(RunnerTool::new(workspace, name))
+}
+
 struct RunnerTool {
     workspace: RunnerWorkspace,
     name: &'static str,

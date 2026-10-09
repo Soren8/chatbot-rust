@@ -692,10 +692,16 @@ subject to privacy eligibility like any destination.
 - Elicitation requests from a server become `McpElicitation` approval requests
   rendered as forms.
 
-### 9.3 Exposing the agent as an MCP server
+### 9.3 Exposing workspace tools as an MCP server
 
-Out of scope for phase 1. The runner protocol already models tool calls, so a
-later phase can expose workspace tools to external MCP clients.
+`POST /workspaces/{id}/mcp` exposes a workspace-scoped Streamable HTTP MCP endpoint
+with JSON responses only (no SSE). It supports `initialize` using protocol
+version `2025-06-18`, `notifications/initialized`, `ping`, `tools/list`, and
+`tools/call`. The read-only tool catalog contains `read_file`, `list_dir`,
+`grep_files`, and `exec_command`; command execution always uses the runner's
+`read_only` sandbox. Exec-policy Prompt and Forbidden decisions return an MCP
+tool error rather than requesting approval. Workspace ownership is required,
+and inaccessible workspaces return 404.
 
 ## 10. Dynamic client tools
 
