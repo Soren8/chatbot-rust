@@ -28,7 +28,8 @@ later document closes.
   `brave_web_search` call, runs the search, injects up to 8,000 characters of
   results as a user message, and streams a follow-up. Tool-aware streaming falls
   back to a plain stream if it fails before any content was sent. xAI may use its
-  native `web_search`; privacy policy can forbid that fallback.
+  native `web_search`; privacy policy can forbid that fallback. `/chat` requests that
+  enable web search continue through the legacy chat path rather than the native-thread bridge.
 - There is no general tool registry, no tool-result message role in the prompt
   DTO, no multi-step sampling loop and no parallel tool calls.
 

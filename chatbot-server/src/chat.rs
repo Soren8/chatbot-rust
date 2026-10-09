@@ -166,7 +166,217 @@ pub async fn handle_chat(request: Request<Body>) -> Result<Response<Body>, HttpE
     if request.headers().get("X-Generation-Mode").is_some_and(|v| v == "durable") {
         return crate::generations::admit(request, "chat").await;
     }
-    handle_chat_legacy(request).await
+    let (parts, body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let Some(hub) = services.thread_hub().cloned() else {
+        return handle_chat_legacy(Request::from_parts(parts, body)).await;
+    };
+    let bytes = body::to_bytes(body, 5 * 1024 * 1024)
+        .await
+        .map_err(|err| map_body_read_err(err, "chat::post"))?;
+    let payload: ChatRequest = serde_json::from_slice(&bytes)
+        .map_err(|err| map_json_parse_err(err, "chat::post"))?;
+    if payload.web_search.unwrap_or(false) {
+        return handle_chat_legacy(Request::from_parts(parts, Body::from(bytes))).await;
+    }
+    let cookie = crate::request_context::extract_cookie(&parts.headers);
+    let data = crate::request_context::DataRequestContext::resolve(
+        services.identity(), &parts.headers, cookie.as_deref(), "chat::post::session",
+    )?;
+    let Ok(_) = crate::threads::authorize_chat_agent(&services, &data) else {
+        return handle_chat_legacy(Request::from_parts(parts, Body::from(bytes))).await;
+    };
+    handle_chat_native_bridge(parts, payload, services, hub, data).await
+}
+
+async fn handle_chat_native_bridge(
+    parts: axum::http::request::Parts,
+    payload: ChatRequest,
+    services: AppServices,
+    hub: std::sync::Arc<crate::threads::hub::ThreadHub>,
+    data: crate::request_context::DataRequestContext,
+) -> Result<Response<Body>, HttpError> {
+    use chatbot_core::{
+        agent_log::{CustodyMode, NewThread, RuntimeKind, ThreadId, ThreadStatus},
+        agent_thread::{EventBody, EventOrigin, HistoryRecord, ThreadItem, ThreadSettings, ThreadSummary, UserInput},
+        history::ThreadRef,
+    };
+    let identity = services.identity().clone();
+    let chat = services.chat().clone();
+    let generation = services.generation_deps();
+    let feedback = parts.extensions.get::<crate::generations::GenerationFeedback>().cloned();
+    let cookie = crate::request_context::extract_cookie(&parts.headers);
+    let csrf = crate::request_context::extract_csrf(&parts.headers);
+    if !identity.validate_csrf_token(cookie.as_deref(), csrf)
+        .map_err(|err| map_session_err(err, "chat::post::csrf"))? {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "Invalid or missing CSRF token"));
+    }
+    let data = crate::request_context::DataRequestContext::resolve(
+        &identity, &parts.headers, cookie.as_deref(), "chat::post::session",
+    )?;
+    let verified = crate::threads::authorize_chat_agent(&services, &data)?;
+    let session = verified.session().clone();
+    let encryption_key = Some(verified.key().clone());
+    let username = verified.username().to_owned();
+    let history = chat.history().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "history unavailable"))?;
+    let set_id = crate::set_privacy_coordinator::resolve_content_set(
+        &history, &username, payload.set_id.as_deref(), payload.set_name.as_deref(), verified.key(),
+    ).map_err(crate::set_privacy_coordinator::map_resolution_error)?;
+    let mut snapshot = history.load(&username, set_id, verified.key())
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "set_not_found"))?;
+    let privacy = history.privacy_level(&username, set_id, verified.key())
+        .map_err(crate::set_privacy_coordinator::map_resolution_error)?;
+    let privacy_permit = services.set_privacy().content(&username, set_id).await;
+    let provider_config = generation.get_provider_config(payload.model_name.as_deref())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "requested model not found"))?;
+    let model = payload.model_name.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| provider_config.provider_name.clone());
+    let request_data = ChatRequestData {
+        message: &payload.message, system_prompt: payload.system_prompt.as_deref(),
+        set_name: payload.set_name.as_deref(), set_id: payload.set_id.as_deref(),
+        model_name: Some(&model), encrypted: payload.encrypted.unwrap_or(false),
+        send_thoughts: payload.send_thoughts.unwrap_or(generation.thoughts_defaults().1),
+    };
+    let prepare = chat.chat_prepare_leased_with_expected_version(
+        &session, &request_data, &provider_config, encryption_key.as_ref(),
+        feedback.as_ref().map(|f| f.expected_version),
+    );
+    if let Some(err) = prepare.error {
+        return map_prepare_error(err, &chat, &session, payload.set_name.as_deref(), &payload.message, encryption_key.as_ref());
+    }
+    let mut context = prepare.context.ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "missing chat context"))?;
+    if let Some(feedback) = &feedback { feedback.capture_prevalidated(context.prepare_capture.as_ref())?; }
+    let lease = prepare.lease.ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "missing generation lease"))?;
+    let snapshot = history.load(&username, set_id, verified.key())
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "set_not_found"))?;
+    let (thread_id, loaded, is_new) = if let Some(reference) = snapshot.thread_refs.last() {
+        let id = ThreadId::from_uuid(reference.thread_id);
+        let loaded = hub.load(&username, id, verified.key()).await.map_err(crate::threads::map_log)?;
+        (id, loaded, false)
+    } else {
+        let log = hub.log();
+        let owner = username.clone();
+        let key = verified.key().clone();
+        let master_key = hub.server_master_key();
+        let new_thread = NewThread {
+            owner: owner.clone(), conversation_id: Some(set_id.as_uuid()), runtime: RuntimeKind::Native,
+            privacy, custody: CustodyMode::Attended, parent_thread_id: None, agent_path: None,
+        };
+        let (index, _) = tokio::task::spawn_blocking(move || log.create_thread_with_master_key(new_thread, &key, master_key.as_ref(), crate::threads::routes::now_ms()))
+            .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable"))?
+            .map_err(crate::threads::map_log)?;
+        let id = index.id;
+        let loaded = hub.load(&username, id, verified.key()).await.map_err(crate::threads::map_log)?;
+        let settings = ThreadSettings { model: model.clone(), reasoning_effort: None, collaboration_mode: None, permission_profile: None, model_profile: None };
+        loaded.emit(hub.log(), None, EventOrigin::Control, EventBody::ThreadStarted { thread: ThreadSummary {
+            id, runtime: RuntimeKind::Native, privacy: format!("{:?}", privacy).to_lowercase(), custody: CustodyMode::Attended,
+            parent_thread_id: None, agent_path: None, settings, status: ThreadStatus::Idle,
+            created_at_ms: index.created_at_ms, updated_at_ms: index.updated_at_ms,
+        }}, crate::threads::routes::now_ms()).await.map_err(crate::threads::map_log)?;
+        let thread_ref = ThreadRef {
+            thread_id: *id.as_uuid(), after_pair_index: snapshot.history.len(),
+        };
+        let version = history.append_thread_ref(&username, set_id, snapshot.version, thread_ref.clone(), verified.key())
+            .map_err(|_| api_error(StatusCode::CONFLICT, "set_version_conflict"))?;
+        if let Some(capture) = context.prepare_capture.as_mut() {
+            capture.version = version;
+            capture.thread_refs = snapshot.thread_refs.clone();
+            capture.thread_refs.push(thread_ref);
+        }
+        (id, loaded, true)
+    };
+    let mut subscriber_a = loaded.events.subscribe();
+    let mut subscriber_b = loaded.events.subscribe();
+    if is_new {
+        let message = |role, content: String| chatbot_agent::model::ResponseItem::Message {
+            id: None,
+            role,
+            content: vec![chatbot_agent::model::ContentItem::InputText(content)],
+            phase: None,
+        };
+        let mut seed = vec![message(chatbot_agent::model::Role::System, context.system_prompt.clone())];
+        seed.extend(snapshot.history.iter().flat_map(|(user, assistant)| [
+            message(chatbot_agent::model::Role::User, user.clone()),
+            message(chatbot_agent::model::Role::Assistant, assistant.clone()),
+        ]));
+        loaded.emit(hub.log(), None, EventOrigin::Control, EventBody::HistoryAppend {
+            items: seed.into_iter().map(|item| HistoryRecord {
+                item: serde_json::to_value(item).expect("agent history item serializes"),
+                provider: None,
+            }).collect(),
+        }, crate::threads::routes::now_ms()).await.map_err(crate::threads::map_log)?;
+    }
+    let settings = ThreadSettings { model, reasoning_effort: None, collaboration_mode: None, permission_profile: None, model_profile: None };
+    let backend = crate::threads::turn_backend(&services, &hub, verified.username(), verified.key(), &loaded, thread_id, settings, privacy).await?;
+    let actor = loaded.actor(hub.log()).await.map_err(crate::threads::map_log)?;
+    let Some((turn_id, _queued)) = actor.start_or_queue(vec![UserInput::Text { text: payload.message.clone() }], backend, false).await else {
+        return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "thread_actor_unavailable"));
+    };
+    let set_name = context.set_name.clone();
+    let user_message = payload.message.clone();
+    let enc = encryption_key.clone();
+    let capture = context.prepare_capture.clone();
+    let feedback_for_finalize = feedback.clone();
+    let finalize_lease = lease;
+    let final_set_name = set_name.clone();
+    let final_user_message = user_message.clone();
+    let final_enc = enc.clone();
+    let final_capture = capture.clone();
+    tokio::spawn(async move {
+        let _privacy_permit = privacy_permit;
+        let mut collected = String::new();
+        loop {
+            match subscriber_a.recv().await {
+                Ok(event) if event.turn_id == Some(turn_id) => match &event.body {
+                    EventBody::AgentMessageDelta { delta, .. } => collected.push_str(delta),
+                    EventBody::ItemCompleted { item: ThreadItem::AgentMessage { text, .. } } => collected = text.clone(),
+                    EventBody::TurnCompleted { turn } if turn.id == turn_id => {
+                        match &turn.status {
+                            chatbot_core::agent_thread::TurnStatus::Completed => {
+                                let outcome = finalize_lease.complete_chat_outcome(&final_set_name, &final_user_message, &collected, final_enc.as_ref(), final_capture);
+                                if let Some(feedback) = &feedback_for_finalize { feedback.finalized(&outcome); }
+                            }
+                            _ => finalize_lease.release_without_persist(),
+                        }
+                        break;
+                    }
+                    _ => {}
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                _ => {}
+            }
+        }
+    });
+    let stream = stream! {
+        loop {
+            match subscriber_b.recv().await {
+                Ok(event) if event.turn_id == Some(turn_id) => match &event.body {
+                    EventBody::AgentMessageDelta { delta, .. } => yield Ok::<Bytes, Infallible>(Bytes::from(delta.clone())),
+                    EventBody::TurnCompleted { turn } if turn.id == turn_id => {
+                        if let chatbot_core::agent_thread::TurnStatus::Failed(_) = &turn.status {
+                            let err = anyhow::anyhow!("native agent turn failed");
+                            let (visible, detail) = crate::chat_utils::provider_error_parts(&err);
+                            yield Ok(Bytes::from(format!(
+                                "\n[Error] {visible}\n{open}{detail}{close}\n",
+                                open = crate::chat_utils::PROVIDER_ERROR_DETAIL_OPEN,
+                                close = crate::chat_utils::PROVIDER_ERROR_DETAIL_CLOSE,
+                            )));
+                        }
+                        break;
+                    },
+                    _ => {}
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                _ => {}
+            }
+        }
+    };
+    Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("X-Accel-Buffering", "no").header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Thread-Id", thread_id.to_string()).header("X-Turn-Id", turn_id.to_string())
+        .body(Body::from_stream(stream)).map_err(|err| map_response_build_err(err, "chat::post::response"))
 }
 
 pub(crate) async fn handle_chat_legacy(request: Request<Body>) -> Result<Response<Body>, HttpError> {

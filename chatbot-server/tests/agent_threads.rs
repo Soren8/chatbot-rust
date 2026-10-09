@@ -53,11 +53,17 @@ struct Setup {
 }
 
 fn test_generation_deps() -> chatbot_server::generation_deps::GenerationDeps {
+    test_generation_deps_with_privacy(chatbot_core::config::PrivacyLevel::NonPrivate)
+}
+
+fn test_generation_deps_with_privacy(
+    privacy: chatbot_core::config::PrivacyLevel,
+) -> chatbot_server::generation_deps::GenerationDeps {
     let mut provider = chatbot_core::config::app_config()
         .provider("default")
         .unwrap()
         .clone();
-    provider.privacy_level = chatbot_core::config::PrivacyLevel::NonPrivate;
+    provider.privacy_level = privacy;
     let mut private_provider = provider.clone();
     private_provider.privacy_level = chatbot_core::config::PrivacyLevel::Private;
     let providers = [
@@ -78,10 +84,35 @@ fn test_generation_deps() -> chatbot_server::generation_deps::GenerationDeps {
 
 impl Setup {
     fn new() -> Self {
-        Self::with_master_key(None)
+        Self::with_master_key_and_provider(None, "https://api.openai.com/v1", "non_private")
     }
 
     fn with_master_key(master_key: Option<chatbot_core::enc_key::EncryptionKey>) -> Self {
+        Self::with_master_key_and_provider(master_key, "https://api.openai.com/v1", "non_private")
+    }
+
+    fn with_master_key_and_provider(
+        master_key: Option<chatbot_core::enc_key::EncryptionKey>,
+        base_url: &str,
+        provider_privacy: &str,
+    ) -> Self {
+        Self::with_master_key_and_provider_and_hub(master_key, base_url, provider_privacy, true)
+    }
+
+    fn with_master_key_and_provider_without_thread_hub(
+        master_key: Option<chatbot_core::enc_key::EncryptionKey>,
+        base_url: &str,
+        provider_privacy: &str,
+    ) -> Self {
+        Self::with_master_key_and_provider_and_hub(master_key, base_url, provider_privacy, false)
+    }
+
+    fn with_master_key_and_provider_and_hub(
+        master_key: Option<chatbot_core::enc_key::EncryptionKey>,
+        base_url: &str,
+        provider_privacy: &str,
+        include_thread_hub: bool,
+    ) -> Self {
         std::env::set_var("SECRET_KEY", "agent-thread-integration-test-secret");
         let config = format!(
             r#"
@@ -89,9 +120,9 @@ llms:
   - provider_name: default
     type: openai
     model_name: gpt-test
-    base_url: https://api.openai.com/v1
+    privacy_level: {provider_privacy}
+    base_url: {base_url}
     api_key: "${{OPENAI_API_KEY}}"
-    privacy_level: private
 external_connections:
   enabled: true
   allowed_users: [{ALICE}, {BOB}]
@@ -117,15 +148,40 @@ external_connections:
         let log = Arc::new(AgentLog::open(workspace.path()).unwrap());
         let settings = AgentSettingsService::open(workspace.path(), accounts.clone()).unwrap();
         let hub = Arc::new(ThreadHub::with_server_master_key(log, master_key));
-        let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
+        let mut services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
             identity.clone(),
             true,
         ))
-        .with_generation_deps(test_generation_deps())
+        .with_generation_deps(test_generation_deps_with_privacy(if provider_privacy == "private" {
+            chatbot_core::config::PrivacyLevel::Private
+        } else {
+            chatbot_core::config::PrivacyLevel::NonPrivate
+        }))
         .with_chat_service(chat.clone())
-        .with_account_service(accounts.clone())
-        .with_agent_settings_service(settings)
-        .with_thread_hub(hub.clone());
+.with_account_service(accounts.clone())
+        .with_agent_settings_service(settings);
+        if include_thread_hub {
+            services = services.with_thread_hub(hub.clone());
+        }
+        let provider_privacy = if provider_privacy == "private" {
+            chatbot_core::config::PrivacyLevel::Private
+        } else {
+            chatbot_core::config::PrivacyLevel::NonPrivate
+        };
+        let provider = chatbot_core::config::ProviderConfig {
+            privacy_level: provider_privacy,
+            provider_name: "default".into(), provider_type: "openai".into(), tier: None,
+            model_name: "gpt-test".into(), context_size: None, base_url: base_url.into(), api_key: None,
+            allowed_providers: Vec::new(), request_timeout: Some(5.0), rate_limit_retries: Some(0),
+            rate_limit_max_wait_secs: None, test_chunks: None, search: false, xai_search: false,
+            xai_zdr: false, agent: Default::default(),
+        };
+        let services = services.with_config_source(chatbot_core::config_source::ConfigSource::new(
+            true, 3600, "You are helpful".into(), "http://127.0.0.1:1".into(),
+        ).with_destination_policy(chatbot_core::config_source::DestinationPolicy::from_providers(
+            &[provider], &chatbot_core::config::SearchProvidersConfig::default(),
+            chatbot_core::config::PrivacyLevel::Private, chatbot_core::config::PrivacyLevel::Private,
+        )));
         let app = build_router_with_services(resolve_static_root(), services);
         Self {
             _workspace: workspace,
@@ -318,6 +374,125 @@ async fn run_key_restart_resumes_automatically_when_events_attach() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("restart continuation should start without a new POST");
+}
+
+#[tokio::test]
+async fn chat_bridge_creates_native_thread_and_keeps_legacy_stream() {
+    use tokio::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _guard = serial();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                let header_end = loop {
+                    let Ok(count) = socket.read(&mut chunk).await else { return };
+                    if count == 0 { return; }
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break index + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers.lines()
+                    .find_map(|line| line.strip_prefix("content-length:").or_else(|| line.strip_prefix("Content-Length:")))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while request.len() < header_end + content_length {
+                    let Ok(count) = socket.read(&mut chunk).await else { return };
+                    if count == 0 { return; }
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                assert!(serde_json::from_slice::<Value>(&request[header_end..header_end + content_length]).is_ok());
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Bridge reply\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    std::env::set_var("OPENAI_API_KEY", "test");
+    let setup = Setup::with_master_key_and_provider(None, &format!("http://127.0.0.1:{port}/v1"), "private");
+    let alice = setup.actor(ALICE, KEY_A);
+    let set = setup.create_set(&alice, "Bridge set").await;
+    let response = setup.app.clone().oneshot(Request::builder()
+        .method(Method::POST).uri("/chat")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &alice.cookie)
+        .header("X-Enc-Key", &alice.key)
+        .header("X-CSRF-Token", &alice.csrf)
+        .body(Body::from(json!({"message":"hello","set_id":set["set_id"],"model_name":"default"}).to_string())).unwrap())
+        .await.unwrap();
+    let (response_parts, response_body) = response.into_parts();
+    let response_body = to_bytes(response_body, 1024 * 1024).await.unwrap();
+    assert_eq!(response_parts.status, StatusCode::OK, "{}", String::from_utf8_lossy(&response_body));
+    let response = axum::http::Response::from_parts(response_parts, Body::from(response_body));
+
+    let thread_id = response.headers().get("X-Thread-Id").expect("bridge thread header").to_str().unwrap().to_owned();
+    let turn_id = response.headers().get("X-Turn-Id").expect("bridge turn header").to_str().unwrap().to_owned();
+    drop(response.into_body());
+    assert!(!turn_id.is_empty());
+    let history = setup.chat.history().unwrap();
+    let key = chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap();
+    let set_id = chatbot_core::history::SetId::from_uuid(uuid::Uuid::parse_str(set["set_id"].as_str().unwrap()).unwrap());
+    let snapshot = timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = history.load(ALICE, set_id, &key).unwrap();
+            if snapshot.history.last().is_some_and(|pair| pair.1 == "Bridge reply") {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("bridge turn should persist after body drop");
+    assert_eq!(snapshot.history.last().unwrap().1, "Bridge reply");
+    assert_eq!(snapshot.thread_refs.len(), 1);
+    assert_eq!(snapshot.thread_refs[0].thread_id.to_string(), thread_id);
+
+    let second = setup.app.clone().oneshot(Request::builder()
+        .method(Method::POST).uri("/chat")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &alice.cookie)
+        .header("X-Enc-Key", &alice.key)
+        .header("X-CSRF-Token", &alice.csrf)
+        .body(Body::from(json!({"message":"hello again","set_id":set["set_id"],"model_name":"default"}).to_string())).unwrap())
+        .await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(second.headers().get("X-Thread-Id").unwrap().to_str().unwrap(), thread_id);
+    drop(second.into_body());
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = history.load(ALICE, set_id, &key).unwrap();
+            if snapshot.history.len() >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("second bridge turn should persist to the same set");
+
+    let legacy_setup = Setup::with_master_key_and_provider_without_thread_hub(
+        None, &format!("http://127.0.0.1:{port}/v1"), "private",
+    );
+    let carol = legacy_setup.actor(ALICE, KEY_A);
+    let carol_set = legacy_setup.create_set(&carol, "Legacy set").await;
+    let legacy = legacy_setup.app.clone().oneshot(Request::builder()
+        .method(Method::POST).uri("/chat")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &carol.cookie)
+        .header("X-Enc-Key", &carol.key)
+        .header("X-CSRF-Token", &carol.csrf)
+        .body(Body::from(json!({"message":"legacy hello","set_id":carol_set["set_id"],"model_name":"default"}).to_string())).unwrap())
+        .await.unwrap();
+    assert_eq!(legacy.status(), StatusCode::OK, "{:?}", legacy.headers());
+    assert!(legacy.headers().get("X-Thread-Id").is_none());
+    let mut legacy_body = to_bytes(legacy.into_body(), 1024 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&legacy_body).contains("Bridge reply"));
+
 }
 
 #[tokio::test]

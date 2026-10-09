@@ -8,12 +8,15 @@ pub mod repositories;
 pub mod requests;
 pub mod review;
 pub mod runner_tools;
-mod routes;
+pub(crate) mod routes;
 pub mod sink;
 pub mod snapshots;
 pub mod subagents;
 pub mod terminals;
 
+pub(crate) use routes::{
+    authorize_chat_agent, map_log, turn_backend,
+};
 pub use routes::{
     compact_thread, create, decide_approval, delete, events, get, interrupt_turn, list, patch, pending_requests,
     answer_user_input, review, start_turn, steer_turn, undo_turn, fork,

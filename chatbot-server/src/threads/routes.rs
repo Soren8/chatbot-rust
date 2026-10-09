@@ -99,7 +99,7 @@ pub(super) async fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T,
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"))
 }
 
-pub(super) fn map_log(err: LogError) -> HttpError {
+pub(crate) fn map_log(err: LogError) -> HttpError {
     match err {
         LogError::NotFound => api_error(StatusCode::NOT_FOUND, "thread_not_found"),
         LogError::KeyRejected => api_error(StatusCode::UNAUTHORIZED, "Invalid encryption key."),
@@ -108,13 +108,9 @@ pub(super) fn map_log(err: LogError) -> HttpError {
             json!({"error":"thread_version_conflict","current_version":current}),
         ),
         LogError::InvalidInput => api_error(StatusCode::BAD_REQUEST, "invalid_thread_input"),
-        LogError::Storage(_)
-        | LogError::Corrupt
-        | LogError::Unsupported
-        | LogError::UnsupportedSchema => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "thread_storage_unavailable",
-        ),
+        LogError::Storage(_) | LogError::Corrupt | LogError::Unsupported | LogError::UnsupportedSchema => {
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable")
+        },
     }
 }
 
@@ -247,7 +243,7 @@ pub(super) async fn thread_location(
         Ok::<_, LogError>((workspace_id, repository))
     })
     .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "thread_storage_unavailable"))?
+    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("thread_storage_unavailable: {err}")))?
     .map_err(map_log)?;
     let trusted = repository.as_ref().is_none_or(|repository| repository.trusted);
     Ok((
@@ -951,7 +947,7 @@ fn parse_request_id(uri: &Uri) -> Result<chatbot_core::agent_log::RequestId, Htt
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_request_id"))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -970,7 +966,7 @@ async fn resume_backend(
     turn_backend(services, hub, owner, key, loaded, id, settings, privacy).await
 }
 
-async fn turn_backend(
+pub(crate) async fn turn_backend(
     services: &AppServices,
     hub: &Arc<super::hub::ThreadHub>,
     owner: &str,
@@ -1304,6 +1300,12 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     )
 }
 
+pub(crate) fn authorize_chat_agent<'a>(
+    services: &AppServices,
+    data: &'a DataRequestContext,
+) -> Result<VerifiedDataContext<'a>, HttpError> {
+    authorized(services, data)
+}
 
 #[derive(Deserialize)]
 struct ReviewInput {
