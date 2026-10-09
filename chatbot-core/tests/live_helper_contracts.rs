@@ -308,6 +308,7 @@ fn history_fernet_payload_json_survives_fernet_seal() {
         memory: "remember this".to_string(),
         system_prompt: "be helpful".to_string(),
         history: vec![("hi".to_string(), "hello".to_string())],
+        thread_refs: Vec::new(),
     };
 
     let json = serde_json::to_vec(&payload).unwrap();

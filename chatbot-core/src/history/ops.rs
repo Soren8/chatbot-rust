@@ -2,7 +2,7 @@
 //!
 //! All durable mutations should: load → pure op → CAS commit.
 
-use super::types::{HistoryPair, PairId, PrepareCapture, SetSnapshot};
+use super::types::{HistoryPair, PairId, PrepareCapture, SetSnapshot, ThreadRef};
 
 /// Maximum number of (user, assistant) pairs stored in one set.
 pub const MAX_HISTORY_PAIRS: usize = 2_000;
@@ -56,6 +56,18 @@ fn check_history_capacity(current_len: usize) -> Result<(), OpsError> {
         return Err(OpsError::HistoryTooLarge);
     }
     Ok(())
+}
+
+/// Append a native-thread reference to a snapshot (does not bump version).
+pub fn append_thread_ref(
+    snapshot: &SetSnapshot,
+    thread_ref: ThreadRef,
+) -> SetSnapshot {
+    let mut next = snapshot.clone();
+    if !next.thread_refs.iter().any(|existing| existing.thread_id == thread_ref.thread_id) {
+        next.thread_refs.push(thread_ref);
+    }
+    next
 }
 
 /// Append a chat pair to a snapshot (does not bump version — store does that on commit).
@@ -327,6 +339,7 @@ fn snapshot_from_capture(
         system_prompt: capture.system_prompt.clone(),
         history,
         pair_ids,
+        thread_refs: capture.thread_refs.clone(),
         is_default: capture.is_default,
         privacy_level: capture.privacy_level,
     }

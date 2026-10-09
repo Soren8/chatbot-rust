@@ -507,6 +507,7 @@ mod tests {
             memory: "m".into(),
             system_prompt: "sys".into(),
             history: vec![("u".into(), "a".into())],
+            thread_refs: Vec::new(),
         };
         let blob = seal_payload_v1("alice", set_id, version, &payload, &key).unwrap();
         let opened = open_payload_v1("alice", set_id, version, &blob, &key).unwrap();
@@ -522,6 +523,7 @@ mod tests {
             memory: String::new(),
             system_prompt: String::new(),
             history: vec![],
+            thread_refs: Vec::new(),
         };
         let blob = seal_payload_v1("alice", set_id, SetVersion(2), &payload, &key).unwrap();
         assert!(open_payload_v1("bob", set_id, SetVersion(2), &blob, &key).is_err());
@@ -679,6 +681,7 @@ mod tests {
             memory: String::new(),
             system_prompt: String::new(),
             history: vec![],
+            thread_refs: Vec::new(),
         };
         let first = seal_payload_v1("alice", set_id, version, &payload, &key).unwrap();
         let second = seal_payload_v1("alice", set_id, version, &payload, &key).unwrap();
@@ -745,6 +748,7 @@ mod tests {
             memory: String::new(),
             system_prompt: String::new(),
             history: vec![],
+            thread_refs: Vec::new(),
         };
         let blob = seal_payload_v1("alice", set_id, version, &payload, &key).unwrap();
         let mut bad_nonce = blob.clone();

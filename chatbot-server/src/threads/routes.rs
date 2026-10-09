@@ -9,6 +9,7 @@ use chatbot_core::{
     agent_thread::{self, AmendScope, Answer, EventBody, EventOrigin, ReviewDecision, ThreadRepository, ThreadSettings, ThreadSummary},
     config::{destination_is_eligible, app_config, PrivacyLevel},
     enc_key::EncryptionKey,
+    history::{SetId, SetVersion, ThreadRef},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -36,6 +37,7 @@ struct CreateInput {
     title: Option<String>,
     workspace_id: Option<uuid::Uuid>,
     connection_id: Option<uuid::Uuid>,
+    conversation_id: Option<uuid::Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -489,6 +491,19 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
             return Err(api_error(StatusCode::FORBIDDEN, "privacy_denied"));
         }
     }
+    let conversation_id = input.conversation_id.map(SetId::from_uuid);
+    if let Some(set_id) = conversation_id {
+        services
+            .chat()
+            .history()
+            .and_then(|history| history.ensure_owned(verified.username(), set_id, verified.key()))
+            .map_err(|err| match err {
+                chatbot_core::history::HistoryError::Forbidden | chatbot_core::history::HistoryError::NotFound => {
+                    api_error(StatusCode::NOT_FOUND, "set_not_found")
+                }
+                _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "set_storage_unavailable"),
+            })?;
+    }
     let workspace_id = input.workspace_id;
     let connection_id = input.connection_id;
     let owner = verified.username().to_owned();
@@ -500,7 +515,7 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
         log.create_thread_with_master_key(
             NewThread {
                 owner: owner.clone(),
-                conversation_id: None,
+                conversation_id: conversation_id.map(|id| id.as_uuid()),
                 runtime: input.runtime,
                 privacy: input.privacy,
                 custody: input.custody,
@@ -521,6 +536,44 @@ pub async fn create(request: Request<Body>) -> Result<Response<Body>, HttpError>
     })?
     .map_err(map_log)?;
     let id = index.id;
+    if let Some(set_id) = conversation_id {
+        let history = services
+            .chat()
+            .history()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "set_storage_unavailable"))?;
+        let mut snapshot = history
+            .load(verified.username(), set_id, verified.key())
+            .map_err(|_| api_error(StatusCode::NOT_FOUND, "set_not_found"))?;
+        let mut result = Err(chatbot_core::history::HistoryError::Conflict {
+            current_version: snapshot.version,
+        });
+        for _ in 0..3 {
+            result = history.append_thread_ref(
+                verified.username(),
+                set_id,
+                snapshot.version,
+                ThreadRef {
+                    thread_id: *id.as_uuid(),
+                    after_pair_index: snapshot.history.len(),
+                },
+                verified.key(),
+            );
+            match &result {
+                Err(chatbot_core::history::HistoryError::Conflict { .. }) => {
+                    snapshot = history
+                        .load(verified.username(), set_id, verified.key())
+                        .map_err(|_| api_error(StatusCode::NOT_FOUND, "set_not_found"))?;
+                }
+                _ => break,
+            }
+        }
+        result.map_err(|err| match err {
+            chatbot_core::history::HistoryError::Conflict { .. } => {
+                api_error(StatusCode::CONFLICT, "set_version_conflict")
+            }
+            _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "set_storage_unavailable"),
+        })?;
+    }
     let loaded = hub
         .load(verified.username(), id, verified.key())
         .await

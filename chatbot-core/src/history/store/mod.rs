@@ -569,6 +569,7 @@ impl RedbHistoryStore {
             memory: String::new(),
             system_prompt: system_prompt.to_owned(),
             history: Vec::new(),
+            thread_refs: Vec::new(),
         };
         let now = now_millis();
         let blob = crypto::seal_blob(user_id, set_id, version, BlobFormat::AeadV1, &payload, key)?;
@@ -795,6 +796,7 @@ impl RedbHistoryStore {
                 memory: set.memory.clone(),
                 system_prompt: set.system_prompt.clone(),
                 history: set.history.clone(),
+                thread_refs: Vec::new(),
             };
             let blob = crypto::seal_blob(
                 user_id,
@@ -1585,6 +1587,7 @@ mod tests {
             memory: "remember the migration".into(),
             system_prompt: "sys".into(),
             history: vec![("hello from v2".into(), "hi back".into())],
+            thread_refs: Vec::new(),
         };
         let version = SetVersion(1);
         let blob =

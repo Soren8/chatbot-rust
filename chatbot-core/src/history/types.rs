@@ -189,6 +189,8 @@ pub struct SetSnapshot {
     /// Aligned with `history`. Empty on pre-chunk fixtures; format-2 loads fill it.
     #[serde(default)]
     pub pair_ids: Vec<PairId>,
+    #[serde(default)]
+    pub thread_refs: Vec<ThreadRef>,
     pub is_default: bool,
     #[serde(default = "PrivacyLevel::default_chat")]
     pub privacy_level: PrivacyLevel,
@@ -209,6 +211,7 @@ impl SetSnapshot {
             system_prompt: system_prompt.into(),
             history: Vec::new(),
             pair_ids: Vec::new(),
+            thread_refs: Vec::new(),
             is_default,
             privacy_level: PrivacyLevel::default_chat(),
         }
@@ -289,6 +292,7 @@ pub struct PrepareCapture {
     pub history: Vec<HistoryPair>,
     /// Copied from `SetSnapshot.pair_ids` (same length as `history` on format 2).
     pub pair_ids: Vec<PairId>,
+    pub thread_refs: Vec<ThreadRef>,
     pub memory: String,
     pub system_prompt: String,
     pub display_name: String,
@@ -307,6 +311,7 @@ impl PrepareCapture {
             version: snapshot.version,
             history: snapshot.history.clone(),
             pair_ids: snapshot.pair_ids.clone(),
+            thread_refs: snapshot.thread_refs.clone(),
             memory: snapshot.memory.clone(),
             system_prompt: snapshot.system_prompt.clone(),
             display_name: snapshot.display_name.clone(),
@@ -339,6 +344,16 @@ pub struct SetPayloadV1 {
     pub memory: String,
     pub system_prompt: String,
     pub history: Vec<HistoryPair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_refs: Vec<ThreadRef>,
+}
+
+/// A native thread anchored after a pair in the set's history timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRef {
+    pub thread_id: Uuid,
+    /// Number of legacy pairs preceding the thread; `history.len()` places it at the end.
+    pub after_pair_index: usize,
 }
 
 impl SetPayloadV1 {
@@ -348,6 +363,7 @@ impl SetPayloadV1 {
             memory: snapshot.memory.clone(),
             system_prompt: snapshot.system_prompt.clone(),
             history: snapshot.history.clone(),
+            thread_refs: snapshot.thread_refs.clone(),
         }
     }
 
@@ -360,6 +376,7 @@ impl SetPayloadV1 {
             system_prompt: self.system_prompt,
             history: self.history,
             pair_ids: Vec::new(),
+            thread_refs: self.thread_refs,
             is_default,
             privacy_level: PrivacyLevel::default_chat(),
         }
@@ -384,6 +401,8 @@ pub struct ManifestV1 {
     /// Set whose AAD sealed a header copied verbatim from another set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_sealed_in: Option<SetId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_refs: Vec<ThreadRef>,
 }
 
 impl ManifestV1 {
@@ -432,6 +451,7 @@ pub struct SetPage {
     pub is_default: bool,
     pub privacy_level: PrivacyLevel,
     pub history: Vec<HistoryPair>,
+    pub thread_refs: Vec<ThreadRef>,
     pub history_start: usize,
     pub history_total: usize,
     pub has_more: bool,
@@ -479,6 +499,14 @@ impl BlobFormat {
 #[cfg(test)]
 mod zeroize_tests {
     use super::*;
+
+    #[test]
+    fn legacy_set_payload_round_trips_without_thread_refs() {
+        let old = r#"{"display_name":"set","memory":"","system_prompt":"sys","history":[["u","a"]]}"#;
+        let decoded: SetPayloadV1 = serde_json::from_str(old).unwrap();
+        assert!(decoded.thread_refs.is_empty());
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), old);
+    }
 
     #[test]
     fn zeroize_snapshot_clears_plaintext_fields() {

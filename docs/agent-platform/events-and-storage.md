@@ -282,8 +282,12 @@ approval cache). Loading a thread = latest segment + replay of later events.
 
 Saved sets keep their existing format. A set gains an optional list of thread
 references `{thread_id, after_pair_index}` so agent threads appear inline in the
-conversation. Adding a reference is a normal CAS mutation on the set. Plain chat
-remains pairs until roadmap phase 3 moves chat onto threads.
+conversation. `after_pair_index` is the number of legacy pairs preceding the
+thread: 0 is before every pair, and `history.len()` is after the last pair at
+creation time. `POST /threads` accepts an optional `conversation_id`, which must
+name a set owned by the caller or returns `404 set_not_found`; the new thread is
+then referenced at the end of the set's current history. Adding a reference is a
+normal CAS mutation on the set. Plain chat remains pairs until roadmap phase 3 moves chat onto threads.
 
 ## 5. Replay and live streaming
 

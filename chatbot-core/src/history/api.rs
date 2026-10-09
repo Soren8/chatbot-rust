@@ -230,6 +230,25 @@ impl HistoryService {
         }
     }
 
+    pub fn append_thread_ref(
+        &self,
+        user: &str,
+        set_id: SetId,
+        expected: SetVersion,
+        thread_ref: super::types::ThreadRef,
+        key: &EncryptionKey,
+    ) -> Result<SetVersion, HistoryError> {
+        let user = normalise_user(user)?;
+        let snapshot = self.load_logical(&user, set_id, key)?;
+        if snapshot.version != expected {
+            return Err(HistoryError::Conflict {
+                current_version: snapshot.version,
+            });
+        }
+        let next = ops::append_thread_ref(&snapshot, thread_ref);
+        self.commit(&user, expected, next, key).map(|(version, _)| version)
+    }
+
     /// Load the normalized logical snapshot, preferring the process cache when
     /// durable meta version matches. The cache holds logical shapes only
     /// (format-2 image refs); materialization happens at the public `load`
@@ -595,6 +614,7 @@ impl HistoryService {
             system_prompt: self.default_system_prompt.clone(),
             history: Vec::new(),
             pair_ids: Vec::new(),
+            thread_refs: Vec::new(),
             is_default: summary.is_default,
             privacy_level: summary.privacy_level,
         };
@@ -725,6 +745,7 @@ impl HistoryService {
                         system_prompt: src.system_prompt.clone(),
                         history: src.history[..pair_count].to_vec(),
                         pair_ids: src.pair_ids[..pair_count].to_vec(),
+                        thread_refs: Vec::new(),
                         is_default: false,
                         privacy_level: summary.privacy_level,
                     }),
@@ -1282,6 +1303,55 @@ mod tests {
     fn key() -> EncryptionKey {
         EncryptionKey::from_header_value("dGVzdC1rZXktbWF0ZXJpYWwtMTIzNDU2Nzg5MDEyMzQ1Ng==")
             .unwrap()
+    }
+
+    #[test]
+    fn append_thread_ref_is_cas_versioned() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = HistoryService::open_ephemeral(dir.path().join("thread-refs.redb")).unwrap();
+        let key = key();
+        let created = svc.create_set("bob", "work", &key).unwrap();
+        let thread_ref = super::super::types::ThreadRef {
+            thread_id: uuid::Uuid::new_v4(),
+            after_pair_index: 0,
+        };
+
+        let version = svc
+            .append_thread_ref("bob", created.set_id, created.version, thread_ref.clone(), &key)
+            .unwrap();
+        assert_eq!(version, SetVersion(2));
+        assert_eq!(svc.load("bob", created.set_id, &key).unwrap().thread_refs, vec![thread_ref]);
+        assert!(matches!(
+            svc.append_thread_ref("bob", created.set_id, created.version, super::super::types::ThreadRef {
+                thread_id: uuid::Uuid::new_v4(),
+                after_pair_index: 0,
+            }, &key),
+            Err(HistoryError::Conflict { current_version: SetVersion(2) })
+        ));
+    }
+
+    #[test]
+    fn thread_ref_after_pair_survives_paged_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = HistoryService::open_ephemeral(dir.path().join("thread-ref-page.redb")).unwrap();
+        let key = key();
+        let created = svc.create_set("bob", "work", &key).unwrap();
+        let version = svc
+            .append_pair("bob", created.set_id, created.version, "hello", "hi", &key)
+            .unwrap();
+        let thread_ref = super::super::types::ThreadRef {
+            thread_id: uuid::Uuid::new_v4(),
+            after_pair_index: 1,
+        };
+        let loaded = svc.load("bob", created.set_id, &key).unwrap();
+        assert_eq!(loaded.version, version);
+        svc.append_thread_ref("bob", created.set_id, version, thread_ref.clone(), &key)
+            .unwrap();
+        let page = svc
+            .load_page("bob", created.set_id, &key, None, None, false)
+            .unwrap();
+        assert_eq!(page.history.len(), 1);
+        assert_eq!(page.thread_refs, vec![thread_ref]);
     }
 
     #[test]

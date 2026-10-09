@@ -531,6 +531,7 @@ pub async fn handle_load_set(
             "memory": loaded.memory,
             "system_prompt": loaded.system_prompt,
             "history": history_json,
+            "thread_refs": loaded.thread_refs,
             "history_start": loaded.history_start,
             "history_total": loaded.history_total,
             "has_more": loaded.has_more,

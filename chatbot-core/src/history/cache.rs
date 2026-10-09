@@ -329,6 +329,7 @@ mod tests {
             system_prompt: "p".into(),
             history: vec![("u".into(), "a".into())],
             pair_ids: Vec::new(),
+            thread_refs: Vec::new(),
             is_default: false,
             privacy_level: PrivacyLevel::Private,
         };
@@ -364,6 +365,7 @@ mod tests {
             system_prompt: String::new(),
             history: vec![("u".repeat(bytes / 2), "a".repeat(bytes / 2))],
             pair_ids: Vec::new(),
+            thread_refs: Vec::new(),
             is_default: false,
             privacy_level: PrivacyLevel::Private,
         })

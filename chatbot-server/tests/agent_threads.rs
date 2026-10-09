@@ -206,6 +206,15 @@ external_connections:
             .status()
     }
 
+    async fn create_set(&self, actor: &Actor, name: &str) -> Value {
+        let (status, result) = self
+            .call(Some(actor), Method::POST, "/create_set", json!({"set_name":name}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["status"], "success", "{result}");
+        result
+    }
+
     async fn create(&self, actor: &Actor, title: &str, model: &str) -> Value {
         let (status, result) = self
             .call(
@@ -309,6 +318,60 @@ async fn run_key_restart_resumes_automatically_when_events_attach() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("restart continuation should start without a new POST");
+}
+
+#[tokio::test]
+async fn create_thread_with_owned_conversation_references_it_in_the_set() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let history = setup.chat.history().unwrap();
+    let key = chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap();
+    let set = history.create_set(ALICE, "Thread conversation", &key).unwrap();
+    let version = history
+        .append_pair(ALICE, set.set_id, set.version, "hello", "hi", &key)
+        .unwrap();
+    let (status, created) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            "/threads",
+            json!({
+                "runtime":"native", "privacy":"private", "custody":"attended",
+                "settings":{"model":"m"}, "conversation_id":set.set_id.to_string()
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let thread_id = created["thread"]["id"].as_str().unwrap();
+    let loaded = history
+        .load_page(ALICE, set.set_id, &key, None, None, false)
+        .unwrap();
+    assert_eq!(loaded.history.len(), 1);
+    assert_eq!(version.get(), set.version.get() + 1);
+    assert_eq!(loaded.thread_refs.len(), 1);
+    assert_eq!(loaded.thread_refs[0].thread_id.to_string(), thread_id);
+    assert_eq!(loaded.thread_refs[0].after_pair_index, 1);
+}
+
+#[tokio::test]
+async fn create_thread_with_unknown_conversation_is_not_found() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let (status, error) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            "/threads",
+            json!({
+                "runtime":"native", "privacy":"private", "custody":"attended",
+                "settings":{"model":"m"}, "conversation_id":uuid::Uuid::new_v4()
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error["error"], "set_not_found");
 }
 
 #[tokio::test]

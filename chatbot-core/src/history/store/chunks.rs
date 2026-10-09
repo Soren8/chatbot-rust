@@ -163,6 +163,7 @@ impl RedbHistoryStore {
             system_prompt: header.system_prompt,
             history,
             pair_ids,
+            thread_refs: manifest.thread_refs.clone(),
             is_default: meta.is_default,
             privacy_level: self.load_policy(user_id, set_id, key)?,
         };
@@ -355,6 +356,7 @@ impl RedbHistoryStore {
                 is_default: snap.is_default,
                 privacy_level: snap.privacy_level,
                 history,
+                thread_refs: snap.thread_refs,
                 history_start: page.start,
                 history_total: page.total,
                 has_more: page.has_more,
@@ -392,6 +394,7 @@ impl RedbHistoryStore {
             is_default: logical.is_default,
             privacy_level: logical.privacy_level,
             history,
+            thread_refs: logical.thread_refs,
             history_start: page.start,
             history_total: manifest.pairs.len(),
             has_more: page.has_more,
@@ -715,6 +718,7 @@ impl RedbHistoryStore {
                 pairs: source_manifest.pairs[..pair_count].to_vec(),
                 sealed_in: Default::default(),
                 header_sealed_in: Some(source_manifest.header_sealed_in.unwrap_or(source_id)),
+                thread_refs: Vec::new(),
             };
             for entry in &manifest.pairs {
                 let pair_origin = source_manifest.sealed_in(source_id, entry.pair_id.as_uuid());
@@ -986,6 +990,7 @@ impl RedbHistoryStore {
             pairs: new_manifest_pairs,
             sealed_in,
             header_sealed_in: None,
+            thread_refs: snapshot.thread_refs.clone(),
         };
         let released: Vec<SharedRef> = {
             let kept = shared_refs(&manifest);
