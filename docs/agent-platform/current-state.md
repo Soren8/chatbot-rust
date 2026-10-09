@@ -72,6 +72,13 @@ later document closes.
   redirects, no proxy, a 2-slot semaphore, a per-user rate limit and a 10 s
   timeout. No prompts, sessions or files are ever sent. There is no execution.
 
+- Runner-side SSH clone, fetch and push accept an operation-scoped private key
+  and pinned `known_hosts` entry. The runner uses strict host-key checking and
+  `IdentitiesOnly`, stores the key only in a mode-0600 temporary file outside
+  the workspace, and removes operation files afterward. SSH remotes without a
+  matching pin fail closed; control-plane SSH connection configuration remains
+  unavailable.
+
 ## Frontend
 
 - Server-rendered Minijinja (`home.rs`, `static/templates/chat.html`) plus

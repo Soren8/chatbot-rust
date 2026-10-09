@@ -41,9 +41,9 @@ pub struct RestoreReport {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SshCredential<'a> {
-    pub(crate) private_key: &'a str,
-    pub(crate) known_hosts: &'a str,
+pub struct SshCredential<'a> {
+    pub private_key: &'a str,
+    pub known_hosts: &'a str,
 }
 
 struct SshTempDir(PathBuf);
@@ -59,34 +59,35 @@ struct SshConfig {
     _temp: SshTempDir,
 }
 
-fn ssh_url_host(url: &str) -> Option<String> {
-    let host = if let Some(rest) = url.strip_prefix("ssh://") {
+fn ssh_url_host_port(url: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = url.strip_prefix("ssh://") {
         let authority = rest.split(['/', '?', '#']).next()?;
         let authority = authority.rsplit('@').next()?;
-        if authority.starts_with('[') {
-            authority.split(']').next()?.trim_start_matches('[').to_owned()
-        } else {
-            authority.split(':').next()?.to_owned()
-        }
+        let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "22"));
+        (host, port.parse::<u16>().ok()?)
     } else {
         if url.contains("://") {
             return None;
         }
         let (authority, _) = url.split_once(':')?;
-        authority.rsplit('@').next()?.to_owned()
+        (authority.rsplit('@').next()?, 22)
     };
-    if host.is_empty()
+    if port == 0 || host.is_empty()
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn ssh_url_host(url: &str) -> Option<String> {
+    ssh_url_host_port(url).map(|(host, _)| host)
 }
 
 fn ssh_config(url: &str, private_key: &str, known_hosts: &str) -> Result<SshConfig, GitError> {
-    let host = ssh_url_host(url)
+    let (host, port) = ssh_url_host_port(url)
         .ok_or_else(|| GitError::InvalidOutput("invalid or unsupported SSH remote".into()))?;
     let pinned = known_hosts.lines().any(|line| {
         let mut fields = line.split_whitespace();
@@ -96,8 +97,12 @@ fn ssh_config(url: &str, private_key: &str, known_hosts: &str) -> Result<SshConf
         !key_type.is_empty()
             && !key.is_empty()
             && hosts.split(',').any(|entry| {
-                entry.eq_ignore_ascii_case(&host)
-                    || entry.eq_ignore_ascii_case(&format!("[{host}]:22"))
+                if port == 22 {
+                    entry.eq_ignore_ascii_case(&host)
+                        || entry.eq_ignore_ascii_case(&format!("[{host}]:22"))
+                } else {
+                    entry.eq_ignore_ascii_case(&format!("[{host}]:{port}"))
+                }
             })
     });
     if !pinned || private_key.trim().is_empty() {
@@ -598,7 +603,7 @@ pub async fn clone(
     clone_with_ssh(url, dest, branch, filter, token, None).await
 }
 
-pub(crate) async fn clone_with_ssh(
+pub async fn clone_with_ssh(
     url: &str,
     dest: &Path,
     branch: Option<&str>,
@@ -676,7 +681,7 @@ pub async fn fetch(repo: &Path, token: Option<&str>) -> Result<(), GitError> {
     fetch_with_ssh(repo, token, None).await
 }
 
-pub(crate) async fn fetch_with_ssh(
+pub async fn fetch_with_ssh(
     repo: &Path,
     token: Option<&str>,
     ssh: Option<SshCredential<'_>>,
@@ -698,7 +703,7 @@ pub async fn push(
     push_with_ssh(worktree, remote_branch, force, token, None).await
 }
 
-pub(crate) async fn push_with_ssh(
+pub async fn push_with_ssh(
     worktree: &Path,
     remote_branch: &str,
     force: bool,

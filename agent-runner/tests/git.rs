@@ -254,6 +254,76 @@ async fn worktree_add_creates_isolated_branches_from_remote_base() {
 }
 
 #[tokio::test]
+async fn ssh_clone_fetch_push_use_per_operation_credentials_and_pinned_host() {
+    use std::os::unix::fs::PermissionsExt;
+    use agent_runner::git::{clone_with_ssh, fetch_with_ssh, push_with_ssh, SshCredential};
+
+    let bare = tempfile::tempdir().unwrap();
+    let output = StdCommand::new("git").args(["init", "--bare", "-q"]).arg(bare.path()).output().unwrap();
+    assert!(output.status.success());
+    let source = init_repo();
+    fs::write(source.path().join("file.txt"), "base\n").unwrap();
+    commit_all(source.path(), "base");
+    git(source.path(), &["branch", "-M", "main"]);
+    git(source.path(), &["remote", "add", "origin", bare.path().to_str().unwrap()]);
+    git(source.path(), &["push", "-u", "origin", "main"]);
+
+    let bin = tempfile::tempdir().unwrap();
+    let ssh = bin.path().join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *git-receive-pack*) exec git-receive-pack '{}' ;; *) exec git-upload-pack '{}' ;; esac\n",
+            bare.path().display(),
+            bare.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let _path = format!("{}:{old_path}", bin.path().display());
+    let clone_root = tempfile::tempdir().unwrap();
+    let dest = clone_root.path().join("clone");
+    let credential = SshCredential {
+        private_key: "synthetic-key",
+        known_hosts: "example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePinnedKey",
+    };
+    let git_ssh = std::env::var_os("GIT_SSH_COMMAND");
+    std::env::set_var("PATH", &_path);
+    clone_with_ssh("git@example.test:owner/repo.git", &dest, Some("main"), "", None, Some(credential))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(dest.join("file.txt")).unwrap(), "base\n");
+    let worktree = dest.clone();
+    fs::write(worktree.join("file.txt"), "pushed\n").unwrap();
+    git(&worktree, &["config", "user.name", "Test User"]);
+    git(&worktree, &["config", "user.email", "test@example.com"]);
+    commit_all(&worktree, "pushed");
+    fetch_with_ssh(&worktree, None, Some(credential)).await.unwrap();
+    push_with_ssh(&worktree, "agent/ssh", false, None, Some(credential)).await.unwrap();
+    assert_eq!(git(bare.path(), &["rev-parse", "refs/heads/agent/ssh"]), git(&worktree, &["rev-parse", "HEAD"]));
+    if let Some(value) = git_ssh {
+        std::env::set_var("GIT_SSH_COMMAND", value);
+    } else {
+        std::env::remove_var("GIT_SSH_COMMAND");
+    }
+    std::env::set_var("PATH", old_path);
+}
+
+#[tokio::test]
+async fn ssh_host_mismatch_fails_before_git_creates_destination() {
+    use agent_runner::git::{clone_with_ssh, SshCredential};
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("clone");
+    let credential = SshCredential {
+        private_key: "synthetic-key",
+        known_hosts: "other.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePinnedKey",
+    };
+    assert!(clone_with_ssh("git@example.test:owner/repo.git", &dest, None, "", None, Some(credential)).await.is_err());
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
 async fn clone_fetch_and_push_work_with_local_bare_remote() {
     let bare = tempfile::tempdir().unwrap();
     let output = StdCommand::new("git")
