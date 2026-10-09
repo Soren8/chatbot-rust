@@ -408,8 +408,12 @@ Two modes:
   works on the remote host's files, not a workspace; such threads have no
   workspace binding and are `non_private`.
 
-The current health-check-only connection gains: session create/list, async
-prompt, abort, event subscription and permission answers.
+The control plane has a `RemoteOpenCode` client for session creation,
+async prompts, abort, permission answers, history retrieval, and SSE event
+subscription. Each request resolves and authorizes destination IPs through the
+egress validator, disables redirects and ambient proxies, pins the connection,
+and keeps the validated response connection alive while consuming the SSE
+stream.
 
 ### 5.2 API subset
 

@@ -16,6 +16,7 @@ use tracing::{error, info};
 mod agent_connections;
 mod agent_memories;
 mod agent_rules;
+pub mod opencode_remote;
 pub mod agent_search;
 mod background;
 mod github_connections;
