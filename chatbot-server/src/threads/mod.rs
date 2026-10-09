@@ -11,6 +11,7 @@ pub mod runner_tools;
 pub(crate) mod routes;
 pub mod sink;
 pub mod snapshots;
+pub mod startup;
 pub mod subagents;
 pub mod terminals;
 

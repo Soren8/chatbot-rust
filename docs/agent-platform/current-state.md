@@ -33,6 +33,10 @@ later document closes.
 - There is no general tool registry, no tool-result message role in the prompt
   DTO, no multi-step sampling loop and no parallel tool calls.
 
+### Agent threads
+
+- Startup scans durable thread indexes for running work. Server-managed Native turns are recovered as interrupted and continued using persisted settings; other running threads are marked interrupted and await a client key without automatic resumption.
+
 ### Durable generations
 
 - Opt-in with `X-Generation-Mode: durable`, `set_id`, `expected_version` and an

@@ -288,6 +288,19 @@ fn aead_binds_thread_and_sequence() {
 }
 
 #[test]
+fn list_owners_returns_distinct_thread_owners() {
+    let (_dir, log) = log();
+    log.create_thread(new_thread("alice"), &data_key("k"), 1)
+        .unwrap();
+    log.create_thread(new_thread("bob"), &data_key("k"), 1)
+        .unwrap();
+    log.create_thread(new_thread("alice"), &data_key("k"), 1)
+        .unwrap();
+
+    assert_eq!(log.list_owners().unwrap(), vec!["alice", "bob"]);
+}
+
+#[test]
 fn owner_scope_and_prefix() {
     let (_dir, log) = log();
     let (thread, _) = log

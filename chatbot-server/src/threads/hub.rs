@@ -10,6 +10,13 @@ use chatbot_core::{
 };
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 pub struct ThreadHub {
     log: Arc<AgentLog>,
     server_master_key: Option<EncryptionKey>,
@@ -118,6 +125,99 @@ impl ThreadHub {
             tracing::warn!(%error, thread = %id, "recovering an interrupted turn failed");
         }
         Ok(loaded)
+    }
+
+    /// Recovers interrupted threads and automatically continues eligible
+    /// ServerManaged Native threads.
+    pub async fn startup_scan(
+        self: &Arc<Self>,
+        services: &crate::services::AppServices,
+    ) -> Result<(), LogError> {
+        let owners = {
+            let log = self.log.clone();
+            tokio::task::spawn_blocking(move || log.list_owners())
+                .await
+                .map_err(|e| LogError::Storage(e.to_string()))??
+        };
+        for owner in owners {
+            let threads = {
+                let log = self.log.clone();
+                let owner = owner.clone();
+                tokio::task::spawn_blocking(move || log.list_threads(&owner))
+                    .await
+                    .map_err(|e| LogError::Storage(e.to_string()))??
+            };
+            for index in threads {
+                if index.status != chatbot_core::agent_log::ThreadStatus::Running {
+                    continue;
+                }
+                if index.custody != chatbot_core::agent_log::CustodyMode::ServerManaged {
+                    let log = self.log.clone();
+                    let owner = owner.clone();
+                    let id = index.id;
+                    tokio::task::spawn_blocking(move || {
+                        for mut turn in log.turns(&owner, id)? {
+                            if turn.status == "in_progress" {
+                                turn.status = "interrupted".into();
+                                log.put_turn(&owner, id, &turn)?;
+                            }
+                        }
+                        let current = log.get_thread(&owner, id)?.ok_or(LogError::NotFound)?;
+                        log.update_thread(&owner, id, current.version, now_ms(), |thread| {
+                            thread.status = chatbot_core::agent_log::ThreadStatus::AwaitingKey;
+                        })
+                    })
+                    .await
+                    .map_err(|error| LogError::Storage(error.to_string()))??;
+                    continue;
+                }
+                let Some(master_key) = self.server_master_key.clone() else {
+                    continue;
+                };
+                let loaded = self.load(&owner, index.id, &master_key).await?;
+                if index.runtime != chatbot_core::agent_log::RuntimeKind::Native {
+                    let log = self.log.clone();
+                    let owner = owner.clone();
+                    let id = index.id;
+                    tokio::task::spawn_blocking(move || {
+                        for mut turn in log.turns(&owner, id)? {
+                            if turn.status == "in_progress" {
+                                turn.status = "interrupted".into();
+                                log.put_turn(&owner, id, &turn)?;
+                            }
+                        }
+                        let current = log.get_thread(&owner, id)?.ok_or(LogError::NotFound)?;
+                        log.update_thread(&owner, id, current.version, now_ms(), |thread| {
+                            thread.status = chatbot_core::agent_log::ThreadStatus::AwaitingKey;
+                        })
+                    })
+                    .await
+                    .map_err(|error| LogError::Storage(error.to_string()))??;
+                    continue;
+                }
+                let (settings, privacy) = super::startup::settings_for(self, &loaded).await?;
+                let backend = match super::startup::native_backend(
+                    services,
+                    self,
+                    &owner,
+                    None,
+                    index.id,
+                    &loaded,
+                    &settings,
+                    privacy,
+                )
+                .await
+                {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        tracing::warn!(?error, thread = %index.id, "startup continuation backend unavailable");
+                        continue;
+                    }
+                };
+                super::startup::continue_turn(self, &loaded, backend).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Completes a turn that a previous process left open as `Interrupted`

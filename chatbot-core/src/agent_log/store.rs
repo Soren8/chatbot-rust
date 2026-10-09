@@ -338,6 +338,29 @@ impl AgentLog {
         Ok(Some(index))
     }
 
+    pub fn list_owners(&self) -> Result<Vec<String>, LogError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(THREADS)?;
+        let mut owners = std::collections::BTreeSet::new();
+        for item in table.iter()? {
+            let (key, value) = item?;
+            let key = key.value();
+            if key.len() < 18 {
+                continue;
+            }
+            let owner_len = u16::from_le_bytes([key[0], key[1]]) as usize;
+            if key.len() != 2 + owner_len + 16 {
+                continue;
+            }
+            let row: ThreadIndex =
+                serde_json::from_slice(value.value()).map_err(|_| LogError::Corrupt)?;
+            if row.owner.as_bytes() == &key[2..2 + owner_len] {
+                owners.insert(row.owner);
+            }
+        }
+        Ok(owners.into_iter().collect())
+    }
+
     pub fn list_threads(&self, owner: &str) -> Result<Vec<ThreadIndex>, LogError> {
         validate_owner(owner)?;
         let tx = self.db.begin_read()?;

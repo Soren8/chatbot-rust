@@ -72,6 +72,9 @@ pub async fn run() -> anyhow::Result<()> {
     // the background purge share this instance; tests use the same composition
     // with their own captured workspace config.
     let services = compose_services(&chatbot_core::config::app_config())?;
+    if let Some(hub) = services.thread_hub() {
+        hub.startup_scan(&services).await?;
+    }
     background::spawn_session_purge_task_with_services(services.clone());
 
     let app = build_router_with_services(static_root, services);
