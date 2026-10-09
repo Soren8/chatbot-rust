@@ -69,7 +69,9 @@ public class VoiceScreen extends Screen {
     private final CarVoicePolicy.TurnSlot<byte[]> turns = new CarVoicePolicy.TurnSlot<>();
 
     private volatile DurableVoiceProtocol generation;
+    private volatile DurableVoiceProtocol threadProtocol;
     private volatile String generationOrigin;
+    private volatile String activeThreadId;
     private volatile AudioTrack activeTrack;
     private volatile AudioRecord audioRecord;
     private AudioFocusCompat.Focus audioFocusRequest;
@@ -350,6 +352,22 @@ public class VoiceScreen extends Screen {
             mainHandler.post(this::invalidate);
 
             setStatus("Thinking…");
+            String threadResponse = runThreadMode(turnUrl, text);
+            if (threadResponse != null) {
+            if (!threadResponse.isEmpty()) {
+                setStatus("Speaking…");
+                ttsPlaying.set(true);
+                try { playTts(turnUrl, threadResponse); }
+                finally { ttsPlaying.set(false); }
+            }
+            if (threadProtocol != null && threadProtocol.hasPendingRequest()
+                    && !threadProtocol.isDeferredRequest()) {
+                setStatus("Approval needed");
+                return;
+            }
+            setStatus("Listening…");
+            return;
+            }
             String response = postChat(turnUrl, text);
             if (response == null || response.isEmpty()) {
                 setStatus("Listening…");
@@ -496,6 +514,119 @@ public class VoiceScreen extends Screen {
             activeSetVersion = selected.getLong("version");
         } catch (org.json.JSONException e) { throw new IOException("Invalid chat list", e); }
         finally { conn.disconnect(); }
+    }
+
+    private String threadTarget(String turnUrl) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(turnUrl + "/threads").openConnection();
+        applyIdentity(conn, turnUrl);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(20000);
+        try {
+            int code = conn.getResponseCode();
+            if (code != 200) return null;
+            org.json.JSONArray threads = new org.json.JSONArray(readAll(conn.getInputStream()));
+            String phrase = lastTranscription.trim().toLowerCase(Locale.ROOT);
+            org.json.JSONObject chosen = null;
+            for (int i = 0; i < threads.length(); i++) {
+                org.json.JSONObject candidate = threads.optJSONObject(i);
+                if (candidate == null) continue;
+                org.json.JSONObject thread = candidate.optJSONObject("thread");
+                if (thread == null) continue;
+                org.json.JSONObject settings = thread.optJSONObject("settings");
+                if (settings != null && "full-auto".equals(settings.optString("permission_profile"))) continue;
+                String title = candidate.optString("title", "").toLowerCase(Locale.ROOT);
+                if (!title.isEmpty() && phrase.contains(title)) { chosen = thread; break; }
+            }
+            if (chosen == null) return null;
+            String id = chosen.optString("id", "");
+            activeThreadId = id;
+            return id.isEmpty() ? null : id;
+        } catch (org.json.JSONException e) { throw new IOException("Invalid thread list", e); }
+        finally { conn.disconnect(); }
+    }
+
+    private void postApproval(String turnUrl, DurableVoiceProtocol cursor, String decision) throws IOException {
+        HttpURLConnection conn = admitJson(turnUrl, cursor.approvalPath(), decision, UUID.randomUUID().toString(), false);
+        try {
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) throw new IOException("Approval decision rejected");
+            cursor.clearPendingRequest();
+            cursor.beginTurn();
+        } finally { conn.disconnect(); }
+    }
+
+    private String runThreadMode(String turnUrl, String text) throws IOException {
+        DurableVoiceProtocol cursor = threadProtocol;
+        String id = activeThreadId;
+        boolean submittedApproval = false;
+        if (cursor == null || id == null) {
+            id = threadTarget(turnUrl);
+            if (id == null) return null;
+            cursor = DurableVoiceProtocol.forThread(id);
+            threadProtocol = cursor;
+        } else if (cursor.hasPendingRequest()) {
+            if (cursor.isDeferredRequest()) {
+                return "I'll leave that for the phone.";
+            }
+            CarVoicePolicy.ApprovalAnswer answer = CarVoicePolicy.parseApprovalAnswer(text);
+            if (answer == CarVoicePolicy.ApprovalAnswer.NONE) {
+                return "Please say approve, deny, or approve for session.";
+            }
+            String decision = CarVoicePolicy.approvalRequestBody(answer);
+            postApproval(turnUrl, cursor, decision);
+            submittedApproval = true;
+        }
+
+        if (!cursor.hasPendingRequest() && !submittedApproval) {
+            cursor.beginTurn();
+            String json = "{\"input\":[{\"type\":\"text\",\"text\":" + escapeJson(text) + "}],\"mode\":\"StartOrQueue\"}";
+            String key = UUID.randomUUID().toString();
+            HttpURLConnection conn = admitJson(turnUrl, "/threads/" + id + "/turns", json, key, false);
+            try {
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) return null;
+            } finally { conn.disconnect(); }
+        }
+
+        generationOrigin = turnUrl;
+        while (captureRunning.get() && !cursor.turnCompleted() && !cursor.hasPendingRequest()) {
+            HttpURLConnection stream = (HttpURLConnection) new URL(turnUrl + cursor.eventsPath()).openConnection();
+            applyIdentity(stream, turnUrl);
+            stream.setConnectTimeout(15000);
+            stream.setReadTimeout(25000);
+            try {
+                int code = stream.getResponseCode();
+                if (code < 200 || code >= 300) throw new IOException("Thread events unavailable");
+                try (InputStreamReader reader = new InputStreamReader(stream.getInputStream(), java.nio.charset.StandardCharsets.UTF_8)) {
+                    char[] chunk = new char[2048];
+                    int count;
+                    StringBuilder pending = new StringBuilder();
+                    while (!cursor.turnCompleted() && !cursor.hasPendingRequest() && (count = reader.read(chunk)) != -1) {
+                        pending.append(chunk, 0, count);
+                        int newline;
+                        while ((newline = pending.indexOf("\n")) >= 0) {
+                            String line = pending.substring(0, newline).trim();
+                            pending.delete(0, newline + 1);
+                            if (line.isEmpty()) continue;
+                            org.json.JSONObject event = new org.json.JSONObject(line);
+                            String spokenEvent = cursor.applyThreadEvent(event);
+                            if (spokenEvent != null && !spokenEvent.isEmpty()) {
+                                setStatus("Speaking…");
+                                ttsPlaying.set(true);
+                                try { playTts(turnUrl, spokenEvent); }
+                                finally { ttsPlaying.set(false); }
+                            }
+                        }
+                    }
+                } catch (org.json.JSONException e) { throw new IOException("Invalid thread event", e); }
+            } finally { stream.disconnect(); }
+            if (!cursor.turnCompleted() && captureRunning.get()) retryDelay(500);
+        }
+        if (cursor.turnCompleted()) {
+            threadProtocol = null;
+            activeThreadId = null;
+        }
+        return "";
     }
 
     private String postChat(String turnUrl, String text) throws IOException {

@@ -4,6 +4,31 @@ package com.chatbot.app.car;
 public final class CarVoicePolicy {
     private CarVoicePolicy() {}
 
+    public enum ApprovalAnswer { APPROVE, DENY, APPROVE_FOR_SESSION, NONE }
+
+    public static ApprovalAnswer parseApprovalAnswer(String text) {
+        if (text == null) return ApprovalAnswer.NONE;
+        switch (text.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "approve": return ApprovalAnswer.APPROVE;
+            case "deny": return ApprovalAnswer.DENY;
+            case "approve for session": return ApprovalAnswer.APPROVE_FOR_SESSION;
+            default: return ApprovalAnswer.NONE;
+        }
+    }
+
+    public static String approvalRequestBody(ApprovalAnswer answer) {
+        switch (answer) {
+            case APPROVE: return "{\"decision\":\"approved\"}";
+            case DENY: return "{\"decision\":{\"denied\":{}}}";
+            case APPROVE_FOR_SESSION: return "{\"decision\":\"approved_for_session\"}";
+            default: throw new IllegalArgumentException("Unsupported approval answer");
+        }
+    }
+
+    public static boolean canStartThreadWithProfile(String profile) {
+        return !"full-auto".equals(profile);
+    }
+
     /** Classifies AudioRecord.read results: errors end capture, empty reads back off. */
     public static final class CaptureReads {
         public static final int PROCESS = 0;
