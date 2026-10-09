@@ -683,6 +683,15 @@ when absent) or `full-auto` for native runner tools; any other value is
 applies patches without approval and denies commands the exec policy would
 prompt for. Network stays off in every profile until the egress proxy exists.
 
+`GET` and `PUT /agent/settings` read and replace the encrypted per-user
+settings. User settings can set the default permission profile, disabled tool
+names, and named model profiles (`model` and optional `effort`). A thread's
+`model_profile` resolves through those user profiles and an unknown name returns
+`400 unknown_model_profile`. User-disabled tools combine with trusted repository
+disabled tools. The user permission default applies only when neither the
+thread nor the turn sets a profile; trusted repository settings can still tighten
+that profile.
+
 ### 11.3 Trust
 
 A workspace repository is `Untrusted` until the user marks it trusted. Untrusted

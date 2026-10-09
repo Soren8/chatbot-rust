@@ -8,6 +8,7 @@ use axum::{
 use chatbot_core::{
     account_service::AccountService,
     agent_log::AgentLog,
+    agent_settings::AgentSettingsService,
     session::{ChatService, ChatSessionStore},
     session_identity::HttpSessionStore,
 };
@@ -87,6 +88,7 @@ external_connections:
             accounts.clone(),
         );
         let log = Arc::new(AgentLog::open(workspace.path()).unwrap());
+        let settings = AgentSettingsService::open(workspace.path(), accounts.clone()).unwrap();
         let hub = Arc::new(ThreadHub::with_server_master_key(log, master_key));
         let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(
             identity.clone(),
@@ -94,6 +96,7 @@ external_connections:
         ))
         .with_chat_service(chat)
         .with_account_service(accounts)
+        .with_agent_settings_service(settings)
         .with_thread_hub(hub.clone());
         let app = build_router_with_services(resolve_static_root(), services);
         Self {
@@ -549,6 +552,136 @@ async fn unsupported_turn_mode_is_rejected() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     assert_eq!(error["error"], "unsupported_mode");
+}
+
+#[tokio::test]
+async fn turn_rejects_unknown_model_profile() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let created = setup.create(&alice, "Model profile", "model-a").await;
+    let path = thread_path(&created);
+    let (status, updated) = setup
+        .call(
+            Some(&alice),
+            Method::PATCH,
+            &path,
+            json!({
+                "expected_version": 1,
+                "settings": {
+                    "model": "model-a",
+                    "model_profile": "missing"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let (status, error) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{path}/turns"),
+            json!({"input": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"], "unknown_model_profile");
+}
+
+#[tokio::test]
+async fn turn_with_user_model_profile_uses_profile_model() {
+    let _guard = serial();
+    let setup = Setup::new();
+    let alice = setup.actor(ALICE, KEY_A);
+    let (status, settings) = setup
+        .call(
+            Some(&alice),
+            Method::PUT,
+            "/agent/settings",
+            json!({
+                "model_profiles": {
+                    "careful": {"model": "default", "effort": "high"}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+
+    let (status, created) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            "/threads",
+            json!({
+                "runtime": "native",
+                "privacy": "non_private",
+                "custody": "attended",
+                "title": "Model profile",
+                "settings": {"model": "model-a"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let path = thread_path(&created);
+    let (status, updated) = setup
+        .call(
+            Some(&alice),
+            Method::PATCH,
+            &path,
+            json!({
+                "expected_version": 1,
+                "settings": {
+                    "model": "model-a",
+                    "model_profile": "careful"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let (status, accepted) = setup
+        .call(
+            Some(&alice),
+            Method::POST,
+            &format!("{path}/turns"),
+            json!({"input": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+
+    let thread_id: chatbot_core::agent_log::ThreadId =
+        serde_json::from_value(created["thread"]["id"].clone()).unwrap();
+    let loaded = setup
+        .hub
+        .load(
+            ALICE,
+            thread_id,
+            &chatbot_core::enc_key::EncryptionKey::from_header_value(KEY_A).unwrap(),
+        )
+        .await
+        .unwrap();
+    let turn_started = timeout(Duration::from_secs(2), async {
+        loop {
+            let events = setup
+                .hub
+                .log()
+                .read(ALICE, thread_id, &loaded.run_key, 0, usize::MAX)
+                .unwrap();
+            if let Some(turn) = events.iter().filter_map(|record| {
+                chatbot_core::agent_thread::decode(thread_id, record).ok()
+            }).find_map(|event| match event.body {
+                chatbot_core::agent_thread::EventBody::TurnStarted { turn } => Some(turn),
+                _ => None,
+            }) {
+                break turn;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("accepted turn should have a TurnStarted event");
+    assert_eq!(turn_started.model, "gpt-test");
 }
 
 #[tokio::test]

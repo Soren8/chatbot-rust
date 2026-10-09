@@ -178,6 +178,7 @@ fn view(
         reasoning_effort: None,
         collaboration_mode: None,
         permission_profile: None,
+        model_profile: None,
     });
     Ok(json!({
         "thread": summary(&index, settings),
@@ -897,6 +898,7 @@ async fn thread_settings(
             reasoning_effort: None,
             collaboration_mode: None,
             permission_profile: None,
+            model_profile: None,
         };
         for record in records {
             let event = agent_thread::decode(id, &record).map_err(|_| LogError::Corrupt)?;
@@ -993,7 +995,31 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
     if let Some(next) = requested_settings.clone() {
         settings = next;
     }
-    let requested_profile = match settings.permission_profile.as_deref() {
+    let user_settings = if let Some(store) = services.agent_settings().cloned() {
+        let user = verified.username().to_owned();
+        let key = verified.key().clone();
+        match tokio::task::spawn_blocking(move || store.get(&user, &key)).await {
+            Ok(Ok(settings)) => settings,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "loading user agent settings failed");
+                chatbot_core::agent_settings::UserAgentSettings::default()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "loading user agent settings task failed");
+                chatbot_core::agent_settings::UserAgentSettings::default()
+            }
+        }
+    } else {
+        chatbot_core::agent_settings::UserAgentSettings::default()
+    };
+    if settings.model_profile.is_some() {
+        let profile_name = settings.model_profile.as_deref().unwrap();
+        let profile = user_settings.model_profiles.get(profile_name).ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unknown_model_profile"))?;
+        settings.model = profile.model.clone();
+        settings.reasoning_effort = profile.effort.clone();
+    }
+    let profile_name = settings.permission_profile.as_deref().or(user_settings.default_permission_profile.as_deref());
+    let requested_profile = match profile_name {
         None => None,
         value => Some(
             super::runner_tools::PermissionProfile::parse(value).ok_or_else(|| {
@@ -1083,7 +1109,7 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                     .await
                     .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "runner_unavailable"))?;
                 let mut effective_profile = profile;
-                let mut disabled_tools = Vec::new();
+                let mut disabled_tools = user_settings.disabled_tools.clone();
                 let mut policy = super::runner_tools::effective_policy_with_user(&[], false, &user_rules);
                 let mut hooks = Vec::new();
                 if trusted {
@@ -1099,7 +1125,9 @@ pub async fn start_turn(request: Request<Body>) -> Result<Response<Body>, HttpEr
                                     if let Some(repo_profile) = repo_config.profile {
                                         effective_profile = super::runner_tools::stricter_profile(profile, repo_profile);
                                     }
-                                    disabled_tools = repo_config.disabled_tools;
+                                    disabled_tools.extend(repo_config.disabled_tools);
+                                    disabled_tools.sort();
+                                    disabled_tools.dedup();
                                     hooks = repo_config.hooks;
                                 }
                             }
@@ -1432,6 +1460,7 @@ pub async fn fork(request: Request<Body>) -> Result<Response<Body>, HttpError> {
                 reasoning_effort: None,
                 collaboration_mode: None,
                 permission_profile: None,
+                model_profile: None,
             },
             history: Vec::new(),
             workspace_id: None,

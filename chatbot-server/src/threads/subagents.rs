@@ -103,6 +103,7 @@ async fn spawn(context: CollabContext, args: &Value) -> Result<Value, String> {
         reasoning_effort: context.provider.reasoning_effort.clone(),
         collaboration_mode: None,
         permission_profile: None,
+        model_profile: None,
     };
     let thread = ThreadSummary {
         id: index.id,

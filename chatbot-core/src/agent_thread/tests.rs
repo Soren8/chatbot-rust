@@ -235,6 +235,7 @@ fn thread_summary() -> ThreadSummary {
             reasoning_effort: None,
             collaboration_mode: None,
             permission_profile: None,
+            model_profile: None,
         },
         status: crate::agent_log::ThreadStatus::Idle,
         created_at_ms: 1,
@@ -253,6 +254,7 @@ fn event_variants() -> Vec<EventBody> {
                 reasoning_effort: None,
                 collaboration_mode: None,
                 permission_profile: None,
+                model_profile: None,
             },
         },
         EventBody::ThreadStatusChanged {

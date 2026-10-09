@@ -82,6 +82,7 @@ pub struct AppServices {
     agent_memories: Option<chatbot_core::agent_memories::AgentMemoriesService>,
     agent_push: Option<chatbot_core::agent_push::AgentPushService>,
     push_sender: Arc<dyn crate::agent_push::PushSender>,
+    agent_settings: Option<chatbot_core::agent_settings::AgentSettingsService>,
     github_connections: Option<GithubConnectionService>,
     workspaces: Option<WorkspaceService>,
     github_http: Option<Arc<dyn chatbot_core::github::GithubHttp + Send + Sync>>,
@@ -117,6 +118,7 @@ impl AppServices {
             agent_memories: None,
             agent_push: None,
             push_sender: Arc::new(crate::agent_push::NoopPushSender),
+            agent_settings: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -157,6 +159,7 @@ impl AppServices {
             agent_memories: None,
             agent_push: None,
             push_sender: Arc::new(crate::agent_push::NoopPushSender),
+            agent_settings: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -202,6 +205,7 @@ impl AppServices {
             agent_memories: None,
             agent_push: None,
             push_sender: Arc::new(crate::agent_push::NoopPushSender),
+            agent_settings: None,
             github_connections: None,
             workspaces: None,
             github_http: None,
@@ -345,6 +349,15 @@ impl AppServices {
 
     pub(crate) fn agent_memories(&self) -> Option<&chatbot_core::agent_memories::AgentMemoriesService> {
         self.agent_memories.as_ref()
+    }
+
+    pub fn with_agent_settings_service(mut self, settings: chatbot_core::agent_settings::AgentSettingsService) -> Self {
+        self.agent_settings = Some(settings);
+        self
+    }
+
+    pub(crate) fn agent_settings(&self) -> Option<&chatbot_core::agent_settings::AgentSettingsService> {
+        self.agent_settings.as_ref()
     }
 
     pub fn with_github_connection_service(mut self, connections: GithubConnectionService) -> Self {

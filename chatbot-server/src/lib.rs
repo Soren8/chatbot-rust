@@ -18,6 +18,7 @@ mod agent_memories;
 mod agent_rules;
 pub mod opencode_remote;
 pub mod agent_push;
+mod agent_settings;
 pub mod agent_search;
 mod background;
 mod github_connections;
@@ -140,6 +141,13 @@ pub fn compose_services(
                 accounts.clone(),
             )
             .map_err(|err| anyhow::anyhow!("Unable to open agent push storage: {err}"))?,
+        )
+        .with_agent_settings_service(
+            chatbot_core::agent_settings::AgentSettingsService::open(
+                &app_config.host_data_dir,
+                accounts.clone(),
+            )
+            .map_err(|err| anyhow::anyhow!("Unable to open agent settings storage: {err}"))?,
         )
         .with_github_connection_service(
             chatbot_core::github_connections::GithubConnectionService::open(
@@ -490,6 +498,10 @@ pub fn build_router_with_services(static_root: PathBuf, services: services::AppS
         .route(
             "/agent/memories",
             get(agent_memories::get).put(agent_memories::put),
+        )
+        .route(
+            "/agent/settings",
+            get(agent_settings::get).put(agent_settings::put),
         )
         .route(
             "/agent_connections",
