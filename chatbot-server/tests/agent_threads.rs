@@ -687,6 +687,8 @@ async fn server_managed_restart_recovery_queues_continuation() {
             runtime: RuntimeKind::Native,
             privacy: PrivacyLevel::Private,
             custody: CustodyMode::ServerManaged,
+            parent_thread_id: None,
+            agent_path: None,
         },
         &data_key,
         Some(&master_key),
