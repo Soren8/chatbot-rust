@@ -1103,9 +1103,8 @@ async function scenarioVoiceSttReplay() {
     refreshCsrfInit: init => init
   });
   const box = w.ctx;
-  box.activitySync.request = sync.request;
+  const voiceHttp = activity.createVoiceHttp(sync);
   w.window.voiceModeActive = true;
-  vm.runInContext(loadSlice('async function fetchVoiceRetry(url, buildOptions, attempts) {', 'function withCsrf(headers) {'), box);
   const staticDir = require('node:path').dirname(chatPath);
   const VoiceMode = require(require('node:path').join(staticDir, 'voice-mode.js'));
   const voiceText = require(require('node:path').join(staticDir, 'voice-text.js'));
@@ -1116,7 +1115,7 @@ async function scenarioVoiceSttReplay() {
     now: () => 1000,
     nativeAudio: { NATIVE_MIC_SAMPLE_RATE: 16000,
       encodeAudioForStt: async () => ({ blob: { size: 100 }, filename: 'capture.wav' }) },
-    postVoiceSttXhr: (url, build) => box.postVoiceSttXhr(url, build),
+    postVoiceSttXhr: (url, build) => voiceHttp.postVoiceSttXhr(url, build),
     createFormData: () => ({ append() {} }),
     appendVoiceSetId() {},
     withCsrf: headers => headers,

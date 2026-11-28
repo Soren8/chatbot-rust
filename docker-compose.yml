@@ -115,7 +115,7 @@ services:
         LOG_FILE="$${LOG_DIR}/tests-$(date +%Y%m%d-%H%M%S).log"
         exec > >(tee "$${LOG_FILE}") 2>&1
         echo "[tests] phys_cores=$${PHYS} build_jobs=$${CARGO_BUILD_JOBS} test_threads=$${RUST_TEST_THREADS} log=$${LOG_FILE}"
-        cargo test --manifest-path /app/Cargo.toml --workspace -- --nocapture
+        cargo test --locked --manifest-path /app/Cargo.toml --workspace -- --nocapture
       '
     environment:
       SECRET_KEY: test_secret_key_for_security_tests

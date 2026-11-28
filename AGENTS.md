@@ -8,15 +8,25 @@ Current privacy and agent-connection behavior: [docs/design-privacy.md](docs/des
 
 ## Running tests
 
-**Use targeted tests by default for faster iteration.** Run the smallest relevant package and test target via `testctl`, adding a test-name filter when appropriate. Do not run `cargo test` on the host or agent toolchain. GitHub Actions runs the full suite before publishing; a full local run is not a routine completion requirement.
+**Use targeted tests by default for faster iteration.** Run the smallest relevant package and test target via `testctl`, adding a test-name filter when appropriate. Do not run `cargo test` on the host or agent toolchain. GitHub Actions runs every suite on each branch push and pull request; a full local run is not a routine completion requirement.
 
 ```bash
 testctl --project chatbot-rust --suite test --repo /workspace/chatbot-rust --package chatbot-server --test integration --filter js_syntax::
 ```
 
-Integration tests are consolidated so each crate links few test executables. `chatbot-core/tests/integration/` and `chatbot-server/tests/integration/` each build one `integration` binary: `main.rs` declares one `mod <file>;` per former test file, and the server's `main.rs` declares the shared `tests/common/mod.rs` once (modules use `crate::common`). Run one former file with `--test integration --filter <file>::`. Files that change process-global state (cwd, env vars, global config/rate-limit resets, `TestWorkspace`, global error counter or log capture) stay as top-level `tests/<file>.rs` targets with their own process and run with `--test <file>`; the header comment of each `main.rs` lists why.
+| Suite | Agent (`testctl`) | Host | CI job (workflow) |
+| --- | --- | --- | --- |
+| Rust workspace (includes the Node-driven `static/*.js` tests and DNS sidecar tests) | `testctl --project chatbot-rust --suite test --repo /workspace/chatbot-rust` | `docker compose up -d --build dns && docker compose run --rm tests` | `tests` (`docker-build-push.yml`) |
+| Android JVM unit | `testctl --project chatbot-rust --suite android-unit --repo /workspace/chatbot-rust` | `npm ci && npx cap sync android && (cd android && ./gradlew testPhysicalDebugUnitTest)` | `android-unit` (`docker-build-push.yml`) |
+| Browser (Playwright, `tests/browser/`, real server binary + Node mock upstream) | — | `(cd tests/browser && npm ci && npx playwright install chromium && npm run test:browser)` (`CHATBOT_SERVER_BIN` or the cargo debug binary) | `browser` (`docker-build-push.yml`) |
+| Served-asset secret scan | — | `bash .github/scripts/verify_no_secrets.sh && bash .github/scripts/test_verify_no_secrets.sh` | `secret-scan` (`ci.yml`) |
+| Release image smoke (`/health`, `/`, `/static/chat.js` on a secret-free container) | — | `.github/scripts/smoke-release-image.sh IMAGE` | `build`, before push (`docker-build-push.yml`) |
 
-To add a test file: if it does not touch process-global state, create `tests/integration/<name>.rs`, add `mod <name>;` to `tests/integration/main.rs`, use `crate::common` instead of `mod common;`, and write `include_str!` paths relative to `tests/integration/` (one more `../`). Otherwise add it as a top-level `tests/<name>.rs` target.
+`ci-ok` (`docker-build-push.yml`) succeeds only when every test job in its `needs` list succeeded; add new test jobs there.
+
+Integration tests are consolidated so each crate links few test executables. `chatbot-core/tests/integration/` and `chatbot-server/tests/integration/` each build one `integration` binary: `main.rs` declares one `mod <file>;` per former test file, and the server's `main.rs` declares the shared `tests/common/mod.rs` once (modules use `crate::common`). Run one former file with `--test integration --filter <file>::`. Files that change process-global state (cwd, env vars, global config/rate-limit resets, `TestWorkspace`, global error counter or log capture) are modules of each crate's `tests/stateful/` binary instead, laid out the same way; every test there holds the shared test lock for its whole body (`common::test_lock()` in the server, `crate::test_lock()` in core). The server lock restores the env vars tests set to their values before the first test, clears the `CHATBOT_TEST_*` hooks, resets config, the rate limiter and the error counter, so tests do not see each other's leftovers. Only files that assert first initialisation of a process-global store keep their own top-level `tests/<file>.rs` target; the header comment of each `main.rs` lists them and why.
+
+To add a test file: if it does not touch process-global state, create `tests/integration/<name>.rs`, add `mod <name>;` to `tests/integration/main.rs`, use `crate::common` instead of `mod common;`, and write `include_str!` paths relative to `tests/integration/` (one more `../`). If it does, add it to `tests/stateful/` the same way and take the test lock first in every test. Add a top-level `tests/<name>.rs` target only when it needs a fresh process.
 
 The `tests` service caps CPU pressure at half the physical cores (`CARGO_BUILD_JOBS` / `RUST_TEST_THREADS`, min 1; SMT threads excluded) plus a hard `cpus` quota in cores' worth of CPU time (default 3, `TEST_CPUS` override) that also bounds single-rustc LLVM threads; adjust there if needed, not per-invocation.
 
@@ -41,7 +51,9 @@ Logs: `temp/test-logs/`. Caches: `temp/.cargo/`, `temp/.docker/tests/`.
 
 ## CI/CD
 
-- `.github/workflows/docker-build-push.yml` runs the same compose test suite, then builds and publishes the image only if tests pass (`needs: tests`). An image existing on Docker Hub implies a green commit.
+- Work lands on `main` only from a branch whose CI is green: push the branch (or open a pull request), wait for the required checks `ci-ok` and `secret-scan`, then merge. Do not push untested commits straight to `main`.
+- `.github/workflows/docker-build-push.yml` runs the test jobs on every branch push and pull request. On `main`, tags and releases, `build` (`needs: ci-ok`) builds the release image once, smoke-tests it, and pushes that same image. An image existing on Docker Hub implies a green commit.
+- The `tests` job persists the compose service's `temp/.cargo` (registry, git, pruned target) and `temp/.docker/tests` with `actions/cache`, keyed on `Cargo.lock` and the toolchain (`rust-toolchain.toml` plus the Dockerfile's `FROM rust:` line); `android-unit` caches Gradle through `actions/setup-java`.
 - After a successful Docker Hub publish from a `main` push, the workflow dispatches `chatbot-rust-images` to `Soren8/iac`. Configure repository variable `IAC_APP_ID` and secret `IAC_APP_PRIVATE_KEY` in this repository. The GitHub App must be installed on `Soren8/iac` and have repository `Contents: Read and write` permission so the token can create a repository dispatch. The workflow mints a token scoped only to `iac`.
 - `.config-version` (repo root) is the minimum config schema version the app requires; the image carries it as the `chat.config_version` label, and the deploy side (iac) gates image deploys on it. Bump it in any PR that makes the app need new config keys. See `iac/docs/cicd.md`.
 - Config parsing tolerates unknown keys at runtime (forward-compatible config deploys); typo protection lives in the `config_example_has_no_unknown_keys` test, which fails on unknown keys in `.config.yml.example`.

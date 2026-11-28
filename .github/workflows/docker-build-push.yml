@@ -21,6 +21,7 @@ jobs:
     name: Tests (compose suite)
     if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'android-staging-')
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -28,15 +29,144 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      # The Rust toolchain is the Dockerfile's pinned rust base image.
+      - name: Cache keys
+        id: keys
+        run: |
+          toolchain=$( { cat rust-toolchain.toml; grep -m1 '^FROM rust:' Dockerfile; } | sha256sum | cut -c1-16)
+          echo "cargo=cargo-test-${toolchain}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+          echo "cargo_prefix=cargo-test-${toolchain}-" >> "$GITHUB_OUTPUT"
+          echo "docker=docker-test-${{ hashFiles('Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}" >> "$GITHUB_OUTPUT"
+
+      # Paths are the compose `tests` service's bind mounts.
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            temp/.cargo/registry
+            temp/.cargo/git
+            temp/.cargo/target
+          key: ${{ steps.keys.outputs.cargo }}
+          restore-keys: ${{ steps.keys.outputs.cargo_prefix }}
+
+      # Exact key only: BuildKit's local cache export never drops old blobs,
+      # so seeding from an older key would grow the directory every save.
+      - name: Restore Docker build cache
+        id: docker-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: temp/.docker/tests
+          key: ${{ steps.keys.outputs.docker }}
+
       - name: Run tests via docker compose
         run: |
           mkdir -p temp/.cargo/registry temp/.cargo/git temp/.cargo/target temp/test-logs
           COMPOSE_PROFILES=test docker compose up --build --exit-code-from tests tests
 
+      - name: Prune Cargo target before saving
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: sudo bash .github/scripts/prune-cargo-target.sh temp/.cargo/target
+
+      - name: Save Cargo cache
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            temp/.cargo/registry
+            temp/.cargo/git
+            temp/.cargo/target
+          key: ${{ steps.keys.outputs.cargo }}
+
+      - name: Save Docker build cache
+        if: ${{ !cancelled() && steps.docker-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: temp/.docker/tests
+          key: ${{ steps.keys.outputs.docker }}
+
+  # Playwright against the real server binary and a Node mock upstream.
+  # The binary is built in the compose test image from the `tests` job's
+  # caches (restore only: that job owns saving them).
+  browser:
+    name: Tests (browser)
+    if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'android-staging-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Cache keys
+        id: keys
+        run: |
+          toolchain=$( { cat rust-toolchain.toml; grep -m1 '^FROM rust:' Dockerfile; } | sha256sum | cut -c1-16)
+          echo "cargo=cargo-test-${toolchain}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+          echo "cargo_prefix=cargo-test-${toolchain}-" >> "$GITHUB_OUTPUT"
+          echo "docker=docker-test-${{ hashFiles('Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            temp/.cargo/registry
+            temp/.cargo/git
+            temp/.cargo/target
+          key: ${{ steps.keys.outputs.cargo }}
+          restore-keys: ${{ steps.keys.outputs.cargo_prefix }}
+
+      - name: Restore Docker build cache
+        uses: actions/cache/restore@v5
+        with:
+          path: temp/.docker/tests
+          key: ${{ steps.keys.outputs.docker }}
+
+      - name: Build server binary
+        run: |
+          mkdir -p temp/.cargo/registry temp/.cargo/git temp/.cargo/target temp/test-logs
+          COMPOSE_PROFILES=test docker compose build tests
+          COMPOSE_PROFILES=test docker compose run --rm --no-deps tests \
+            cargo build --locked --manifest-path /app/Cargo.toml -p chatbot-server
+          echo "CHATBOT_SERVER_BIN=$PWD/temp/.cargo/target/debug/chatbot-server" >> "$GITHUB_ENV"
+
+      # The binary is built on Debian bookworm, which links libopus.
+      - name: Install server runtime libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopus0
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/browser/package-lock.json
+
+      - name: Install browser suite
+        working-directory: tests/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run browser suite
+        env:
+          KEEP_BROWSER_WORKDIR: "1"
+        run: npm run test:browser
+
+      - name: Upload browser test results
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: browser-test-results
+          path: temp/browser-test-results
+          if-no-files-found: ignore
+
   android-unit:
     name: Tests (Android JVM unit)
     if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'android-staging-')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -46,6 +176,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Set up Node 22 (Capacitor sync)
         uses: actions/setup-node@v5
@@ -72,13 +206,32 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon --console=plain testPhysicalDebugUnitTest
 
-  # Publishes only after both test suites pass, so an image existing on
-  # Docker Hub implies its commit is green.
+  # Single required status check for branch protection: green only when every
+  # test job succeeded. Add new test jobs to `needs`.
+  ci-ok:
+    name: ci-ok
+    needs: [tests, browser, android-unit]
+    if: always() && (github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'android-staging-'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every test job to succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "test job results: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || { echo "a required test job did not succeed" >&2; exit 1; }
+          done
+
+  # Publishes only after every test job passes and the release image serves
+  # its pages, so an image existing on Docker Hub implies its commit is green.
   build:
     name: Build and push (linux/amd64)
-    needs: [tests, android-unit]
+    needs: [ci-ok]
     if: github.event_name == 'release' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -128,19 +281,39 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push image
+      # Build once into the local image store; the smoke-tested image is the
+      # one pushed, with no second build.
+      - name: Build image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
+          load: true
+          push: false
+          provenance: false
+          sbom: false
           build-args: |
             RUST_BUILD_PROFILE=release
             CONFIG_VERSION=${{ steps.cfgver.outputs.CONFIG_VERSION }}
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke-test release image
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -- $TAGS
+          bash .github/scripts/smoke-release-image.sh "$1"
+
+      - name: Push image
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            docker push "$tag"
+          done
 
       - name: Create iac GitHub App token
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'

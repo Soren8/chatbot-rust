@@ -144,7 +144,15 @@ fn open_database(path: &Path) -> Result<Database, StoreError> {
 
 fn upgrade_legacy_redb_file(path: &Path, from_version: u8) -> Result<(), StoreError> {
     // Hold exclusive access via redb2 until upgrade completes and the handle is dropped.
-    let mut db = redb2::Database::open(path).map_err(|err| {
+    // redb 2.6 asserts (panics) on some damaged files, e.g. one shorter than its
+    // header layout; report that as an open error instead of crashing startup.
+    let opened = std::panic::catch_unwind(|| redb2::Database::open(path)).map_err(|_| {
+        StoreError::Database(format!(
+            "legacy redb (format v{from_version}) at {} is damaged and cannot be upgraded",
+            path.display()
+        ))
+    })?;
+    let mut db = opened.map_err(|err| {
         StoreError::Database(format!(
             "failed to open legacy redb (format v{from_version}) for upgrade at {}: {err}",
             path.display()
@@ -1666,6 +1674,92 @@ mod tests {
         assert_eq!(v2, SetVersion(2));
         let reloaded = store.load_snapshot(user, set_id, &key).unwrap();
         assert_eq!(reloaded.history.len(), 2);
+    }
+
+    /// A redb 2.x (file format v2) file holding a schema row and one user-set row.
+    fn seed_v2_file(path: &Path, user_key: &[u8]) {
+        const USER_SETS_V2: redb2::TableDefinition<'_, &[u8], u64> =
+            redb2::TableDefinition::new("user_sets");
+        const META_V2: redb2::TableDefinition<'_, &str, &[u8]> =
+            redb2::TableDefinition::new("meta");
+        let db = redb2::Database::create(path).expect("create v2 redb");
+        let txn = db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(META_V2).unwrap();
+            meta.insert(SCHEMA_KEY, [SCHEMA_VERSION].as_slice()).unwrap();
+            let mut user_sets = txn.open_table(USER_SETS_V2).unwrap();
+            user_sets.insert(user_key, 42u64).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(db);
+        assert!(matches!(
+            Database::open(path),
+            Err(DatabaseError::UpgradeRequired(_))
+        ));
+    }
+
+    #[test]
+    fn upgraded_v2_file_reopens_as_v3_without_another_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.redb");
+        let set_id = SetId::new();
+        let user_key = user_set_key("alice", set_id);
+        seed_v2_file(&path, &user_key);
+
+        drop(RedbHistoryStore::open(&path).expect("first open upgrades"));
+        {
+            let db = Database::open(&path).expect("upgraded file opens as v3 directly");
+            let txn = db.begin_read().unwrap();
+            let user_sets = txn.open_table(USER_SETS).unwrap();
+            assert_eq!(user_sets.get(user_key.as_slice()).unwrap().unwrap().value(), 42);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let store = RedbHistoryStore::open(&path).expect("second open");
+        assert_eq!(store.list_set_ids("alice").unwrap().len(), 1);
+        drop(store);
+        assert_eq!(
+            std::fs::read(&path).unwrap().len(),
+            before.len(),
+            "a second open must not rewrite the file format"
+        );
+    }
+
+    #[test]
+    fn unreadable_history_file_fails_open_and_is_left_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.redb");
+        let garbage = vec![0xA5u8; 8192];
+        std::fs::write(&path, &garbage).unwrap();
+        let err = RedbHistoryStore::open(&path).err().expect("garbage must not open");
+        assert!(matches!(err, StoreError::Database(_) | StoreError::Io(_)), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), garbage, "a failed open must not touch the file");
+    }
+
+    #[test]
+    fn truncated_v2_file_never_opens_without_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.redb");
+        let set_id = SetId::new();
+        seed_v2_file(&path, &user_set_key("alice", set_id));
+        let full = std::fs::read(&path).unwrap();
+        let truncated = &full[..full.len() / 2];
+        std::fs::write(&path, truncated).unwrap();
+
+        match RedbHistoryStore::open(&path) {
+            Err(err) => {
+                assert!(matches!(err, StoreError::Database(_) | StoreError::Io(_)), "{err:?}");
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    truncated,
+                    "a failed upgrade must leave the original file in place"
+                );
+            }
+            Ok(store) => assert_eq!(
+                store.list_set_ids("alice").unwrap().len(),
+                1,
+                "an upgrade that succeeds must keep the stored rows"
+            ),
+        }
     }
 
     #[test]

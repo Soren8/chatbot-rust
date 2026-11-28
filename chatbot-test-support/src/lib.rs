@@ -1,7 +1,9 @@
 use chatbot_core::{config, persistence::DataPersistence, rate_limit, user_store::UserStore};
 use regex::Regex;
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError},
@@ -22,11 +24,61 @@ pub fn init_tracing() {
     });
 }
 
+/// Env vars tests set; `test_lock` restores each to its value at first lock.
+const BASELINE_ENV: &[&str] = &[
+    "SECRET_KEY",
+    "HOST_DATA_DIR",
+    "OPENAI_API_KEY",
+    "XAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_VOICE_TEST_KEY",
+    "REMOTE_STT_TEST_KEY",
+    "REMOTE_TTS_TEST_KEY",
+    "BRAVE_API_KEY",
+    "CSRF",
+    "TTS_ACCESS",
+    "TTS_CODEC",
+    "RATE_LIMIT_PER_USER_PER_MINUTE",
+    "RATE_LIMIT_GLOBAL_PER_MINUTE",
+];
+
+/// Fake-provider hooks read by shipped code; `test_lock` always clears them.
+const CLEARED_ENV: &[&str] = &[
+    "CHATBOT_TEST_OPENAI_CHUNKS",
+    "CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS",
+    "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY",
+    "CHATBOT_TEST_BRAVE_RESULTS",
+];
+
 /// Serialises tests that touch process-global state (cwd, env, config).
 /// A panicking test does not poison the lock for the tests after it.
+///
+/// Each acquisition restores the env vars tests set to their values before
+/// the first test, clears the fake-provider hooks and resets the global
+/// config and rate limiter, so a test sees the state of a fresh process
+/// rather than an earlier test's leftovers.
 pub fn test_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    static BASELINE: OnceLock<Vec<(&str, Option<OsString>)>> = OnceLock::new();
+    let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let baseline = BASELINE.get_or_init(|| {
+        BASELINE_ENV
+            .iter()
+            .map(|&name| (name, env::var_os(name)))
+            .collect()
+    });
+    for (name, value) in baseline {
+        match value {
+            Some(value) => env::set_var(name, value),
+            None => env::remove_var(name),
+        }
+    }
+    for name in CLEARED_ENV {
+        env::remove_var(name);
+    }
+    config::reset();
+    rate_limit::reset();
+    guard
 }
 
 /// INFO-and-above log output captured from the current thread.

@@ -368,5 +368,25 @@
     return { request: request, start: start, attach: attach, stop: stop, detach: detach, navigate: navigate, recover: recover,
       generationResponse: generationResponse, queued: function () { return queuedIntent; }, interrupted: function () { return wasInterrupted; } };
   }
-  return { createActivitySync: createActivitySync };
+  // Voice HTTP (`/tts`, `/stt`, `/tts_stream/...`) over `sync.request`: a
+  // non-2xx response throws an Error carrying the body text and `status`.
+  function createVoiceHttp(sync) {
+    async function fetchVoiceRetry(url, buildOptions) {
+      var init = typeof buildOptions === 'function' ? await buildOptions() : buildOptions;
+      var response = await sync.request(url, init);
+      if (!response.ok) {
+        var error = new Error(await response.text());
+        error.status = response.status;
+        throw error;
+      }
+      return response;
+    }
+    async function postVoiceSttXhr(url, buildOptions) {
+      var init = typeof buildOptions === 'function' ? await buildOptions() : buildOptions;
+      var response = await fetchVoiceRetry(url, init);
+      return { responseText: await response.text(), net: { bytes: init.bodyBytes || 0, upMs: 0 } };
+    }
+    return { fetchVoiceRetry: fetchVoiceRetry, postVoiceSttXhr: postVoiceSttXhr };
+  }
+  return { createActivitySync: createActivitySync, createVoiceHttp: createVoiceHttp };
 }));

@@ -372,8 +372,6 @@ function historyThumbUrl(pairIndex, imageIndex) {
   return historyImageUrl(pairIndex, imageIndex) + '?size=thumb';
 }
 
-// Voice/generate HTTP helpers live in the owned session client; chat keeps
-// thin adapters so call sites and vm fixtures keep the same names.
 function sleepMs(ms) {
   return sessionClient.sleepMs(ms);
 }
@@ -382,21 +380,15 @@ function isRetryableVoiceStatus(status) {
   return sessionClient.isRetryableVoiceStatus(status);
 }
 
-async function fetchVoiceRetry(url, buildOptions, attempts) {
-  const init = typeof buildOptions === 'function' ? await buildOptions() : buildOptions;
-  const response = await activitySync.request(url, init);
-  if (!response.ok) {
-    const error = new Error(await response.text());
-    error.status = response.status;
-    throw error;
-  }
-  return response;
+// Voice HTTP goes through activitySync.request (static/activity-sync.js).
+var voiceHttp = ChatActivitySync.createVoiceHttp(activitySync);
+
+function fetchVoiceRetry(url, buildOptions) {
+  return voiceHttp.fetchVoiceRetry(url, buildOptions);
 }
 
-async function postVoiceSttXhr(url, buildOptions, attempts) {
-  const init = typeof buildOptions === 'function' ? await buildOptions() : buildOptions;
-  const response = await fetchVoiceRetry(url, init, attempts);
-  return { responseText: await response.text(), net: { bytes: init.bodyBytes || 0, upMs: 0 } };
+function postVoiceSttXhr(url, buildOptions) {
+  return voiceHttp.postVoiceSttXhr(url, buildOptions);
 }
 
 function withCsrf(headers) {
@@ -3226,6 +3218,9 @@ $(document).ready(function() {
     }
 
     window.loadChatSets = loadSets;
+    // Top-level helpers (rename, delete, fork, regenerate, 409 recovery) call
+    // loadSets by name; only logged-in pages define it.
+    window.loadSets = loadSets;
 
     $('#set-selector').on('change', function() {
       const $opt = $(this).find('option:selected');

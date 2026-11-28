@@ -13,6 +13,14 @@ use chatbot_core::user_store::{CreateOutcome, UserStore};
 use chatbot_server::{build_router_with_services, compose_services, services::AppServices};
 use tower::ServiceExt;
 
+/// `chatbot_test_support::test_lock` that also clears the global 5xx counter,
+/// so a test only sees errors it caused.
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    let guard = chatbot_test_support::test_lock();
+    chatbot_server::test_instrumentation::take_error_count();
+    guard
+}
+
 pub fn workspace_router(static_root: PathBuf) -> (Router, AppServices) {
     let services = compose_services(&chatbot_core::config::app_config())
         .expect("compose workspace services");

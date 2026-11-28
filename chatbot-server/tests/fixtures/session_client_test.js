@@ -1,8 +1,8 @@
 'use strict';
 // Behavior contract for static/session-client.js: owned HTTP/session client.
 // Covers headers/CSRF refresh, single bootstrap sharing/error recovery,
-// retry eligibility/count/delay/body, AbortSignal, 401 classification and
-// independent instances through the real client (stable import).
+// retryable voice statuses, 401 classification and independent instances
+// through the real client (stable import).
 const assert = require('node:assert/strict');
 
 const modPath = process.argv[2];
@@ -60,43 +60,8 @@ function clientWith(overrides) {
     setCsrfToken: (t) => { state.csrf = t; state.setTokens.push(t); },
     redirectHome: () => { state.redirected++; },
     sleep: (ms) => { state.delays.push(ms); return Promise.resolve(); },
-    xhrFactory: overrides.xhrFactory,
   });
   return { client, state };
-}
-
-function fakeXhrQueue(script, record) {
-  // script: array of {status, responseText} or {error:'network'|'timeout'}.
-  let i = 0;
-  return () => {
-    const step = script[Math.min(i++, script.length - 1)];
-    const headers = {};
-    const xhr = {
-      headers,
-      timeout: 0,
-      upload: {},
-      open() {},
-      setRequestHeader(name, value) { headers[name] = value; },
-      abort() {
-        if (xhr.onabort) xhr.onabort();
-      },
-      send(body) {
-        record.push({ body, headers: Object.assign({}, headers), step: i });
-        setImmediate(() => {
-          if (step && step.error === 'network') {
-            if (xhr.onerror) xhr.onerror();
-          } else if (step && step.error === 'timeout') {
-            if (xhr.ontimeout) xhr.ontimeout();
-          } else {
-            xhr.status = step ? step.status : 200;
-            xhr.responseText = step && step.responseText != null ? step.responseText : '{}';
-            if (xhr.onload) xhr.onload();
-          }
-        });
-      },
-    };
-    return xhr;
-  };
 }
 
 async function testCsrfHeadersCarryToken() {
@@ -248,59 +213,6 @@ async function testInstancesAreIndependent() {
   assert.equal(b.state.csrf, 'tb');
 }
 
-async function testFetchVoiceRetryRetriesTransientWithFreshBody() {
-  // Given a 503 then success, when fetching voice, then the body factory runs
-  // per attempt and the retry waits out the backoff.
-  let builds = 0;
-  const { client, state } = clientWith({
-    fetchImpl: async (url, init) => {
-      assert.equal(url, '/tts');
-      assert.ok(init.signal, 'voice fetch carries an AbortSignal');
-      if (state.calls.length === 1) return mockResponse({ status: 503 });
-      return mockResponse({ status: 200 });
-    },
-  });
-  const res = await client.fetchVoiceRetry('/tts', () => {
-    builds++;
-    return { method: 'POST', headers: { 'X-CSRF-Token': 't' }, body: 'body-' + builds };
-  }, 3);
-  assert.equal(res.status, 200);
-  assert.equal(builds, 2, 'body must rebuild per attempt (consumed streams)');
-  assert.deepEqual(state.delays, [400], 'first voice backoff is 400ms');
-  assert.equal(state.calls[0].init.body, 'body-1');
-  assert.equal(state.calls[1].init.body, 'body-2');
-}
-
-async function testFetchVoiceRetryPassesThroughAbortAnd401() {
-  // Given a user abort, when fetching voice, then AbortError is not retried.
-  const { client: abortClient, state: abortState } = clientWith({
-    fetchImpl: async () => {
-      const e = new Error('aborted');
-      e.name = 'AbortError';
-      throw e;
-    },
-  });
-  const controller = new AbortController();
-  controller.abort();
-  // Pre-aborted signal rejects without touching the network.
-  await assert.rejects(
-    abortClient.fetchVoiceRetry('/tts', { method: 'GET', signal: controller.signal }, 3),
-    (e) => e.name === 'AbortError'
-  );
-  assert.equal(abortState.calls.length, 0, 'pre-aborted must not fetch');
-  assert.deepEqual(abortState.delays, []);
-
-  // Given a 401, when fetching voice, then it never retries (guest redirects).
-  const { client: authClient, state: authState } = clientWith({
-    loggedIn: false,
-    fetchImpl: async () => mockResponse({ status: 401 }),
-  });
-  await assert.rejects(authClient.fetchVoiceRetry('/tts', { method: 'GET' }, 3), /Session expired/);
-  assert.equal(authState.calls.length, 1);
-  assert.equal(authState.redirected, 1);
-  assert.deepEqual(authState.delays, []);
-}
-
 async function testBootstrapUsesAmbientCookies() {
   // Given a session bootstrap, when it requests /login and /login/remember,
   // then it relies on the same-origin cookie default (no credentials override).
@@ -353,28 +265,6 @@ async function testResponse401KindAndHandle() {
     unrestorable.handle401OrRetry(mockResponse({ status: 401, jsonBody: {} }), async () => 'retried'),
     /Session expired/
   );
-}
-
-async function testSttXhrRetriesTransientNot400() {
-  // Given a 503 then success, when uploading STT, then the form rebuilds and
-  // the retry waits out the backoff.
-  const bodies = [];
-  const factory = fakeXhrQueue([{ status: 503, responseText: 'busy' }, { status: 200, responseText: '{"text":"hi"}' }], bodies);
-  const { client, state } = clientWith({ xhrFactory: factory });
-  const out = await client.postVoiceSttXhr('/stt', () => ({
-    method: 'POST', headers: { 'X-CSRF-Token': 't' }, body: 'form-' + (bodies.length + 1),
-  }), 3);
-  assert.equal(out.status, 200);
-  assert.equal(out.responseText, '{"text":"hi"}');
-  assert.equal(bodies.length, 2, 'STT body must rebuild per attempt');
-  assert.deepEqual(state.delays, [400]);
-
-  // Given a 400, when uploading STT, then it never retries.
-  const badBodies = [];
-  const badFactory = fakeXhrQueue([{ status: 400, responseText: 'bad' }], badBodies);
-  const { client: bad } = clientWith({ xhrFactory: badFactory });
-  await assert.rejects(bad.postVoiceSttXhr('/stt', { headers: {}, body: 'x' }, 3), /request failed \(400\)/);
-  assert.equal(badBodies.length, 1);
 }
 
 async function testInterceptorPreservesSemantics() {
@@ -502,22 +392,6 @@ async function testCallbackFailuresPropagatePrecisely() {
     sleep: () => Promise.resolve(),
   });
   assert.equal(await throwingSetter.refreshSession(), false);
-
-  // Given a throwing signal listener, when uploading STT, then the throw
-  // rejects into the retry loop (never swallowed).
-  const throwingSignal = {
-    aborted: false,
-    addEventListener() { throw new Error('listener boom'); },
-    removeEventListener() {},
-  };
-  const { client: xhrClient, state: xhrState } = clientWith({
-    xhrFactory: fakeXhrQueue([{ status: 200, responseText: '{}' }], []),
-  });
-  await assert.rejects(
-    xhrClient.postVoiceSttXhr('/stt', { headers: {}, body: 'x', signal: throwingSignal }, 2),
-    /listener boom/
-  );
-  assert.deepEqual(xhrState.delays, [400], 'listener throw retries once before exhausting');
 }
 
 const cases = [
@@ -529,11 +403,8 @@ const cases = [
   ['refresh adopts token and shares one attempt', testRefreshAdoptsTokenAndSharesOneAttempt],
   ['refresh failure recovers', testRefreshFailureRecovers],
   ['instances are independent', testInstancesAreIndependent],
-  ['voice retry retries transient with fresh body', testFetchVoiceRetryRetriesTransientWithFreshBody],
-  ['voice retry passes through abort and 401', testFetchVoiceRetryPassesThroughAbortAnd401],
   ['bootstrap uses ambient cookies', testBootstrapUsesAmbientCookies],
   ['401 kind and handle', testResponse401KindAndHandle],
-  ['stt xhr retries transient not 400', testSttXhrRetriesTransientNot400],
   ['interceptor preserves semantics', testInterceptorPreservesSemantics],
   ['callback failures propagate precisely', testCallbackFailuresPropagatePrecisely],
 ];

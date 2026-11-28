@@ -66,9 +66,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Test image with cargo available
 FROM rust-tools AS test
-# Execute native scheduler and JS queue behavior tests; js_syntax still uses oxc.
-# python3 runs the DNS sidecar unit tests driven by cargo in dns_sidecar_unit.rs.
-RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jdk-headless nodejs python3 python3-yaml \
+# node runs the static/*.js behaviour tests that cargo drives; python3 runs the
+# DNS sidecar unit tests driven by dns_sidecar_unit.rs.
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs python3 python3-yaml \
     && rm -rf /var/lib/apt/lists/*
 # Toolchain lives outside /app so the dev bind-mount (./:/app) cannot hide cargo on CI.
 ENV CARGO_HOME=/opt/cargo
@@ -95,10 +95,7 @@ COPY chatbot-core /app/chatbot-core
 COPY chatbot-server /app/chatbot-server
 COPY chatbot-test-support /app/chatbot-test-support
 COPY static /app/static
-# Integration tests inspect Android sources with compile-time include_str! calls.
-COPY android/app/src /app/android/app/src
-COPY android/app/build.gradle /app/android/app/build.gradle
-COPY android/variables.gradle /app/android/variables.gradle
+# distribution.rs reads the Capacitor config and npm manifests.
 COPY capacitor.config.json package.json package-lock.json .gitignore /app/
 COPY deploy/helm/chatbot /app/deploy/helm/chatbot
 COPY .config.yml.example /app/.config.yml.example

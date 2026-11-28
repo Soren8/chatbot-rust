@@ -7,8 +7,8 @@
 }(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  // HTTP/session client boundary: fetch bootstrap, CSRF refresh, 401 retry,
-  // generate retry and voice HTTP helpers. One instance owns the single
+  // HTTP/session client boundary: fetch bootstrap, CSRF refresh and 401
+  // classification. One instance owns the single
   // bootstrap promise; chat.js keeps DOM callbacks (location, CSRF meta,
   // login state) and all rendering. No data-key handling here: browsers send
   // the HttpOnly cookie automatically, tests use the header path elsewhere.
@@ -46,10 +46,6 @@
     });
   }
 
-  function defaultXhrFactory() {
-    return new XMLHttpRequest();
-  }
-
   // Cohesive owned client. DOM callbacks are explicit and required (no
   // window/document access in this unit; chat.js owns location, CSRF meta,
   // and login state):
@@ -60,7 +56,6 @@
   // - getLoggedIn/getCsrfToken/setCsrfToken/redirectHome: required chat
   //   callbacks; exceptions propagate exactly as the inline code threw.
   // - sleep: backoff waits (tests inject an immediate spy).
-  // - xhrFactory: XHR constructor (tests inject a fake).
   // State: one shared bootstrap promise per instance (concurrent callers on
   // the same instance share one attempt; separate instances are independent).
   function createSessionClient(deps) {
@@ -84,7 +79,6 @@
     var fetchImpl = (typeof deps.fetchImpl === 'function') ? deps.fetchImpl : null;
     var bootstrapOverride = (typeof deps.bootstrapFetch === 'function') ? deps.bootstrapFetch : null;
     var sleepFn = (typeof deps.sleep === 'function') ? deps.sleep : defaultSleep;
-    var xhrFactory = (typeof deps.xhrFactory === 'function') ? deps.xhrFactory : defaultXhrFactory;
 
     var sessionRefreshPromise = null;
     var installedOriginalFetch = null;
@@ -210,152 +204,6 @@
       return sleepFn(ms);
     }
 
-    function fetchVoiceRetry(url, buildOptions, attempts) {
-      attempts = attempts || 3;
-      function attempt(n) {
-        var options = typeof buildOptions === 'function' ? buildOptions() : (buildOptions || {});
-        var userSignal = options.signal;
-        var controller = new AbortController();
-        var timeoutId = setTimeout(function () { controller.abort(); }, 60000);
-        var userAborted = false;
-        var onUserAbort = function () {
-          userAborted = true;
-          controller.abort();
-        };
-        if (userSignal) {
-          if (userSignal.aborted) {
-            clearTimeout(timeoutId);
-            var aborted = new Error('aborted');
-            aborted.name = 'AbortError';
-            return Promise.reject(aborted);
-          }
-          userSignal.addEventListener('abort', onUserAbort);
-        }
-        var opts = Object.assign({}, options, { signal: controller.signal });
-        var fetchFn = getFetch();
-        return fetchFn(url, opts).then(function (res) {
-          if (res.ok) return res;
-          if (res.status === 401) {
-            redirectHomeOnAuthFailure();
-            throw new Error('Session expired');
-          }
-          if (n > 1 && isRetryableVoiceStatus(res.status)) {
-            return sleepMs(400 * Math.pow(2, attempts - n)).then(function () { return attempt(n - 1); });
-          }
-          throw new Error('request failed (' + res.status + ')');
-        }).catch(function (err) {
-          if (err && err.message === 'Session expired') throw err;
-          if (err && err.name === 'AbortError' && userAborted) throw err;
-          if (n <= 1) throw err;
-          return sleepMs(400 * Math.pow(2, attempts - n)).then(function () { return attempt(n - 1); });
-        }).finally(function () {
-          clearTimeout(timeoutId);
-          if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
-        });
-      }
-      return attempt(attempts);
-    }
-
-    function postVoiceSttXhr(url, buildOptions, attempts) {
-      attempts = attempts || 3;
-      function attempt(n) {
-        var options = typeof buildOptions === 'function' ? buildOptions() : (buildOptions || {});
-        var userSignal = options.signal;
-        return new Promise(function (resolve, reject) {
-          var settled = false;
-          function finish(fn, arg) {
-            if (!settled) {
-              settled = true;
-              fn(arg);
-            }
-          }
-          var abortErr = function () {
-            var err = new Error('aborted');
-            err.name = 'AbortError';
-            return err;
-          };
-          var xhr = xhrFactory();
-          xhr.open('POST', url, true);
-          var headers = options.headers || {};
-          Object.keys(headers).forEach(function (name) {
-            xhr.setRequestHeader(name, headers[name]);
-          });
-          xhr.timeout = 60000;
-          var tSend = Date.now();
-          var tLastProgress = 0;
-          var lastLoaded = 0;
-          xhr.upload.onprogress = function (ev) {
-            if (!ev || !ev.lengthComputable) return;
-            tLastProgress = Date.now();
-            lastLoaded = ev.loaded;
-          };
-          xhr.onload = function () {
-            var tDone = Date.now();
-            var upMs = tLastProgress > tSend ? tLastProgress - tSend : tDone - tSend;
-            var net = {
-              bytes: lastLoaded || options.bodyBytes || 0,
-              upMs: Math.max(1, Math.round(upMs))
-            };
-            if (xhr.status === 401) {
-              redirectHomeOnAuthFailure();
-              finish(reject, new Error('Session expired'));
-              return;
-            }
-            if (xhr.status >= 200 && xhr.status < 300) {
-              finish(resolve, { status: xhr.status, responseText: xhr.responseText, net: net });
-              return;
-            }
-            var err = new Error('request failed (' + xhr.status + ')');
-            err.retryableVoice = isRetryableVoiceStatus(xhr.status);
-            err.net = net;
-            finish(reject, err);
-          };
-          xhr.onerror = function () {
-            var err = new Error('network error');
-            err.retryableVoice = true;
-            finish(reject, err);
-          };
-          xhr.ontimeout = function () {
-            var err = new Error('timeout');
-            err.name = 'TimeoutError';
-            err.retryableVoice = true;
-            finish(reject, err);
-          };
-          xhr.onabort = function () {
-            finish(reject, abortErr());
-          };
-          var onUserAbort = function () {
-            try {
-              xhr.abort();
-            } catch (_) {
-              finish(reject, abortErr());
-            }
-          };
-          if (userSignal) {
-            if (userSignal.aborted) {
-              finish(reject, abortErr());
-              return;
-            }
-            userSignal.addEventListener('abort', onUserAbort);
-          }
-          try {
-            xhr.send(options.body);
-          } catch (sendErr) {
-            var serr = new Error(sendErr && sendErr.message ? sendErr.message : 'send failed');
-            serr.retryableVoice = true;
-            finish(reject, serr);
-          }
-        }).catch(function (err) {
-          if (err && (err.message === 'Session expired' || err.name === 'AbortError')) throw err;
-          if (n <= 1 || (err && err.retryableVoice === false)) throw err;
-          return sleepMs(400 * Math.pow(2, attempts - n)).then(function () {
-            return attempt(n - 1);
-          });
-        });
-      }
-      return attempt(attempts);
-    }
-
     function withCsrf(headers) {
       var result = headers ? Object.assign({}, headers) : {};
       var token = getCsrfToken();
@@ -414,8 +262,6 @@
       refreshCsrfInit: refreshCsrfInit,
       sleepMs: sleepMs,
       isRetryableVoiceStatus: isRetryableVoiceStatus,
-      fetchVoiceRetry: fetchVoiceRetry,
-      postVoiceSttXhr: postVoiceSttXhr,
       withCsrf: withCsrf,
       withCsrfAsync: withCsrfAsync,
       response401Message: response401Message,

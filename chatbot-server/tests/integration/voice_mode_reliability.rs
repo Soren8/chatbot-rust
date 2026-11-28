@@ -51,13 +51,6 @@ fn voice_mode_stt_encoding() {
     run_fixture("voice_mode_stt_encoding_test.js", &[]);
 }
 
-/// Voice HTTP over spotty links: stall timeouts retry, user stops and 401s
-/// do not, and STT uplink timing comes from upload progress.
-#[test]
-fn voice_mode_http_retry() {
-    run_fixture("voice_mode_http_retry_test.js", &[]);
-}
-
 /// Android native TTS queue: stale startup, token abort/release, bounded
 /// retries, single renewal, stale ended events, stop UI and non-voice use.
 #[test]

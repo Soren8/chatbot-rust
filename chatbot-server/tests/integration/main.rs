@@ -5,13 +5,9 @@
 //! no environment or current-directory changes, no `config`/`rate_limit`
 //! resets, and no assertions on the global error counter or captured logs.
 //!
-//! Every remaining top-level `tests/<file>.rs` target uses `TestWorkspace`,
-//! which changes the process cwd, sets `HOST_DATA_DIR`/`OPENAI_API_KEY` and
-//! resets the global config and rate limiter; each file serialises its own
-//! tests with a file-local lock only, so two such files cannot share a
-//! process. Most also set provider env vars (`SECRET_KEY`,
-//! `CHATBOT_TEST_OPENAI_CHUNKS`, `XAI_API_KEY`, `RATE_LIMIT_*`, ...), and some
-//! assert on the global error counter or install log-capture subscribers.
+//! Tests that change process-global state live in the `stateful` binary,
+//! serialised by `common::test_lock()`; tests that need a fresh process stay
+//! top-level `tests/<file>.rs` targets (see `stateful/main.rs`).
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -25,6 +21,7 @@ mod conversation_request_binding;
 mod conversation_state;
 mod credential_crypto;
 mod credential_metadata;
+mod csrf_route_table;
 mod desktop_playback_cancellation;
 mod distribution;
 mod dns_sidecar_unit;
@@ -44,6 +41,7 @@ mod native_vad_speech_like;
 mod operation_receipts;
 mod phase3_client_characterization;
 mod playback_source_boundary;
+mod provider_timeouts;
 mod sec008_browser_ui;
 mod server_settings_entry;
 mod session_client;
@@ -53,6 +51,7 @@ mod tts_download_queue;
 mod tts_sentence_boundaries;
 mod voice_capture_boundary;
 mod voice_events;
+mod voice_http_real_path;
 mod voice_lifecycle;
 mod voice_mode_reliability;
 mod voice_service_lifecycle;
