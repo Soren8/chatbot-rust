@@ -34,9 +34,6 @@ use chatbot_server::resolve_static_root;
 
 fn clear_message_env() {
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     env::remove_var("XAI_API_KEY");
 }
 

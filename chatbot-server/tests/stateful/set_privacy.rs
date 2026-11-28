@@ -17,7 +17,8 @@ async fn set_names_stay_encrypted_on_disk_and_chat_by_display_name_works() {
     common::init_tracing();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
 
     let username = "testuser";
     let password = "Sup3rS3cret!";
@@ -166,10 +167,7 @@ async fn set_names_stay_encrypted_on_disk_and_chat_by_display_name_works() {
     );
 
     // Chat into the set still works via display name
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        r#"["hi"]"#,
-    );
+    mock.set_chunks(&["hi"]);
     let save_response = app
         .clone()
         .oneshot(
@@ -195,7 +193,6 @@ async fn set_names_stay_encrypted_on_disk_and_chat_by_display_name_works() {
     let _ = to_bytes(save_response.into_body(), 1024 * 1024)
         .await
         .expect("read chat response body");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let redb_bytes = fs::read(&redb_path).expect("read redb after chat");
     assert!(

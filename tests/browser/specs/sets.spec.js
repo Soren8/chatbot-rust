@@ -22,9 +22,11 @@ test('create, rename and delete a set refresh the list without errors', async ({
   expect(await setNames(page)).not.toContain(created);
   await expect(page.locator('#set-selector option:checked')).toHaveText('Renamed Browser Set');
 
+  // The "Deleted set" notice is replaced within milliseconds by the reload of
+  // the remaining set, so assert the settled outcome instead.
   await page.locator('#delete-set').click();
-  await expect(page.locator('#chat-content .system-message', { hasText: 'Deleted set: Renamed Browser Set' })).toBeVisible();
   await expect.poll(() => setNames(page)).not.toContain('Renamed Browser Set');
+  await expect(page.locator('#chat-content .system-message', { hasText: 'Loaded set: default' })).toBeVisible();
 
   await expect(page.locator('#chat-content .error-message')).toHaveCount(0);
   expect(diag.pageErrors).toEqual([]);

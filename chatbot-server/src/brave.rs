@@ -21,7 +21,8 @@ struct GroundingItem {
     snippets: Vec<String>,
 }
 
-const LLM_CONTEXT_URL: &str = "https://api.search.brave.com/res/v1/llm/context";
+/// Public Brave Search API base; `search_providers.brave.base_url` overrides it.
+const DEFAULT_BASE_URL: &str = "https://api.search.brave.com/res/v1";
 
 static HTTP_CLIENT: OnceCell<Client> = OnceCell::new();
 
@@ -32,48 +33,24 @@ fn http_client() -> &'static Client {
 #[derive(Clone)]
 pub struct BraveClient {
     api_key: String,
-    /// Explicit fake results for owned routers. `Some` returns without any
-    /// env read or HTTP; `None` on an owned client means real HTTP with no
-    /// env stub. Live clients (`None` + `is_owned=false`) keep the original
-    /// env-stub-first ordering.
+    /// Explicit fake results for owned routers: `Some` returns without HTTP.
     fake_results: Option<String>,
-    is_owned: bool,
     endpoint: String,
 }
 
 impl BraveClient {
-    fn new(api_key: String) -> Self {
-        Self {
-            api_key,
-            fake_results: None,
-            is_owned: false,
-            endpoint: LLM_CONTEXT_URL.to_owned(),
-        }
-    }
-
-    fn new_owned(api_key: String, fake_results: Option<String>) -> Self {
+    fn new(api_key: String, fake_results: Option<String>, base_url: Option<&str>) -> Self {
+        let base_url = base_url.filter(|url| !url.is_empty()).unwrap_or(DEFAULT_BASE_URL);
         Self {
             api_key,
             fake_results,
-            is_owned: true,
-            endpoint: LLM_CONTEXT_URL.to_owned(),
+            endpoint: format!("{}/llm/context", base_url.trim_end_matches('/')),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_endpoint(mut self, endpoint: String) -> Self {
-        self.endpoint = endpoint;
-        self
-    }
-
     pub async fn search(&self, query: &str) -> Result<String> {
-        if self.is_owned {
-            if let Some(ref fake) = self.fake_results {
-                return Ok(fake.clone());
-            }
-            // Owned without fake: real HTTP, never the ambient stub.
-        } else if let Ok(stub) = std::env::var("CHATBOT_TEST_BRAVE_RESULTS") {
-            return Ok(stub);
+        if let Some(ref fake) = self.fake_results {
+            return Ok(fake.clone());
         }
 
         let response = http_client()
@@ -114,28 +91,18 @@ impl BraveClient {
 }
 
 /// Returns a `BraveClient` for an explicit key, otherwise `None`.
-/// Same messages as [`brave_client`]; dispatch calls this only in the gated
+/// `fake_results` `Some` short-circuits `search` without HTTP; `base_url`
+/// `None` means the public Brave API. Dispatch calls this only in the gated
 /// search branches so explicit router keys stay isolated.
-pub fn brave_client_with_key(key: Option<&str>) -> Option<BraveClient> {
-    brave_client_with_key_and_fake(key, None, false)
-}
-
-/// Owned variant: explicit key plus optional fake results, never reading
-/// ambient env. `fake_results` `Some` short-circuits `search` without HTTP;
-/// `None` means real HTTP with no env stub.
-pub fn brave_client_with_key_and_fake(
+pub fn brave_client_with_key(
     key: Option<&str>,
     fake_results: Option<String>,
-    owned: bool,
+    base_url: Option<&str>,
 ) -> Option<BraveClient> {
     match key {
         Some(key) if !key.is_empty() => {
             info!("Brave Search client initialized");
-            Some(if owned {
-                BraveClient::new_owned(key.to_owned(), fake_results)
-            } else {
-                BraveClient::new(key.to_owned())
-            })
+            Some(BraveClient::new(key.to_owned(), fake_results, base_url))
         }
         _ => {
             warn!("BRAVE_API_KEY not set; Brave Search disabled");
@@ -144,11 +111,17 @@ pub fn brave_client_with_key_and_fake(
     }
 }
 
-/// Returns a `BraveClient` if `BRAVE_API_KEY` is set, otherwise `None`.
+/// Returns a `BraveClient` if `BRAVE_API_KEY` is set, otherwise `None`, at
+/// the configured `search_providers.brave.base_url`.
 /// Reads the env var on each call — cheap, and avoids singleton issues in tests.
 /// The underlying HTTP connection pool (`http_client()`) is still a singleton.
 pub fn brave_client() -> Option<BraveClient> {
-    brave_client_with_key(std::env::var("BRAVE_API_KEY").ok().as_deref())
+    let config = chatbot_core::config::app_config();
+    brave_client_with_key(
+        std::env::var("BRAVE_API_KEY").ok().as_deref(),
+        None,
+        config.search_providers.brave.base_url.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -185,11 +158,11 @@ mod tests {
             );
             stream.write_all(response.as_bytes()).await.expect("write response");
         });
-        (format!("http://{addr}/res/v1/llm/context"), request_rx)
+        (format!("http://{addr}/res/v1"), request_rx)
     }
 
-    fn client(endpoint: String) -> BraveClient {
-        BraveClient::new_owned("test-key".into(), None).with_endpoint(endpoint)
+    fn client(base_url: String) -> BraveClient {
+        BraveClient::new("test-key".into(), None, Some(&base_url))
     }
 
     #[tokio::test]
@@ -250,7 +223,7 @@ mod tests {
     #[tokio::test]
     async fn transport_error_does_not_retain_query_url() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind unused endpoint");
-        let endpoint = format!("http://{}/res/v1/llm/context", listener.local_addr().unwrap());
+        let endpoint = format!("http://{}/res/v1", listener.local_addr().unwrap());
         drop(listener);
         let query = "BRAVE_PRIVATE_QUERY_789";
         let error = client(endpoint).search(query).await.unwrap_err();

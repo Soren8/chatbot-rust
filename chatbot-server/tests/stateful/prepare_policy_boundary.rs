@@ -8,15 +8,12 @@
 use std::{
     collections::HashMap,
     env,
-    net::SocketAddr,
 };
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
-    routing::post,
     response::Response,
-    Router,
 };
 use chatbot_server::{generation_deps::GenerationDeps, resolve_static_root};
 use serde_json::{json, Value};
@@ -46,6 +43,11 @@ llms:
     context_size: 4096
     privacy_level: "private"
 "#;
+
+/// [`POLICY_CONFIG`] with both providers pointed at `mock`.
+fn mock_policy_config(mock: &common::MockUpstream) -> String {
+    POLICY_CONFIG.replace("https://api.openai.com/v1", &mock.base_url())
+}
 
 async fn post_chat(app: &axum::Router, cookie: &str, csrf: &str, payload: &Value) -> Response {
     app.clone()
@@ -310,8 +312,8 @@ async fn chat_busy_returns_exact429() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
+    let mock = common::MockUpstream::start();
+    let _workspace = common::TestWorkspace::with_config(&mock_policy_config(&mock));
     let (app, services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
 
@@ -325,16 +327,12 @@ async fn chat_busy_returns_exact429() {
     assert_exact_json(status, &content_type, &text, StatusCode::TOO_MANY_REQUESTS, BUSY_BODY);
 
     services.chat().release_session_lock(&session_id);
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["recovered".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["recovered"]);
     let (status, _, text) = read_raw(
         post_chat(&app, &cookie, &csrf, &json!({"message": "hello", "model_name": "default"}))
             .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "lock must be reusable, got {text}");
     assert!(text.contains("recovered"), "unexpected body: {text}");
 }
@@ -344,8 +342,8 @@ async fn regenerate_busy_returns_exact429() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
+    let mock = common::MockUpstream::start();
+    let _workspace = common::TestWorkspace::with_config(&mock_policy_config(&mock));
     let (app, services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
 
@@ -364,16 +362,12 @@ async fn regenerate_busy_returns_exact429() {
     assert_exact_json(status, &content_type, &text, StatusCode::TOO_MANY_REQUESTS, BUSY_BODY);
 
     services.chat().release_session_lock(&session_id);
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["recovered".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["recovered"]);
     let (status, _, text) = read_raw(
         post_chat(&app, &cookie, &csrf, &json!({"message": "hello", "model_name": "default"}))
             .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "shared lock must be reusable, got {text}");
     assert!(text.contains("recovered"), "unexpected body: {text}");
 }
@@ -383,7 +377,6 @@ async fn chat_guest_premium_returns_exact403() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -406,7 +399,6 @@ async fn regenerate_guest_premium_returns_exact403() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -429,7 +421,6 @@ async fn chat_free_user_premium_returns_exact403() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     write_user(&workspace, "free-user", "Fr33P4ssw0rd!", "free");
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -459,7 +450,6 @@ async fn legacy_premium_rejections_do_not_persist_inline_prompts() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     write_user(&workspace, "legacy-free", "Fr33P4ssw0rd!", "free");
     let (app, services) = common::workspace_router(resolve_static_root());
@@ -501,35 +491,14 @@ async fn accepted_header_free_chat_persists_inline_prompt_for_generation() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
-    let captured_by_mock = captured.clone();
-    let mock = Router::new().route(
-        "/v1/chat/completions",
-        post(move |axum::Json(payload): axum::Json<Value>| {
-            let captured = captured_by_mock.clone();
-            async move {
-                captured.lock().await.push(payload);
-                (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"inline prompt accepted\"}}]}\n\ndata: [DONE]\n\n",
-                )
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr: SocketAddr = listener.local_addr().unwrap();
-    let mock_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, mock).await;
-    });
+    let mock = common::MockUpstream::start();
+    mock.set_chunks(&["inline prompt accepted"]);
     let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     write_user(&workspace, "legacy-accepted", "Fr33P4ssw0rd!", "free");
     let (_default_app, services) = common::workspace_router(resolve_static_root());
     let mut provider = chatbot_core::config::get_provider_config(Some("default"))
         .expect("default provider config");
-    provider.base_url = format!("http://{mock_addr}/v1");
-    provider.test_chunks = None;
+    provider.base_url = mock.base_url();
     let services = services.with_generation_deps(GenerationDeps::new(
         HashMap::from([("default".into(), provider)]),
         "default".into(),
@@ -558,8 +527,7 @@ async fn accepted_header_free_chat_persists_inline_prompt_for_generation() {
     let response_body = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&response_body).contains("inline prompt accepted"));
 
-    let payloads = captured.lock().await.clone();
-    mock_handle.abort();
+    let payloads = mock.requests();
     let provider_messages = payloads
         .first()
         .expect("provider request captured")
@@ -583,15 +551,13 @@ async fn chat_premium_user_allowed() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
+    let mock = common::MockUpstream::start();
+    let workspace = common::TestWorkspace::with_config(&mock_policy_config(&mock));
     write_user(&workspace, "premium-user", "Pr3m1umP4ss!", "premium");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf, enc_key) = login_user(&app, "premium-user", "Pr3m1umP4ss!").await;
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["premium hello".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["premium hello"]);
     let (status, content_type, text) = read_raw(
         post_chat_authed(
             &app,
@@ -603,7 +569,6 @@ async fn chat_premium_user_allowed() {
         .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "premium user must stream, got {text}");
     assert!(
         content_type.starts_with("text/plain"),
@@ -620,15 +585,13 @@ async fn regenerate_premium_user_allowed() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
+    let mock = common::MockUpstream::start();
+    let workspace = common::TestWorkspace::with_config(&mock_policy_config(&mock));
     write_user(&workspace, "premium-regen", "Pr3m1umR3g3n!", "premium");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf, enc_key) = login_user(&app, "premium-regen", "Pr3m1umR3g3n!").await;
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["seed chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["seed chunk"]);
     let seed = post_chat_authed(
         &app,
         &cookie,
@@ -640,10 +603,7 @@ async fn regenerate_premium_user_allowed() {
     assert_eq!(seed.status(), StatusCode::OK);
     let _ = to_bytes(seed.into_body(), 512 * 1024).await.expect("drain seed");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["regen chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["regen chunk"]);
     let (status, content_type, text) = read_raw(
         post_regenerate_authed(
             &app,
@@ -655,7 +615,6 @@ async fn regenerate_premium_user_allowed() {
         .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "premium regenerate must stream, got {text}");
     assert!(
         content_type.starts_with("text/plain"),
@@ -672,8 +631,8 @@ async fn chat_failed_policy_releases_lock() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
+    let mock = common::MockUpstream::start();
+    let _workspace = common::TestWorkspace::with_config(&mock_policy_config(&mock));
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
 
@@ -690,16 +649,12 @@ async fn chat_failed_policy_releases_lock() {
     assert_eq!(status, StatusCode::FORBIDDEN, "policy must reject, got {text}");
     assert!(text.contains(PREMIUM_BODY), "unexpected body: {text}");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["after policy".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["after policy"]);
     let (status, _, text) = read_raw(
         post_chat(&app, &cookie, &csrf, &json!({"message": "hello", "model_name": "default"}))
             .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "lock must release after policy failure, got {text}");
     assert!(text.contains("after policy"), "unexpected body: {text}");
 }
@@ -709,8 +664,8 @@ async fn regenerate_failed_policy_releases_lock() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
+    let mock = common::MockUpstream::start();
+    let _workspace = common::TestWorkspace::with_config(&mock_policy_config(&mock));
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
 
@@ -727,10 +682,7 @@ async fn regenerate_failed_policy_releases_lock() {
     assert_eq!(status, StatusCode::FORBIDDEN, "policy must reject, got {text}");
     assert!(text.contains(PREMIUM_BODY), "unexpected body: {text}");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["after policy".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["after policy"]);
     let (status, _, text) = read_raw(
         post_regenerate(
             &app,
@@ -741,7 +693,6 @@ async fn regenerate_failed_policy_releases_lock() {
         .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     // Guest empty history accepts pair_index 0 as the live append index; the
     // point is the policy failure did not leave the generation lock held.
     assert_eq!(status, StatusCode::OK, "lock must release after policy failure, got {text}");

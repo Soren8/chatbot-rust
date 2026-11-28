@@ -1,10 +1,5 @@
 use std::env;
 
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-};
-
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
@@ -15,8 +10,8 @@ use tower::ServiceExt;
 
 use crate::common;
 
-/// Sets the given env vars, makes a POST /chat request with web_search enabled,
-/// and returns the response body text. Cleans up env vars afterwards.
+/// Scripts the mock upstream, makes a POST /chat request with web_search
+/// enabled, and returns the response body text.
 async fn chat_with_search(
     brave_api_key: Option<&str>,
     tool_call_query: Option<&str>,
@@ -24,28 +19,17 @@ async fn chat_with_search(
     final_chunks: &[&str],
 ) -> String {
     env::set_var("SECRET_KEY", "search_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
 
     if let Some(key) = brave_api_key {
         env::set_var("BRAVE_API_KEY", key);
     } else {
         env::remove_var("BRAVE_API_KEY");
     }
-    if let Some(q) = tool_call_query {
-        env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", q);
-    } else {
-        env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    }
-    if let Some(r) = brave_results {
-        env::set_var("CHATBOT_TEST_BRAVE_RESULTS", r);
-    } else {
-        env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    }
-
-    let chunks_json =
-        serde_json::to_string(&final_chunks.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-            .unwrap();
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", &chunks_json);
+    mock.set_tool_query(tool_call_query);
+    mock.set_brave_results(brave_results);
+    mock.set_chunks(final_chunks);
 
     let static_root = resolve_static_root();
     let app = build_router(static_root);
@@ -105,9 +89,6 @@ async fn chat_with_search(
     let body = std::str::from_utf8(&body_bytes).unwrap().to_owned();
 
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     body
 }
@@ -202,13 +183,11 @@ async fn search_skipped_when_web_search_false() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "search_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "should not be called");
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["Direct answer.".to_string()]).unwrap(),
-    );
+    mock.set_tool_query(Some("should not be called"));
+    mock.set_chunks(&["Direct answer."]);
 
     let static_root = resolve_static_root();
     let app = build_router(static_root);
@@ -272,72 +251,7 @@ async fn search_skipped_when_web_search_false() {
     );
 
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(chatbot_server::test_instrumentation::take_error_count(), 0);
-}
-
-async fn read_http_request(stream: &mut TcpStream) -> serde_json::Value {
-    let mut reader = BufReader::new(stream);
-    let mut headers = Vec::new();
-    loop {
-        let mut line = Vec::new();
-        reader.read_until(b'\n', &mut line).await.expect("read request header");
-        if line == b"\r\n" || line == b"\n" {
-            break;
-        }
-        headers.extend_from_slice(&line);
-    }
-
-    let headers = String::from_utf8(headers).expect("request headers are UTF-8");
-    let content_length = headers.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().expect("valid content length"))
-    });
-    let chunked = headers.lines().any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-        })
-    });
-
-    let body = if let Some(length) = content_length {
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).await.expect("read request body");
-        body
-    } else if chunked {
-        let mut body = Vec::new();
-        loop {
-            let mut size_line = String::new();
-            reader.read_line(&mut size_line).await.expect("read chunk size");
-            let size = usize::from_str_radix(size_line.trim(), 16).expect("valid chunk size");
-            if size == 0 {
-                let mut trailer = String::new();
-                reader.read_line(&mut trailer).await.expect("read final chunk line");
-                break;
-            }
-            let start = body.len();
-            body.resize(start + size, 0);
-            reader.read_exact(&mut body[start..]).await.expect("read chunk");
-            let mut ending = [0; 2];
-            reader.read_exact(&mut ending).await.expect("read chunk ending");
-        }
-        body
-    } else {
-        panic!("request has neither Content-Length nor chunked transfer encoding: {headers}");
-    };
-
-    serde_json::from_slice(&body).expect("request body is JSON")
-}
-
-async fn write_sse_response(stream: &mut TcpStream, response_body: &str) {
-    let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        response_body.len()
-    );
-    stream.write_all(headers.as_bytes()).await.expect("write response headers");
-    stream.write_all(response_body.as_bytes()).await.expect("write SSE response");
 }
 
 #[tokio::test]
@@ -345,46 +259,14 @@ async fn search_result_is_sent_in_real_openai_followup_request() {
     common::init_tracing();
     let _guard = common::test_lock();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
-    let addr = listener.local_addr().expect("mock address");
-    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::channel(2);
-    let mock = tokio::spawn(async move {
-        for index in 0..2 {
-            let (stream, _) = listener.accept().await.expect("accept provider request");
-            let mut stream = stream;
-            let request = read_http_request(&mut stream).await;
-            requests_tx.send(request).await.expect("send captured request");
-            let response = if index == 0 {
-                concat!(
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"brave_web_search\",\"arguments\":\"{\\\"query\\\":\\\"weather today\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
-                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-                    "data: [DONE]\n\n"
-                )
-            } else {
-                "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\ndata: [DONE]\n\n"
-            };
-            write_sse_response(&mut stream, response).await;
-        }
-    });
-
-    let previous = [
-        ("CHATBOT_TEST_OPENAI_CHUNKS", env::var("CHATBOT_TEST_OPENAI_CHUNKS").ok()),
-        ("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", env::var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY").ok()),
-        ("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS", env::var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS").ok()),
-        ("CHATBOT_TEST_BRAVE_RESULTS", env::var("CHATBOT_TEST_BRAVE_RESULTS").ok()),
-        ("BRAVE_API_KEY", env::var("BRAVE_API_KEY").ok()),
-    ];
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "UNIQUE-BRAVE-RESULT-7f3a");
+    let mock = common::MockUpstream::start();
+    mock.set_tool_query(Some("weather today"));
+    mock.set_brave_results(Some("UNIQUE-BRAVE-RESULT-7f3a"));
+    mock.set_chunks(&["final answer"]);
     env::set_var("BRAVE_API_KEY", "test-brave-key");
     env::set_var("SECRET_KEY", "search_test_secret");
 
-    let config = format!(
-        "llms:\n  - provider_name: \"default\"\n    type: \"openai\"\n    model_name: \"gpt-test\"\n    base_url: \"http://{addr}/v1\"\n    api_key: \"${{OPENAI_API_KEY}}\"\n    context_size: 4096\n    privacy_level: private\n"
-    );
-    let _workspace = common::TestWorkspace::with_config(&config);
+    let _workspace = mock.workspace();
     let app = build_router(resolve_static_root());
     let home = app.clone().oneshot(
         Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap()
@@ -405,9 +287,10 @@ async fn search_result_is_sent_in_real_openai_followup_request() {
     let body_bytes = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
     let body = std::str::from_utf8(&body_bytes).unwrap().to_owned();
 
-    let request_one = requests_rx.recv().await.expect("first model request");
-    let request_two = requests_rx.recv().await.expect("second model request");
-    mock.await.expect("mock server completes two requests");
+    env::remove_var("BRAVE_API_KEY");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2, "exactly two model requests expected");
+    let (request_one, request_two) = (&requests[0], &requests[1]);
 
     assert!(request_one["tools"].as_array().unwrap().iter().any(|tool| {
         tool["function"]["name"] == "brave_web_search"
@@ -429,11 +312,6 @@ async fn search_result_is_sent_in_real_openai_followup_request() {
     }), "second request must retain original question: {request_two}");
     assert!(body.contains("final answer"), "expected final answer, got: {body}");
     assert!(body.contains("<think>Search complete.</think>"), "expected search complete marker, got: {body}");
-    assert!(requests_rx.try_recv().is_err(), "exactly two model requests expected");
-
-    for (key, value) in previous {
-        if let Some(value) = value { env::set_var(key, value); } else { env::remove_var(key); }
-    }
 }
 
 #[tokio::test]
@@ -443,7 +321,7 @@ async fn search_result_injected_into_augmented_messages() {
 
     // Brave results contain a unique token we can check made it to the model
     // (visible in the augmented user message that stream_chat receives).
-    // The final chunks come from CHATBOT_TEST_OPENAI_CHUNKS, so the search
+    // The final chunks come from the scripted upstream, so the search
     // result text itself won't appear in the response — but no error should occur
     // and the response should stream successfully.
     let body = chat_with_search(
@@ -475,26 +353,27 @@ async fn premium_search_provider_rejects_search_from_free_accounts() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "search_test_secret");
-    let _workspace = common::TestWorkspace::with_config(
+    let mock = common::MockUpstream::start();
+    let _workspace = common::TestWorkspace::with_config(&format!(
         r#"
 search_providers:
   brave:
     tier: premium
+    base_url: "{brave}"
 llms:
   - provider_name: "default"
     type: "openai"
     model_name: "gpt-test"
-    base_url: "https://api.openai.com/v1"
-    api_key: "${OPENAI_API_KEY}"
+    base_url: "{base}"
+    api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: private
 "#,
-    );
+        brave = mock.brave_base_url(),
+        base = mock.base_url(),
+    ));
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["Direct answer.".to_string()]).unwrap(),
-    );
+    mock.set_chunks(&["Direct answer."]);
 
     let app = build_router(resolve_static_root());
     let home_response = app
@@ -540,5 +419,4 @@ llms:
     let _ = to_bytes(allowed.into_body(), 512 * 1024).await.unwrap();
 
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 }

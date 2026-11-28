@@ -143,7 +143,6 @@ async fn get_sets(app: &axum::Router, auth: &AuthCtx) -> serde_json::Value {
 }
 
 async fn chat_turn(app: &axum::Router, auth: &AuthCtx, set_name: &str, message: &str) {
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["a1"]"#);
     let res = app
         .clone()
         .oneshot(
@@ -171,7 +170,9 @@ async fn fork_set_copies_prefix_and_autonames() {
     let _guard = common::test_lock();
     common::init_tracing();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
+    mock.set_chunks(&["a1"]);
 
     let username = "forkuser";
     let password = "Sup3rS3cret!";

@@ -222,12 +222,9 @@ async fn regenerate_invalid_set_id_saved_as_chat_turn() {
     assert_saved_turn(status, &content_type, &text, "invalid set_id");
 }
 
-async fn guest_session_with_history(app: &axum::Router) -> (String, String) {
+async fn guest_session_with_history(app: &axum::Router, mock: &common::MockUpstream) -> (String, String) {
     let (cookie, csrf) = common::guest_session(app).await;
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["seed chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["seed chunk"]);
     let response = post_chat(
         app,
         &cookie,
@@ -239,7 +236,6 @@ async fn guest_session_with_history(app: &axum::Router) -> (String, String) {
     let _ = to_bytes(response.into_body(), 512 * 1024)
         .await
         .expect("drain seed chat");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     (cookie, csrf)
 }
 
@@ -248,9 +244,10 @@ async fn regenerate_pair_index_out_of_range_saved_as_chat_turn() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session_with_history(&app).await;
+    let (cookie, csrf) = guest_session_with_history(&app, &mock).await;
 
     let (status, content_type, text) = read_raw(
         post_regenerate(
@@ -270,9 +267,10 @@ async fn regenerate_missing_pair_index_saved_as_chat_turn() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session_with_history(&app).await;
+    let (cookie, csrf) = guest_session_with_history(&app, &mock).await;
 
     let (status, content_type, text) = read_raw(
         post_regenerate(
@@ -297,9 +295,10 @@ async fn regenerate_postlock_validation_releases_lock() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session_with_history(&app).await;
+    let (cookie, csrf) = guest_session_with_history(&app, &mock).await;
 
     let (status, _, text) = read_raw(
         post_regenerate(
@@ -314,10 +313,7 @@ async fn regenerate_postlock_validation_releases_lock() {
     assert_eq!(status, StatusCode::OK, "post-lock failure must save turn, got {text}");
     assert!(text.contains("pair_index out of range"), "unexpected body: {text}");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["recovered chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["recovered chunk"]);
     let (status, content_type, text) = read_raw(
         post_regenerate(
             &app,
@@ -328,7 +324,6 @@ async fn regenerate_postlock_validation_releases_lock() {
         .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "lock must be released after post-lock failure, got {text}");
     assert!(
         content_type.starts_with("text/plain"),

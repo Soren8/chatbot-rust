@@ -17,8 +17,8 @@
 //! Read-only exploration recommends a concrete owned dependency, not a
 //! provider trait.
 //!
-//! Fixture pattern: `TestWorkspace` serialized config plus env
-//! (`CHATBOT_TEST_*`, `BRAVE_API_KEY`), actual HTTP assertions via
+//! Fixture pattern: `TestWorkspace` serialized config pointing providers at
+//! `common::MockUpstream`, plus `BRAVE_API_KEY`, actual HTTP assertions via
 //! `common::workspace_router`. No real secrets, live config, or `data/` reads.
 //!
 //! Already pinned elsewhere and not duplicated here:
@@ -70,74 +70,60 @@ use std::sync::Arc;
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
     env::remove_var("XAI_API_KEY");
 }
 
-fn set_chunks(chunks: &[&str]) {
-    let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&owned).unwrap(),
+/// Two providers, `default` and `second`, each on its own mock upstream that
+/// streams a provider-specific marker; `default_llm` selects the default.
+fn two_provider_config(default_llm: Option<&str>) -> (String, common::MockUpstream, common::MockUpstream) {
+    let first = common::MockUpstream::start();
+    first.set_chunks(&["from-default-marker-aaa"]);
+    let second = common::MockUpstream::start();
+    second.set_chunks(&["from-second-marker-bbb"]);
+    let default_llm = default_llm
+        .map(|name| format!("default_llm: \"{name}\"\n"))
+        .unwrap_or_default();
+    let config = format!(
+        r#"
+{default_llm}llms:
+  - provider_name: "default"
+    type: "openai"
+    model_name: "gpt-test"
+    base_url: "{first}"
+    api_key: "${{OPENAI_API_KEY}}"
+    context_size: 4096
+  - provider_name: "second"
+    type: "openai"
+    model_name: "gpt-second"
+    base_url: "{second}"
+    api_key: "${{OPENAI_API_KEY}}"
+    context_size: 4096
+"#,
+        first = first.base_url(),
+        second = second.base_url(),
     );
+    (config, first, second)
 }
 
-const TWO_PROVIDER_CONFIG: &str = r#"
-llms:
-  - provider_name: "default"
-    type: "openai"
-    model_name: "gpt-test"
-    base_url: "https://api.openai.com/v1"
-    api_key: "${OPENAI_API_KEY}"
-    context_size: 4096
-    test_chunks: ["from-default-marker-aaa"]
-  - provider_name: "second"
-    type: "openai"
-    model_name: "gpt-second"
-    base_url: "https://api.openai.com/v1"
-    api_key: "${OPENAI_API_KEY}"
-    context_size: 4096
-    test_chunks: ["from-second-marker-bbb"]
-"#;
-
-const TWO_PROVIDER_WITH_DEFAULT_LLM_CONFIG: &str = r#"
-default_llm: "second"
-llms:
-  - provider_name: "default"
-    type: "openai"
-    model_name: "gpt-test"
-    base_url: "https://api.openai.com/v1"
-    api_key: "${OPENAI_API_KEY}"
-    context_size: 4096
-    test_chunks: ["from-default-marker-aaa"]
-  - provider_name: "second"
-    type: "openai"
-    model_name: "gpt-second"
-    base_url: "https://api.openai.com/v1"
-    api_key: "${OPENAI_API_KEY}"
-    context_size: 4096
-    test_chunks: ["from-second-marker-bbb"]
-"#;
-
-const STUB_MIXED_CONFIG: &str = r#"
-llms:
-  - provider_name: "default"
-    type: "openai"
-    model_name: "gpt-test"
-    base_url: "https://api.openai.com/v1"
-    api_key: "${OPENAI_API_KEY}"
-    context_size: 4096
-    privacy_level: "private"
-  - provider_name: "legacy"
-    type: "stub"
-    model_name: "stub-model"
-    base_url: "https://example.test/v1"
-    context_size: 4096
-    privacy_level: "private"
-"#;
+/// Workspace router whose generation map adds a `legacy` provider of a type
+/// the handlers do not support; config validation refuses such types, so only
+/// an explicit map can carry one.
+fn unsupported_provider_router() -> Router {
+    let (_app, services) = common::workspace_router(resolve_static_root());
+    let default = chatbot_core::config::get_provider_config(Some("default"))
+        .expect("default provider config");
+    let mut legacy = default.clone();
+    legacy.provider_name = "legacy".to_owned();
+    legacy.provider_type = "unsupported".to_owned();
+    let deps = GenerationDeps::new(
+        HashMap::from([("default".to_owned(), default), ("legacy".to_owned(), legacy)]),
+        "default".to_owned(),
+        true,
+        false,
+        None,
+    );
+    build_router_with_services(resolve_static_root(), services.with_generation_deps(deps))
+}
 
 const SAVE_FALSE_CONFIG: &str = r#"
 save_thoughts: false
@@ -436,7 +422,8 @@ async fn chat_omitted_model_uses_first_provider_by_default() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
+    let (config, _first, _second) = two_provider_config(None);
+    let _workspace = common::TestWorkspace::with_config(&config);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -475,7 +462,8 @@ async fn chat_empty_model_uses_first_provider_by_default() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
+    let (config, _first, _second) = two_provider_config(None);
+    let _workspace = common::TestWorkspace::with_config(&config);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -510,7 +498,8 @@ async fn chat_explicit_second_model_uses_second_provider() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
+    let (config, _first, _second) = two_provider_config(None);
+    let _workspace = common::TestWorkspace::with_config(&config);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -545,7 +534,8 @@ async fn chat_omitted_model_uses_default_llm_when_configured() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_WITH_DEFAULT_LLM_CONFIG);
+    let (config, _first, _second) = two_provider_config(Some("second"));
+    let _workspace = common::TestWorkspace::with_config(&config);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -580,7 +570,8 @@ async fn regenerate_omitted_model_uses_first_provider_by_default() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
+    let (config, _first, _second) = two_provider_config(None);
+    let _workspace = common::TestWorkspace::with_config(&config);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -691,14 +682,15 @@ async fn regenerate_unknown_model_nonempty_saves_error_turn() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "prov_cfg_regen_unknown", "ProvCfgRegen1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "prov_cfg_regen_unknown", "ProvCfgRegen1!").await;
 
-    set_chunks(&["seed answer"]);
+    mock.set_chunks(&["seed answer"]);
     let (first_status, _, _) = post_chat(
         &app,
         &auth.cookie,
@@ -709,7 +701,7 @@ async fn regenerate_unknown_model_nonempty_saves_error_turn() {
     .await;
     assert_eq!(first_status, StatusCode::OK);
 
-    set_chunks(&["unused"]);
+    mock.set_chunks(&["unused"]);
     let (status, content_type, body) = post_regenerate(
         &app,
         &auth.cookie,
@@ -751,14 +743,15 @@ async fn chat_unsupported_provider_nonempty_saves_error_turn() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "prov_cfg_stub_chat", "ProvCfgStub1!");
 
-    let (app, _services) = common::workspace_router(resolve_static_root());
+    let app = unsupported_provider_router();
     let auth = login_user(&app, "prov_cfg_stub_chat", "ProvCfgStub1!").await;
 
-    set_chunks(&["seed answer"]);
+    mock.set_chunks(&["seed answer"]);
     let (first_status, _, _) = post_chat(
         &app,
         &auth.cookie,
@@ -769,7 +762,7 @@ async fn chat_unsupported_provider_nonempty_saves_error_turn() {
     .await;
     assert_eq!(first_status, StatusCode::OK);
 
-    set_chunks(&["unused"]);
+    mock.set_chunks(&["unused"]);
     let (status, content_type, body) = post_chat(
         &app,
         &auth.cookie,
@@ -811,10 +804,11 @@ async fn chat_unsupported_provider_empty_returns_direct400() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     clear_generation_env();
 
-    let (app, _services) = common::workspace_router(resolve_static_root());
+    let app = unsupported_provider_router();
     let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, body) = post_chat(
@@ -844,14 +838,15 @@ async fn regenerate_unsupported_provider_nonempty_saves_error_turn() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "prov_cfg_stub_regen", "ProvCfgStub2!");
 
-    let (app, _services) = common::workspace_router(resolve_static_root());
+    let app = unsupported_provider_router();
     let auth = login_user(&app, "prov_cfg_stub_regen", "ProvCfgStub2!").await;
 
-    set_chunks(&["seed answer"]);
+    mock.set_chunks(&["seed answer"]);
     let (first_status, _, _) = post_chat(
         &app,
         &auth.cookie,
@@ -862,7 +857,7 @@ async fn regenerate_unsupported_provider_nonempty_saves_error_turn() {
     .await;
     assert_eq!(first_status, StatusCode::OK);
 
-    set_chunks(&["unused"]);
+    mock.set_chunks(&["unused"]);
     let (status, content_type, body) = post_regenerate(
         &app,
         &auth.cookie,
@@ -903,10 +898,11 @@ async fn regenerate_unsupported_provider_whitespace_returns_direct400() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     clear_generation_env();
 
-    let (app, _services) = common::workspace_router(resolve_static_root());
+    let app = unsupported_provider_router();
     let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, body) = post_regenerate(
@@ -936,14 +932,15 @@ async fn chat_save_thoughts_default_preserves_think_in_history() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "prov_cfg_save_default", "ProvCfgSave1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "prov_cfg_save_default", "ProvCfgSave1!").await;
 
-    set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
+    mock.set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
     let (status, _, body) = post_chat(
         &app,
         &auth.cookie,
@@ -977,14 +974,15 @@ async fn chat_save_thoughts_false_strips_think_on_persist_but_streams_raw() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "prov_cfg_save_false", "ProvCfgSave2!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "prov_cfg_save_false", "ProvCfgSave2!").await;
 
-    set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
+    mock.set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
     let (status, _, body) = post_chat(
         &app,
         &auth.cookie,
@@ -1022,14 +1020,17 @@ async fn chat_save_thoughts_config_false_strips_by_default() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let workspace = common::TestWorkspace::with_config(SAVE_FALSE_CONFIG);
+    let mock = common::MockUpstream::start();
+    let workspace = common::TestWorkspace::with_config(
+        &SAVE_FALSE_CONFIG.replace("https://api.openai.com/v1", &mock.base_url()),
+    );
     clear_generation_env();
     seed_user(workspace.path(), "prov_cfg_save_cfg", "ProvCfgSave3!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "prov_cfg_save_cfg", "ProvCfgSave3!").await;
 
-    set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
+    mock.set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
     let (status, _, _) = post_chat(
         &app,
         &auth.cookie,
@@ -1058,14 +1059,17 @@ async fn chat_save_thoughts_true_overrides_config_false() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
-    let workspace = common::TestWorkspace::with_config(SAVE_FALSE_CONFIG);
+    let mock = common::MockUpstream::start();
+    let workspace = common::TestWorkspace::with_config(
+        &SAVE_FALSE_CONFIG.replace("https://api.openai.com/v1", &mock.base_url()),
+    );
     clear_generation_env();
     seed_user(workspace.path(), "prov_cfg_save_override", "ProvCfgSave4!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "prov_cfg_save_override", "ProvCfgSave4!").await;
 
-    set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
+    mock.set_chunks(&["answer-start ", "<think>secret-plan</think>", " answer-end"]);
     let (status, _, _) = post_chat(
         &app,
         &auth.cookie,
@@ -1270,27 +1274,6 @@ async fn chat_send_thoughts_config_true_preserves_by_default() {
     assert_eq!(chatbot_server::test_instrumentation::take_error_count(), 0);
 }
 
-fn test_provider_with_chunks(name: &str, chunks: &[&str]) -> ProviderConfig {
-    ProviderConfig {
-        privacy_level: chatbot_core::config::PrivacyLevel::default_destination(),
-        provider_name: name.to_owned(),
-        provider_type: "openai".to_owned(),
-        tier: None,
-        model_name: format!("{name}-model"),
-        context_size: Some(4096),
-        base_url: "https://api.openai.com/v1".to_owned(),
-        api_key: None,
-        allowed_providers: Vec::new(),
-        request_timeout: None,
-        rate_limit_retries: None,
-        rate_limit_max_wait_secs: None,
-        test_chunks: Some(chunks.iter().map(|s| s.to_string()).collect()),
-        search: false,
-        xai_search: true,
-        xai_zdr: false,
-    }
-}
-
 fn mock_provider(base_url: &str) -> ProviderConfig {
     ProviderConfig {
         privacy_level: chatbot_core::config::PrivacyLevel::default_destination(),
@@ -1305,11 +1288,20 @@ fn mock_provider(base_url: &str) -> ProviderConfig {
         request_timeout: None,
         rate_limit_retries: None,
         rate_limit_max_wait_secs: None,
-        test_chunks: None,
         search: false,
         xai_search: true,
         xai_zdr: false,
     }
+}
+
+/// Provider `name` on its own mock upstream that streams `marker`.
+fn scripted_provider(name: &str, marker: &str) -> (ProviderConfig, common::MockUpstream) {
+    let upstream = common::MockUpstream::start();
+    upstream.set_chunks(&[marker]);
+    let mut provider = mock_provider(&upstream.base_url());
+    provider.provider_name = name.to_owned();
+    provider.model_name = format!("{name}-model");
+    (provider, upstream)
 }
 
 fn deps_from_list(
@@ -1348,22 +1340,20 @@ async fn two_routers_isolate_provider_maps_and_default_selection() {
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_generation_env();
 
+    let (a_default, _a_default) = scripted_provider("default", "router-a-default-aaa");
+    let (a_second, _a_second) = scripted_provider("second", "router-a-second-bbb");
+    let (a_only, _a_only) = scripted_provider("only-a", "router-a-only-eee");
+    let (b_default, _b_default) = scripted_provider("default", "router-b-default-ccc");
+    let (b_second, _b_second) = scripted_provider("second", "router-b-second-ddd");
     let deps_a = deps_from_list(
-        vec![
-            test_provider_with_chunks("default", &["router-a-default-aaa"]),
-            test_provider_with_chunks("second", &["router-a-second-bbb"]),
-            test_provider_with_chunks("only-a", &["router-a-only-eee"]),
-        ],
+        vec![a_default, a_second, a_only],
         "default",
         true,
         false,
         None,
     );
     let deps_b = deps_from_list(
-        vec![
-            test_provider_with_chunks("default", &["router-b-default-ccc"]),
-            test_provider_with_chunks("second", &["router-b-second-ddd"]),
-        ],
+        vec![b_default, b_second],
         "second",
         true,
         false,
@@ -1513,39 +1503,31 @@ async fn two_routers_isolate_brave_eligibility() {
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_generation_env();
 
+    let final_marker = vec!["brave-final-marker".to_string()];
     let deps_a = deps_from_list(
-        vec![test_provider_with_chunks(
-            "default",
-            &["brave-final-marker"],
-        )],
+        vec![mock_provider("https://api.openai.com/v1")],
         "default",
         true,
         false,
         Some("router-a-brave-key"),
     )
+    .with_fake_chunks(final_marker.clone())
     .with_fake_tool_query("weather today".to_string())
     .with_fake_brave_results("Atlanta: 72F, sunny".to_string());
     let deps_b = deps_from_list(
-        vec![test_provider_with_chunks(
-            "default",
-            &["brave-final-marker"],
-        )],
+        vec![mock_provider("https://api.openai.com/v1")],
         "default",
         true,
         false,
         None,
-    );
+    )
+    .with_fake_chunks(final_marker);
     let app_a = isolated_router(deps_a);
     let app_b = isolated_router(deps_b);
 
-    // Ambient decoys must not leak into owned routers: the explicit fakes
+    // The ambient key must not leak into owned routers: the explicit fakes
     // above win for A, and B stays keyless despite the ambient key.
     env::set_var("BRAVE_API_KEY", "ambient-decoy-key");
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY",
-        "ambient-decoy-query",
-    );
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "ambient-decoy-results");
 
     let (cookie_a, csrf_a) = common::guest_session(&app_a).await;
     let (cookie_b, csrf_b) = common::guest_session(&app_b).await;
@@ -1567,8 +1549,6 @@ async fn two_routers_isolate_brave_eligibility() {
     )
     .await;
 
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
     clear_generation_env();
 
     assert_eq!(status_a, StatusCode::OK);

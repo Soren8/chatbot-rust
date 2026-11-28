@@ -2,9 +2,8 @@
 //!
 //! Given two fully owned routers (separate identity stores, session mirrors,
 //! durable history, account roots/secrets, generation maps and request
-//! configs), when ambient fake env is poisoned with decoys
-//! (`CHATBOT_TEST_OPENAI_CHUNKS` / `CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY` /
-//! `CHATBOT_TEST_BRAVE_RESULTS` / `XAI_API_KEY`), then CSRF policy, cookie
+//! configs), when the ambient `XAI_API_KEY` is poisoned with a decoy, then
+//! CSRF policy, cookie
 //! `Secure`/`Max-Age`, home prompt/models, voice endpoints and fake
 //! stream/search responses stay scoped per router with no decoy leak and no
 //! real upstream calls when fakes are present.
@@ -49,31 +48,18 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 fn clear_owned_env() {
-    for key in [
-        "BRAVE_API_KEY",
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        "CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS",
-        "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY",
-        "CHATBOT_TEST_BRAVE_RESULTS",
-        "XAI_API_KEY",
-    ] {
+    for key in ["BRAVE_API_KEY", "XAI_API_KEY"] {
         env::remove_var(key);
     }
 }
 
-/// Poison ambient fake env with decoys owned routers must ignore. Each test
-/// asserts its explicit fakes win and no decoy leaks into either router.
+/// Poison the ambient XAI key with a decoy owned routers must ignore. Each
+/// test asserts its explicit inputs win and no decoy leaks into either router.
 fn poison_fake_env() {
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["env-decoy-chunk".to_string()]).unwrap(),
-    );
-    env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "env-decoy-query");
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "env-decoy-results");
     env::set_var("XAI_API_KEY", "env-decoy-xai-key");
 }
 
-fn test_provider_with_chunks(name: &str, chunks: &[&str]) -> ProviderConfig {
+fn test_provider(name: &str) -> ProviderConfig {
     ProviderConfig {
         privacy_level: chatbot_core::config::PrivacyLevel::default_destination(),
         provider_name: name.to_string(),
@@ -87,7 +73,6 @@ fn test_provider_with_chunks(name: &str, chunks: &[&str]) -> ProviderConfig {
         request_timeout: Some(5.0),
         rate_limit_retries: Some(0),
         rate_limit_max_wait_secs: Some(0.02),
-        test_chunks: Some(chunks.iter().map(|s| s.to_string()).collect()),
         search: false,
         xai_search: true,
         xai_zdr: false,
@@ -100,6 +85,12 @@ fn deps_from_entries(entries: Vec<ProviderConfig>, default: &str) -> GenerationD
         map.insert(entry.provider_name.clone(), entry);
     }
     GenerationDeps::new(map, default.to_owned(), true, false, None)
+}
+
+/// Owned deps for one provider `name` whose stream is the owned fake `chunks`.
+fn fake_deps(name: &str, chunks: &[&str]) -> GenerationDeps {
+    deps_from_entries(vec![test_provider(name)], name)
+        .with_fake_chunks(chunks.iter().map(|chunk| chunk.to_string()).collect())
 }
 
 struct OwnedRouter {
@@ -305,7 +296,6 @@ fn mock_openai_provider(base_url: &str) -> ProviderConfig {
         request_timeout: Some(5.0),
         rate_limit_retries: Some(0),
         rate_limit_max_wait_secs: Some(0.02),
-        test_chunks: None,
         search: false,
         xai_search: true,
         xai_zdr: false,
@@ -326,7 +316,6 @@ fn mock_xai_provider(base_url: &str) -> ProviderConfig {
         request_timeout: Some(5.0),
         rate_limit_retries: Some(0),
         rate_limit_max_wait_secs: Some(0.02),
-        test_chunks: None,
         search: false,
         xai_search: true,
         xai_zdr: false,
@@ -357,13 +346,7 @@ async fn global_identity_with_owned_config_scopes_bootstrap_and_validation() {
             "prompt".to_string(),
             "http://127.0.0.1:1".to_string(),
         );
-        let mut map = HashMap::new();
-        map.insert(
-            "default".to_string(),
-            test_provider_with_chunks("default", &["global-fake-marker"]),
-        );
-        let generation =
-            GenerationDeps::new(map, "default".to_string(), true, false, None);
+        let generation = fake_deps("default", &["global-fake-marker"]);
         let identity = RequestIdentity::global().with_config_source(config.clone());
         let services = AppServices::with_identity(identity)
             .with_generation_deps(generation)
@@ -397,7 +380,7 @@ async fn global_identity_with_owned_config_scopes_bootstrap_and_validation() {
 
     assert_eq!(status_off, StatusCode::OK);
     assert!(
-        body_off.contains("global-fake-marker") && !body_off.contains("env-decoy-chunk"),
+        body_off.contains("global-fake-marker"),
         "global CSRF-off must bootstrap and validate open, got: {body_off}"
     );
     assert_eq!(status_on, StatusCode::UNAUTHORIZED);
@@ -419,8 +402,8 @@ async fn two_routers_isolate_csrf_policy_with_poisoned_env() {
 
     let config_a = ConfigSource::new(false, 3600, "prompt-a".to_string(), "http://127.0.0.1:1".to_string());
     let config_b = ConfigSource::new(true, 3600, "prompt-b".to_string(), "http://127.0.0.1:1".to_string());
-    let deps_a = deps_from_entries(vec![test_provider_with_chunks("default", &["csrf-a-marker-aaa"])], "default");
-    let deps_b = deps_from_entries(vec![test_provider_with_chunks("default", &["csrf-b-marker-bbb"])], "default");
+    let deps_a = fake_deps("default", &["csrf-a-marker-aaa"]);
+    let deps_b = fake_deps("default", &["csrf-b-marker-bbb"]);
     let router_a = owned_router(config_a, deps_a, "csrf-secret-a", None, None);
     let router_b = owned_router(config_b, deps_b, "csrf-secret-b", None, None);
 
@@ -488,12 +471,6 @@ async fn two_routers_isolate_csrf_policy_with_poisoned_env() {
         "csrf-on router must stream its own fake with token, got: {body_b_shut}"
     );
     assert_eq!(status_cross, StatusCode::UNAUTHORIZED);
-    assert!(
-        !body_a_open.contains("env-decoy-chunk")
-            && !body_a_shut.contains("env-decoy-chunk")
-            && !body_b_shut.contains("env-decoy-chunk"),
-        "poisoned chunks must not leak: {body_a_open} / {body_a_shut} / {body_b_shut}"
-    );
     assert_eq!(chatbot_server::test_instrumentation::take_error_count(), 0);
 }
 
@@ -513,10 +490,7 @@ async fn two_routers_isolate_cookie_secure_and_max_age() {
     let config_a = ConfigSource::new(true, 3600, "prompt-a".to_string(), "http://127.0.0.1:1".to_string());
     let config_b = ConfigSource::new(false, 7200, "prompt-b".to_string(), "http://127.0.0.1:1".to_string());
     let deps = || {
-        deps_from_entries(
-            vec![test_provider_with_chunks("default", &["cookie-marker"])],
-            "default",
-        )
+        fake_deps("default", &["cookie-marker"])
     };
     let router_a = owned_router(config_a, deps(), "cookie-secret-a", None, None);
     let router_b = owned_router(config_b, deps(), "cookie-secret-b", None, None);
@@ -570,8 +544,8 @@ async fn two_routers_isolate_home_prompt_and_models() {
         "prompt-B-HOME-BBB".to_string(),
         "http://127.0.0.1:1".to_string(),
     );
-    let deps_a = deps_from_entries(vec![test_provider_with_chunks("alpha-only", &["a"])], "alpha-only");
-    let deps_b = deps_from_entries(vec![test_provider_with_chunks("beta-only", &["b"])], "beta-only");
+    let deps_a = fake_deps("alpha-only", &["a"]);
+    let deps_b = fake_deps("beta-only", &["b"]);
     let router_a = owned_router(config_a, deps_a, "home-secret-a", None, None);
     let router_b = owned_router(config_b, deps_b, "home-secret-b", None, None);
 
@@ -681,19 +655,11 @@ async fn two_routers_isolate_fake_search_via_captured_requests() {
             && body_a.contains("mock-answer-a"),
         "router A must run explicit search then mock answer, got: {body_a}"
     );
-    assert!(
-        !body_a.contains("env-decoy-query") && !body_a.contains("env-decoy-results"),
-        "poisoned search env must not leak into A: {body_a}"
-    );
     let last_a = payloads_a.last().expect("router A final payload");
     let last_a_str = serde_json::to_string(last_a).expect("serialize A");
     assert!(
         last_a_str.contains("router-a-brave-RESULT"),
         "captured final request must carry explicit brave results, got: {last_a_str}"
-    );
-    assert!(
-        !last_a_str.contains("env-decoy-results"),
-        "captured request must not carry decoy results: {last_a_str}"
     );
     assert!(
         !body_b.contains("<think>Searching"),
@@ -706,8 +672,7 @@ async fn two_routers_isolate_fake_search_via_captured_requests() {
     let last_b = payloads_b.last().expect("router B payload");
     let last_b_str = serde_json::to_string(last_b).expect("serialize B");
     assert!(
-        !last_b_str.contains("router-a-brave-RESULT")
-            && !last_b_str.contains("env-decoy-results"),
+        !last_b_str.contains("router-a-brave-RESULT"),
         "router B request must carry no search results: {last_b_str}"
     );
     assert_eq!(chatbot_server::test_instrumentation::take_error_count(), 0);
@@ -852,10 +817,7 @@ async fn two_routers_isolate_voice_endpoint_for_deep_health() {
     )
     .with_stt(voice_at("http://127.0.0.1:1"));
     let deps = || {
-        deps_from_entries(
-            vec![test_provider_with_chunks("default", &["voice-marker"])],
-            "default",
-        )
+        fake_deps("default", &["voice-marker"])
     };
     let router_a = owned_router(config_a, deps(), "voice-secret-a", None, None);
     let router_b = owned_router(config_b, deps(), "voice-secret-b", None, None);

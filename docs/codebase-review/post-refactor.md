@@ -181,6 +181,8 @@ Add mock xAI failed/incomplete/error/EOF cases and map unsuccessful terminal out
 
 `provider_log_privacy.rs:133–151` supplies `CHATBOT_TEST_BRAVE_RESULTS`, so the “query never enters logs” test bypasses every HTTP failure above. Source confirms the missing URL redaction; this review did not send a private query to Brave or dynamically exercise its production endpoint.
 
+Update: the `CHATBOT_TEST_*` hooks are gone from production code. `search_query_never_enters_logs` now sends the query through the real Brave client to `common::MockUpstream` (`search_providers.brave.base_url`) and asserts the request arrived.
+
 Remove sensitive URL/query material at error construction and log bounded status/failure categories. Extend the injectable-endpoint tests to capture tracing on transport, non-2xx and malformed-JSON failures with a query sentinel.
 
 ### PR-011 — STT staging is outside cancellation-safe file ownership

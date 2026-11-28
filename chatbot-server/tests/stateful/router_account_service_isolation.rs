@@ -45,19 +45,9 @@ fn disable_rate_limits() {
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
     env::remove_var("XAI_API_KEY");
 }
 
-fn set_chunks(chunks: &[&str]) {
-    let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&owned).expect("chunk json"),
-    );
-}
 
 fn session_pair(response: &axum::http::Response<Body>) -> String {
     response
@@ -499,7 +489,8 @@ async fn owned_routers_isolate_password_login_and_chat() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     disable_rate_limits();
     clear_generation_env();
 
@@ -560,7 +551,7 @@ async fn owned_routers_isolate_password_login_and_chat() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "router A must reject B's key");
 
-    set_chunks(&["answer from A"]);
+    mock.set_chunks(&["answer from A"]);
     let (status, body) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -572,7 +563,7 @@ async fn owned_routers_isolate_password_login_and_chat() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("answer from A"), "got: {body}");
 
-    set_chunks(&["answer from B"]);
+    mock.set_chunks(&["answer from B"]);
     let (status, body) = post_chat(
         &setup_b.app,
         &cookie_b,
@@ -590,7 +581,7 @@ async fn owned_routers_isolate_password_login_and_chat() {
     let cookie_header_a = format!("{cookie_a}; {}", enc_key_pair(&login_cookies_a));
     let cookie_header_b = format!("{cookie_b}; {}", enc_key_pair(&login_cookies_b));
 
-    set_chunks(&["cookie answer A"]);
+    mock.set_chunks(&["cookie answer A"]);
     let (status, body) = post_chat_cookie_only(
         &setup_a.app,
         &cookie_header_a,
@@ -601,7 +592,7 @@ async fn owned_routers_isolate_password_login_and_chat() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("cookie answer A"), "got: {body}");
 
-    set_chunks(&["cookie answer B"]);
+    mock.set_chunks(&["cookie answer B"]);
     let (status, body) = post_chat_cookie_only(
         &setup_b.app,
         &cookie_header_b,

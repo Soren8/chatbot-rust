@@ -67,60 +67,23 @@ pub struct OpenAiProvider {
     api_key: Option<String>,
     model: String,
     allowed_providers: Vec<String>,
-    test_chunks: Option<Vec<String>>,
     rate_limit_retries: u32,
     rate_limit_max_wait: Duration,
-    /// Owned fake delay/tool inputs. `None` means live: read the corresponding
-    /// env var at the original stream site. `Some` means owned: use the
-    /// explicit value with no env read.
-    fake_delay_ms: Option<u64>,
-    fake_tool_query: Option<Option<String>>,
+    /// Owned fake inputs from [`OpenAiProvider::new_owned`]; live providers
+    /// have none and always stream over HTTP.
+    fake_chunks: Option<Vec<String>>,
+    fake_delay_ms: u64,
+    fake_tool_query: Option<String>,
 }
 
 impl OpenAiProvider {
     pub fn new(config: &ProviderConfig) -> Result<Self> {
-        let timeout = Duration::from_secs_f64(config.request_timeout.unwrap_or(300.0));
-        let client = super::shared_client(timeout)?;
-
-        // If the provider-level config does not include test chunks, allow overriding
-        // via the `CHATBOT_TEST_OPENAI_CHUNKS` environment variable so tests can
-        // stub out network calls without requiring the provider configuration to
-        // be mutated.
-        let mut test_chunks = config.test_chunks.clone();
-        if test_chunks.is_none() {
-            if let Ok(env_val) = std::env::var("CHATBOT_TEST_OPENAI_CHUNKS") {
-                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&env_val) {
-                    test_chunks = Some(parsed);
-                }
-            }
-        }
-
-        Ok(Self {
-            client,
-            base_url: config.base_url.clone(),
-            api_key: config.api_key.clone(),
-            model: config.model_name.clone(),
-            allowed_providers: config.allowed_providers.clone(),
-            test_chunks,
-            rate_limit_retries: config
-                .rate_limit_retries
-                .unwrap_or(DEFAULT_RATE_LIMIT_RETRIES),
-            rate_limit_max_wait: Duration::from_secs_f64(
-                config
-                    .rate_limit_max_wait_secs
-                    .unwrap_or(DEFAULT_RATE_LIMIT_MAX_WAIT_SECS),
-            ),
-            fake_delay_ms: None,
-            fake_tool_query: None,
-        })
+        Self::new_owned(config, None, 0, None)
     }
 
-    /// Owned construction: explicit fake chunks/delay/tool query with no env
-    /// reads. `fake_chunks` `Some` overrides `config.test_chunks`; `None`
-    /// falls back to `config.test_chunks`. `fake_tool_query` `Some` nonempty
-    /// emits that tool call; `None` (empty is normalized to `None` by the
-    /// caller) means no tool fake and no env read. Live routers keep using
-    /// [`OpenAiProvider::new`] so env lookup timing is untouched.
+    /// Construction with explicit fake chunks/delay/tool query. `fake_chunks`
+    /// `Some` replaces the HTTP stream; a nonempty `fake_tool_query` makes
+    /// tool-aware streams emit that search call.
     pub fn new_owned(
         config: &ProviderConfig,
         fake_chunks: Option<Vec<String>>,
@@ -130,16 +93,12 @@ impl OpenAiProvider {
         let timeout = Duration::from_secs_f64(config.request_timeout.unwrap_or(300.0));
         let client = super::shared_client(timeout)?;
 
-        let test_chunks = fake_chunks.or_else(|| config.test_chunks.clone());
-        let fake_tool_query = fake_tool_query.filter(|q| !q.is_empty());
-
         Ok(Self {
             client,
             base_url: config.base_url.clone(),
             api_key: config.api_key.clone(),
             model: config.model_name.clone(),
             allowed_providers: config.allowed_providers.clone(),
-            test_chunks,
             rate_limit_retries: config
                 .rate_limit_retries
                 .unwrap_or(DEFAULT_RATE_LIMIT_RETRIES),
@@ -148,26 +107,10 @@ impl OpenAiProvider {
                     .rate_limit_max_wait_secs
                     .unwrap_or(DEFAULT_RATE_LIMIT_MAX_WAIT_SECS),
             ),
-            fake_delay_ms: Some(fake_delay_ms),
-            fake_tool_query: Some(fake_tool_query),
+            fake_chunks,
+            fake_delay_ms,
+            fake_tool_query: fake_tool_query.filter(|q| !q.is_empty()),
         })
-    }
-
-    fn chunk_delay_ms(&self) -> u64 {
-        match self.fake_delay_ms {
-            Some(delay) => delay,
-            None => std::env::var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-        }
-    }
-
-    fn tool_query_override(&self) -> Option<String> {
-        match &self.fake_tool_query {
-            Some(query) => query.clone(),
-            None => std::env::var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY").ok(),
-        }
     }
 
     fn request_setup(
@@ -206,11 +149,10 @@ impl OpenAiProvider {
         &self,
         messages: Vec<ChatMessagePayload>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send + 'static>>> {
-        if let Some(ref chunks) = self.test_chunks {
+        if let Some(ref chunks) = self.fake_chunks {
             let chunks = chunks.clone();
             // Optional per-chunk delay so tests can abort mid-stream (client Stop).
-            // Live reads the env at this site; owned uses its explicit delay.
-            let delay_ms: u64 = self.chunk_delay_ms();
+            let delay_ms = self.fake_delay_ms;
             if delay_ms == 0 {
                 // Special token for tests: emit a stream error instead of a text chunk.
                 let stream = tokio_stream::iter(chunks.into_iter().map(|chunk| {
@@ -321,23 +263,19 @@ impl OpenAiProvider {
         messages: Vec<ChatMessagePayload>,
         tools: &[Value],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ToolStreamChunk>> + Send + 'static>>> {
-        // Live reads the tool-query env at this site; owned uses its explicit
-        // fake query with the same empty-means-no-fake ordering.
-        if let Some(query) = self.tool_query_override() {
-            if !query.is_empty() {
-                let stream = tokio_stream::iter(vec![Ok(ToolStreamChunk::ToolCalls(vec![
-                    ToolCall {
-                        name: "brave_web_search".to_string(),
-                        arguments: serde_json::json!({ "query": query }),
-                    },
-                ]))]);
-                return Ok(Box::pin(stream));
-            }
+        if let Some(query) = self.fake_tool_query.clone() {
+            let stream = tokio_stream::iter(vec![Ok(ToolStreamChunk::ToolCalls(vec![
+                ToolCall {
+                    name: "brave_web_search".to_string(),
+                    arguments: serde_json::json!({ "query": query }),
+                },
+            ]))]);
+            return Ok(Box::pin(stream));
         }
 
-        if let Some(ref chunks) = self.test_chunks {
+        if let Some(ref chunks) = self.fake_chunks {
             let chunks = chunks.clone();
-            let delay_ms: u64 = self.chunk_delay_ms();
+            let delay_ms = self.fake_delay_ms;
             let stream = async_stream::try_stream! {
                 for chunk in chunks {
                     if delay_ms > 0 {
@@ -699,8 +637,8 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
 
-    fn test_provider(test_chunks: Vec<String>) -> OpenAiProvider {
-        OpenAiProvider::new(&ProviderConfig {
+    fn test_provider(fake_chunks: Vec<String>) -> OpenAiProvider {
+        OpenAiProvider::new_owned(&ProviderConfig {
             privacy_level: chatbot_core::config::PrivacyLevel::default_destination(),
             provider_name: "test".to_string(),
             provider_type: "openai".to_string(),
@@ -713,11 +651,10 @@ mod tests {
             request_timeout: Some(1.0),
             rate_limit_retries: None,
             rate_limit_max_wait_secs: None,
-            test_chunks: Some(test_chunks),
             search: false,
             xai_search: true,
             xai_zdr: false,
-        })
+        }, Some(fake_chunks), 0, None)
         .expect("test provider")
     }
 
@@ -935,7 +872,6 @@ mod tests {
             // Retry disabled: this test pins single-attempt error surfacing.
             rate_limit_retries: Some(0),
             rate_limit_max_wait_secs: None,
-            test_chunks: None,
             search: false,
             xai_search: true,
             xai_zdr: false,
@@ -982,7 +918,6 @@ mod tests {
             request_timeout: Some(5.0),
             rate_limit_retries: None,
             rate_limit_max_wait_secs: None,
-            test_chunks: None,
             search: false,
             xai_search: true,
             xai_zdr: false,
@@ -1007,7 +942,6 @@ mod tests {
             rate_limit_retries: Some(RETRY_429_TEST_RETRIES),
             // Tiny cap keeps the suite fast; Retry-After: 0 needs no wait anyway.
             rate_limit_max_wait_secs: Some(0.02),
-            test_chunks: None,
             search: false,
             xai_search: true,
             xai_zdr: false,

@@ -30,20 +30,9 @@ use tower::ServiceExt;
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
     env::remove_var("XAI_API_KEY");
 }
 
-fn set_chunks(chunks: &[&str]) {
-    let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&owned).unwrap(),
-    );
-}
 
 struct AuthCtx {
     cookie: String,
@@ -217,8 +206,8 @@ async fn load_history(app: &Router, auth: &AuthCtx) -> Vec<Value> {
 
 /// A follow-up generation must succeed (200 with streamed content): the
 /// previous settlement released the generation lock exactly once.
-async fn assert_lock_released(app: &Router, auth: &AuthCtx) {
-    set_chunks(&["follow-up answer"]);
+async fn assert_lock_released(mock: &common::MockUpstream, app: &Router, auth: &AuthCtx) {
+    mock.set_chunks(&["follow-up answer"]);
     let (status, body) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -244,14 +233,15 @@ async fn chat_success_persists_pair_and_releases_lock() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_success", "LeaseSuccess1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_success", "LeaseSuccess1!").await;
 
-    set_chunks(&["hello there"]);
+    mock.set_chunks(&["hello there"]);
     let (status, body) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -274,7 +264,7 @@ async fn chat_success_persists_pair_and_releases_lock() {
     assert_eq!(history[0][0], "greet me");
     assert_eq!(history[0][1], "hello there");
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
@@ -288,17 +278,15 @@ async fn chat_provider_error_persists_nothing_and_releases_lock() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_provider_error", "LeaseProvider1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_provider_error", "LeaseProvider1!").await;
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        r#"["partial","__STREAM_ERROR__"]"#,
-    );
+    mock.set_chunks(&["partial", "__STREAM_ERROR__"]);
     let (status, body) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -323,7 +311,7 @@ async fn chat_provider_error_persists_nothing_and_releases_lock() {
         "provider error must never persist, even partial text"
     );
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
@@ -337,14 +325,15 @@ async fn chat_cancel_before_first_poll_releases_without_persisting() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_cancel_early", "LeaseCancel1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_cancel_early", "LeaseCancel1!").await;
 
-    set_chunks(&["never read"]);
+    mock.set_chunks(&["never read"]);
     let response = app
         .clone()
         .oneshot(chat_request(
@@ -368,7 +357,7 @@ async fn chat_cancel_before_first_poll_releases_without_persisting() {
         "pre-poll cancel must persist nothing"
     );
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
@@ -382,14 +371,15 @@ async fn chat_cancel_midstream_persists_partial_and_releases_lock() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_cancel_mid", "LeaseCancelMid1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_cancel_mid", "LeaseCancelMid1!").await;
 
-    set_chunks(&["part-one ", "part-two"]);
+    mock.set_chunks(&["part-one ", "part-two"]);
     let response = app
         .clone()
         .oneshot(chat_request(
@@ -417,7 +407,7 @@ async fn chat_cancel_midstream_persists_partial_and_releases_lock() {
     assert_eq!(history[0][0], "cancel me midstream");
     assert_eq!(history[0][1], "part-one ");
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
@@ -431,7 +421,8 @@ async fn chat_cancel_after_poll_before_first_chunk_persists_empty_partial() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_cancel_empty", "LeaseCancelEmpty1!");
 
@@ -440,8 +431,8 @@ async fn chat_cancel_after_poll_before_first_chunk_persists_empty_partial() {
 
     // A large per-chunk delay keeps the first chunk pending so one manual poll
     // creates the stream guard without pushing any text.
-    set_chunks(&["too late"]);
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS", "30000");
+    mock.set_chunks(&["too late"]);
+    mock.set_chunk_delay_ms(30000);
     let response = app
         .clone()
         .oneshot(chat_request(
@@ -473,6 +464,7 @@ async fn chat_cancel_after_poll_before_first_chunk_persists_empty_partial() {
     // partial (so Stop followed by Edit still finds the pair) and release.
     drop(data_stream);
     clear_generation_env();
+    mock.set_chunk_delay_ms(0);
 
     let history = load_history(&app, &auth).await;
     assert_eq!(
@@ -483,7 +475,7 @@ async fn chat_cancel_after_poll_before_first_chunk_persists_empty_partial() {
     assert_eq!(history[0][0], "cancel while empty");
     assert_eq!(history[0][1], "");
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
@@ -497,7 +489,8 @@ async fn chat_unknown_model_saves_error_turn_without_holding_lock() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_unknown_model", "LeaseUnknown1!");
 
@@ -506,7 +499,7 @@ async fn chat_unknown_model_saves_error_turn_without_holding_lock() {
 
     // A prior success creates the session entry so the saved error turn has a
     // store row to persist into (finalize never creates rows).
-    set_chunks(&["first answer"]);
+    mock.set_chunks(&["first answer"]);
     let (first_status, _) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -521,7 +514,7 @@ async fn chat_unknown_model_saves_error_turn_without_holding_lock() {
     .await;
     assert_eq!(first_status, StatusCode::OK);
 
-    set_chunks(&["unused"]);
+    mock.set_chunks(&["unused"]);
     let (status, body) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -558,7 +551,7 @@ async fn chat_unknown_model_saves_error_turn_without_holding_lock() {
         history[1][1]
     );
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
@@ -572,14 +565,15 @@ async fn regenerate_success_persists_replacement_and_releases_lock() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_regen_success", "LeaseRegen1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_regen_success", "LeaseRegen1!").await;
 
-    set_chunks(&["v1 answer"]);
+    mock.set_chunks(&["v1 answer"]);
     let (chat_status, _) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -594,7 +588,7 @@ async fn regenerate_success_persists_replacement_and_releases_lock() {
     .await;
     assert_eq!(chat_status, StatusCode::OK);
 
-    set_chunks(&["v2 answer"]);
+    mock.set_chunks(&["v2 answer"]);
     let (status, body) = read_body(
         app.clone()
             .oneshot(regenerate_request(
@@ -617,7 +611,7 @@ async fn regenerate_success_persists_replacement_and_releases_lock() {
     assert_eq!(history[0][0], "original");
     assert_eq!(history[0][1], "v2 answer");
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
@@ -631,14 +625,15 @@ async fn regenerate_cancel_midstream_persists_partial_replacement() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_regen_cancel", "LeaseRegenCancel1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_regen_cancel", "LeaseRegenCancel1!").await;
 
-    set_chunks(&["v1 answer"]);
+    mock.set_chunks(&["v1 answer"]);
     let (chat_status, _) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -653,7 +648,7 @@ async fn regenerate_cancel_midstream_persists_partial_replacement() {
     .await;
     assert_eq!(chat_status, StatusCode::OK);
 
-    set_chunks(&["partial-v2 ", "rest"]);
+    mock.set_chunks(&["partial-v2 ", "rest"]);
     let response = app
         .clone()
         .oneshot(regenerate_request(
@@ -683,7 +678,7 @@ async fn regenerate_cancel_midstream_persists_partial_replacement() {
     assert_eq!(history[0][0], "original");
     assert_eq!(history[0][1], "partial-v2 ");
 
-    assert_lock_released(&app, &auth).await;
+    assert_lock_released(&mock, &app, &auth).await;
     clear_generation_env();
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),

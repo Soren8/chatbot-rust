@@ -382,7 +382,6 @@ mod tests {
                 request_timeout: Some(5.0),
                 rate_limit_retries: None,
                 rate_limit_max_wait_secs: None,
-                test_chunks: None,
                 search: false,
                 xai_search: true,
                 xai_zdr: false,

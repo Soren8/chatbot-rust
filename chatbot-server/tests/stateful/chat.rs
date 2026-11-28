@@ -37,17 +37,9 @@ async fn chat_endpoint_returns_stubbed_stream() {
     let (log_capture, _log_guard) = common::capture_logs();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
-
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec![
-            "Hello from test ".to_string(),
-            "<think>plan</think>".to_string(),
-            "final chunk".to_string(),
-        ])
-        .expect("chunk json"),
-    );
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
+    mock.set_chunks(&["Hello from test ", "<think>plan</think>", "final chunk"]);
 
     let static_root = resolve_static_root();
     let (app, _services) = common::workspace_router(static_root);
@@ -190,8 +182,6 @@ async fn chat_endpoint_returns_stubbed_stream() {
     assert!(body_text.contains("Hello from test "));
     assert!(body_text.contains("<think>plan</think>"));
     assert!(body_text.contains("final chunk"));
-
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 }
 
 #[tokio::test]
@@ -200,7 +190,8 @@ async fn chat_stream_persists_history_for_logged_in_user() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
 
     const USERNAME: &str = "persisted_user";
     const PASSWORD: &str = "S3cur3Pass!";
@@ -303,10 +294,7 @@ async fn chat_stream_persists_history_for_logged_in_user() {
     let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_text)
         .expect("csrf token in page");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["streamed chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["streamed chunk"]);
 
     let payload = json!({
         "message": "Hello from rust",
@@ -339,8 +327,6 @@ async fn chat_stream_persists_history_for_logged_in_user() {
     let _ = to_bytes(chat_response.into_body(), 512 * 1024)
         .await
         .expect("drain chat body");
-
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let store = UserStore::new().expect("open user store");
     let key_bytes = store

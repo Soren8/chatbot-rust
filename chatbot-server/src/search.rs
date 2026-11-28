@@ -28,7 +28,7 @@ fn truncate_search_result(result: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{search_augmented_stream, truncate_search_result};
-    use crate::{brave::brave_client_with_key_and_fake, providers::{messages::ChatMessagePayload, openai::OpenAiProvider}};
+    use crate::{brave::brave_client_with_key, providers::{messages::ChatMessagePayload, openai::OpenAiProvider}};
     use std::{io::Write, sync::{Arc, Mutex}};
 
     #[derive(Clone)]
@@ -57,7 +57,7 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let captured_requests = requests.clone();
         let mock = Router::new()
-            .route("/context", get(move || async move {
+            .route("/llm/context", get(move || async move {
                 (axum::http::StatusCode::BAD_GATEWAY, upstream_detail)
             }))
             .route("/v1/chat/completions", post(move |Json(request): Json<Value>| {
@@ -93,7 +93,6 @@ mod tests {
                 request_timeout: Some(5.0),
                 rate_limit_retries: Some(0),
                 rate_limit_max_wait_secs: None,
-                test_chunks: None,
                 search: true,
                 xai_search: false,
                 xai_zdr: false,
@@ -102,9 +101,8 @@ mod tests {
             0,
             None,
         ).unwrap();
-        let brave = brave_client_with_key_and_fake(Some("mock-key"), None, true)
-            .unwrap()
-            .with_endpoint(format!("http://{address}/context"));
+        let brave = brave_client_with_key(Some("mock-key"), None, Some(&format!("http://{address}")))
+            .unwrap();
 
         let logs = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG)

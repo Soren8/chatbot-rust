@@ -181,7 +181,7 @@ async fn fixture() -> Fixture {
         privacy_level: PrivacyLevel::Private, provider_name: "default".into(), provider_type: "openai".into(),
         tier: None, model_name: "fake".into(), context_size: Some(32768), base_url: "http://127.0.0.1:9/v1".into(),
         api_key: None, allowed_providers: Vec::new(), request_timeout: Some(5.0), rate_limit_retries: Some(0),
-        rate_limit_max_wait_secs: None, test_chunks: None, search: false, xai_search: false, xai_zdr: false,
+        rate_limit_max_wait_secs: None, search: false, xai_search: false, xai_zdr: false,
     };
     let generation = GenerationDeps::new(HashMap::from([("default".into(), provider)]), "default".into(), false, false, None)
         .with_fake_chunks(vec!["fake reply".into()]);

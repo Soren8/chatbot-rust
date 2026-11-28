@@ -165,9 +165,6 @@ async fn sequential_chat_turns_reuse_one_upstream_connection() {
     let _guard = common::test_lock();
     common::init_tracing();
     env::set_var("SECRET_KEY", "llm_client_reuse_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
 
     let connections = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));

@@ -35,7 +35,8 @@ async fn edit_message_via_regenerate_endpoint() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
 
     const USERNAME: &str = "edit_user";
     const PASSWORD: &str = "Ed1tSecret!";
@@ -121,10 +122,7 @@ async fn edit_message_via_regenerate_endpoint() {
     let enc_key = common::derive_encryption_key_header(USERNAME, PASSWORD);
 
     // 1. Initial Chat
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["initial response".to_string()]).unwrap(),
-    );
+    mock.set_chunks(&["initial response"]);
 
     let initial_payload = json!({
         "message": "Original message",
@@ -151,10 +149,7 @@ async fn edit_message_via_regenerate_endpoint() {
     let _ = to_bytes(initial_chat.into_body(), 512 * 1024).await.unwrap();
 
     // 2. Edit the message via /regenerate
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["edited response".to_string()]).unwrap(),
-    );
+    mock.set_chunks(&["edited response"]);
 
     let edit_payload = json!({
         "message": "Edited message",
@@ -198,7 +193,6 @@ async fn edit_message_via_regenerate_endpoint() {
     assert_eq!(loaded.history[0].0, "Edited message");
     assert!(loaded.history[0].1.contains("edited response"));
 
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 }
 
 /// Regression: Stop mid-generation (client aborts the stream body) must still
@@ -213,7 +207,8 @@ async fn stop_mid_generation_then_edit_last_message_succeeds() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
 
     const USERNAME: &str = "stop_edit_user";
     const PASSWORD: &str = "St0pEd1t!";
@@ -300,16 +295,8 @@ async fn stop_mid_generation_then_edit_last_message_succeeds() {
     let enc_key = common::derive_encryption_key_header(USERNAME, PASSWORD);
 
     // Slow stream so we can abort after the first chunk (simulates Stop).
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec![
-            "partial-one ".to_string(),
-            "partial-two ".to_string(),
-            "partial-three".to_string(),
-        ])
-        .unwrap(),
-    );
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS", "150");
+    mock.set_chunks(&["partial-one ", "partial-two ", "partial-three"]);
+    mock.set_chunk_delay_ms(150);
 
     let chat_payload = json!({
         "message": "Message before stop",
@@ -373,11 +360,8 @@ async fn stop_mid_generation_then_edit_last_message_succeeds() {
     }
     assert!(partial_saved, "finalize-on-cancel did not persist the partial assistant turn");
 
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["edited after stop".to_string()]).unwrap(),
-    );
+    mock.set_chunk_delay_ms(0);
+    mock.set_chunks(&["edited after stop"]);
 
     // Edit last message → /regenerate (same path as the chat UI Save on edit).
     let edit_payload = json!({
@@ -431,6 +415,4 @@ async fn stop_mid_generation_then_edit_last_message_succeeds() {
     assert_eq!(loaded.history[0].0, "Edited after stop");
     assert!(loaded.history[0].1.contains("edited after stop"));
 
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
 }

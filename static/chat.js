@@ -270,55 +270,15 @@ var activitySync = ChatActivitySync.createActivitySync({
   }
 });
 window.activitySync = activitySync;
-var recoveredActivity = null;
-function paintRecoveredActivity(recovered) {
-  recovered.host.find('.ai-message-text').html(renderMarkdown(recovered.visible));
-  if (recovered.thinking) {
-    recovered.host.find('.thinking-container').show();
-    recovered.host.find('.thinking-content').text(recovered.thinking);
-  }
-  recovered.host.attr('data-original', combinedAiOriginal(recovered.visible, recovered.thinking));
-}
-// A reattach can replay thousands of events: paint once per frame, and
-// paint terminal events (error, saved) immediately.
+// Recovered-activity rendering lives in static/chat-generation.js.
 function renderRecoveredActivity(event) {
-  if (!recoveredActivity || recoveredActivity.id !== event.generation_id) {
-    if (recoveredActivity) recoveredActivity.frame.flush();
-    appendMessage('', 'ai-message');
-    var created = { id: event.generation_id, host: $('.ai-message:last-child'), visible: '', thinking: '' };
-    created.frame = createFrameRenderer(function () { paintRecoveredActivity(created); });
-    recoveredActivity = created;
-  }
-  var recovered = recoveredActivity;
-  if (event.type === 'delta') recovered.visible += event.text;
-  if (event.type === 'thinking') recovered.thinking += event.text;
-  if (event.type !== 'error' && event.type !== 'saved') {
-    recovered.frame.request();
-    return;
-  }
-  recovered.frame.cancel();
-  paintRecoveredActivity(recovered);
-  if (event.type === 'error') {
-    replaceChildrenNative(recovered.host[0], buildAiErrorChildren(event.text || 'Generation failed. Retry to send again.'));
-    return;
-  }
-  recoveredActivity = null;
-  $('#set-selector').trigger('change');
+  chatGeneration.renderRecoveredActivity(event);
 }
 function renderInterruptedActivity() {
-  if (recoveredActivity) {
-    recoveredActivity.frame.flush();
-    replaceChildrenNative(recoveredActivity.host[0], buildAiErrorChildren('Generation interrupted after server restart. Retry to send again.'));
-    recoveredActivity = null;
-  } else {
-    appendMessage('Generation interrupted after server restart. Retry by sending your message again.', 'error-message');
-  }
+  chatGeneration.renderInterruptedActivity();
 }
 function discoverActivity(setId, loadGen) {
-  if (!historyWindow.isLiveGen(loadGen)) return Promise.resolve();
-  if (recoveredActivity) recoveredActivity.frame.cancel();
-  recoveredActivity = null;
-  return activitySync.recover().catch(function () {});
+  return chatGeneration.discoverActivity(setId, loadGen);
 }
 function recoverActivity() { activitySync.recover().catch(function () {}); }
 window.addEventListener('online', recoverActivity);
@@ -405,75 +365,45 @@ function syncSelectedOptionVersion(version) {
   if ($opt.length) $opt.attr('data-version', String(version));
 }
 
-/** Version transitions live in static/conversation-state.js (reads advance
- *  only; mutations/409 authoritative). window.APP_DATA stays the single
- *  store; the option sync below is the DOM callback. */
-function applySetVersion(version, setId, options) {
-  if (!window.APP_DATA) window.APP_DATA = {};
-  var result = ChatConversationState.applySetVersionTo(window.APP_DATA, version, setId, options);
-  if (result && result.syncVersion != null) syncSelectedOptionVersion(result.syncVersion);
-}
+/** Live selection, version transitions and request bindings live in
+ *  static/conversation-state.js (reads advance only; mutations/409
+ *  authoritative). window.APP_DATA stays the single store; the option sync
+ *  above is the DOM callback. */
+var setContext = ChatConversationState.createSetContext({
+  getAppData: function () { return window.APP_DATA; },
+  ensureAppData: function () {
+    if (!window.APP_DATA) window.APP_DATA = {};
+    return window.APP_DATA;
+  },
+  selectorValue: function () { return $('#set-selector').val(); },
+  selectedOption: function () {
+    var $o = $('#set-selector option:selected');
+    return { name: $o.attr('data-name'), text: $o.text(), value: $o.val() };
+  },
+  syncSelectedOptionVersion: syncSelectedOptionVersion,
+  currentGen: function () { return historyWindow.snapshot().setGen; },
+  isLiveGen: function (gen) { return historyWindow.isLiveGen(gen); },
+  isLiveSeq: function (seq) { return chatRequests.isLive(seq); }
+});
 
-function activeSetPayload(extra) {
-  var $o = $('#set-selector option:selected');
-  return ChatConversationState.buildActiveSetPayload({
-    setName: $o.attr('data-name') || $o.text() || 'default',
-    setId: (window.APP_DATA && window.APP_DATA.lastSetId) || $o.val(),
-    setVersion: window.APP_DATA ? window.APP_DATA.setVersion : undefined
-  }, extra);
+function applySetVersion(version, setId, options) {
+  setContext.applySetVersion(version, setId, options);
 }
 
 function currentSetId() {
-  try {
-    if (window.APP_DATA && window.APP_DATA.lastSetId != null && window.APP_DATA.lastSetId !== '') {
-      return window.APP_DATA.lastSetId;
-    }
-    var v = $('#set-selector').val();
-    return v || null;
-  } catch (e) {
-    return (window.APP_DATA && window.APP_DATA.lastSetId) || null;
-  }
+  return setContext.currentSetId();
 }
 
 function currentSetIdentity() {
-  var $o = $('#set-selector option:selected');
-  return {
-    setName: $o.attr('data-name') || $o.text() || 'default',
-    setId: (window.APP_DATA && window.APP_DATA.lastSetId) || $o.val(),
-    setVersion: window.APP_DATA ? window.APP_DATA.setVersion : undefined
-  };
+  return setContext.currentSetIdentity();
 }
 
 function noteSetVersionFromResponse(data) {
-  if (!data) return;
-  if (!window.APP_DATA) window.APP_DATA = {};
-  var result = ChatConversationState.noteSetVersionFromResponseTo(window.APP_DATA, data);
-  if (result && result.syncVersion != null) syncSelectedOptionVersion(result.syncVersion);
+  setContext.noteSetVersionFromResponse(data);
 }
 
-/** Sync version from an authoritative READ response (load_set / history_pair).
- *  Advance-only: a concurrent write may make the read snapshot stale-low, and
- *  we must never rewind below a version the client already observed. */
 function noteSetVersionFromRead(data) {
-  if (!data) return;
-  if (!window.APP_DATA) window.APP_DATA = {};
-  var result = ChatConversationState.noteSetVersionFromReadTo(window.APP_DATA, data);
-  if (result && result.syncVersion != null) syncSelectedOptionVersion(result.syncVersion);
-}
-
-/** Extract a human-readable message from an error-response body. */
-function apiErrorText(text, fallback) {
-  var raw = String(text || '').trim();
-  if (!raw) return fallback || 'Request failed';
-  try {
-    var data = JSON.parse(raw);
-    var msg = data && (data.message || data.error);
-    if (msg) {
-      if (data.error === 'version_conflict') return 'Chat state changed elsewhere; syncing and retrying.';
-      return String(msg);
-    }
-  } catch (e) { /* not JSON — show raw text */ }
-  return raw.length > 300 ? raw.slice(0, 300) + '…' : raw;
+  setContext.noteSetVersionFromRead(data);
 }
 
 /** After chat/regenerate persist, CAS version advances by one. Update immediately
@@ -488,10 +418,6 @@ function noteLocalVersionBumpAfterPersist() {
 // Single authority for offset/total/has-more/loading/generation.
 var historyWindow = ChatConversationState.createHistoryWindow(ChatConversationState.HISTORY_PAGE_SIZE);
 var HISTORY_PAGE_SIZE = ChatConversationState.HISTORY_PAGE_SIZE;
-
-function resetHistoryWindow() {
-  historyWindow.reset();
-}
 
 function liveUserPairIndex(userMessageElement) {
   var el = userMessageElement && userMessageElement.jquery ? userMessageElement[0] : userMessageElement;
@@ -550,7 +476,7 @@ function paintFailedAiTurn($user, errorText) {
   var failedSource = messagePlaybackRegistry.get(failedHost);
   if (failedSource) failedSource.finish();
   else bindMessagePlaybackSource(failedHost, { original: '', visible: '', boundSeq: null, finished: true });
-  if (liveStreamPlaybackSource === failedSource) liveStreamPlaybackSource = null;
+  chatGeneration.dropLiveStreamSource(failedSource);
   return $ai;
 }
 
@@ -564,30 +490,32 @@ function reindexUserPairIndices() {
   }
 }
 
-/** Sync CAS version from a 409 body and retry. Never ask the user to reload —
- *  Capacitor / embedded clients cannot depend on a page refresh. */
-function handleVersionConflict(response, data, retryFn) {
-  if (data) {
-    applySetVersion(
-      data.current_version != null ? data.current_version : data.version,
-      data.set_id,
-      { allowRewind: true }
-    );
-  }
-  if (typeof retryFn === 'function') {
-    return Promise.resolve().then(retryFn);
-  }
-  var draft = '';
-  try { draft = $('#user-input').val() || ''; } catch (e) {}
-  if (typeof loadSets === 'function') {
-    return loadSets(true).then(function() {
-      if (draft) {
-        try { $('#user-input').val(draft); } catch (e) {}
-      }
-    });
-  }
-  return Promise.resolve();
+// Conversation mutations (reset, rename/delete set, delete/fork a turn,
+// prompt/memory saves) live in static/conversation-mutations.js.
+function currentLoadSets() {
+  return typeof window.loadSets === 'function' ? window.loadSets : null;
 }
+
+var conversationMutations = ChatConversationMutations.createConversationMutations({
+  $: $,
+  querySelectorAll: function (selector) { return document.querySelectorAll(selector); },
+  request: function (url, init) { return activitySync.request(url, init); },
+  withCsrf: function (headers) { return withCsrf(headers); },
+  setContext: setContext,
+  conversationState: ChatConversationState,
+  historyWindow: historyWindow,
+  getAppData: function () { return window.APP_DATA; },
+  getLoadSets: currentLoadSets,
+  appendMessage: function (text, cls) { return appendMessage(text, cls); },
+  refreshSession: function () { return refreshSession(); },
+  redirectHomeOnAuthFailure: function () { return redirectHomeOnAuthFailure(); },
+  liveUserPairIndex: function (el) { return liveUserPairIndex(el); },
+  isLocalOnlyTurn: function (el) { return isLocalOnlyTurn(el); },
+  removeLocalOnlyTurn: function ($user) { removeLocalOnlyTurn($user); },
+  reindexUserPairIndices: function () { reindexUserPairIndices(); },
+  updateLoadOlderBar: function () { updateLoadOlderBar(); },
+  console: console
+});
 
 function parseJsonOrEmpty(response) {
   return response.text().then(function(t) {
@@ -596,109 +524,16 @@ function parseJsonOrEmpty(response) {
   });
 }
 
-/** POST /reset_chat with self-healing: on 409 version_conflict, adopt the
- *  authoritative version from the body and retry once with a fresh payload. */
 function submitResetChat(isRetry, capturedTarget, capturedGen) {
-  var target = capturedTarget || ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-  var binding = captureMemoryBinding(target, capturedGen);
-  return activitySync.request('/reset_chat', {
-    method: 'POST',
-    headers: withCsrf({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(ChatConversationState.buildActiveSetPayload(target, {}))
-  })
-    .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
-    .then(result => {
-      if (!isLiveMemoryBinding(binding)) return;
-      if (result.data && result.data.error === 'version_conflict') {
-        noteSetVersionFromResponse(result.data);
-        target.setVersion = result.data.current_version;
-        if (ChatConversationState.shouldRetryVersionOnce(isRetry)) return submitResetChat(true, target, binding.setGen);
-        appendMessage('The chat was updated elsewhere while resetting. Please try again.', 'error-message');
-        return;
-      }
-      if (result.ok && result.data && result.data.status === 'success') {
-        noteSetVersionFromResponse(result.data);
-        $('#chat-content').empty();
-        resetHistoryWindow();
-        appendMessage('Chat history has been reset for set ' + (result.data.set_name || '') + '.', 'system-message');
-        return;
-      }
-      const errMsg = (result.data && (result.data.message || result.data.error)) || 'Failed to reset chat';
-      appendMessage(errMsg, 'error-message');
-    })
-    .catch(error => { if (isLiveMemoryBinding(binding)) appendMessage(error && error.message ? error.message : String(error), 'error-message'); });
+  return conversationMutations.submitResetChat(isRetry, capturedTarget, capturedGen);
 }
 
 function submitRenameSet(setId, oldName, newName, isRetry, capturedTarget, capturedGen) {
-  const target = capturedTarget || ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-  const binding = captureMemoryBinding(target, capturedGen);
-  activitySync.request('/rename_set', {
-    method: 'POST',
-    headers: withCsrf({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      set_id: target.setId || setId,
-      old_name: oldName,
-      new_name: newName,
-      expected_version: target.setVersion != null ? Number(target.setVersion) : undefined
-    })
-  })
-    .then(r => r.json())
-    .then(data => {
-      if (!isLiveMemoryBinding(binding)) return;
-      if (data.status === 'success') {
-        window.APP_DATA.lastSet = newName;
-        window.APP_DATA.lastSetId = data.set_id || setId;
-        noteSetVersionFromResponse(data);
-        target.setVersion = data.version;
-        loadSets(false).then(() => {
-          if (!isLiveMemoryBinding(binding)) return;
-          $('#set-selector').val(window.APP_DATA.lastSetId);
-          appendMessage('Renamed set to: ' + newName, 'system-message');
-        });
-      } else if (data.error === 'version_conflict') {
-        noteSetVersionFromResponse(data);
-        target.setVersion = data.current_version;
-        if (ChatConversationState.shouldRetryVersionOnce(isRetry)) return submitRenameSet(setId, oldName, newName, true, target, binding.setGen);
-        appendMessage('The chat was updated elsewhere. Please try renaming again.', 'error-message');
-      } else {
-        appendMessage(data.error || 'Failed to rename set', 'error-message');
-      }
-    })
-    .catch(err => {
-      if (!isLiveMemoryBinding(binding)) return;
-      appendMessage(err && err.message ? err.message : String(err), 'error-message');
-    });
+  conversationMutations.submitRenameSet(setId, oldName, newName, isRetry, capturedTarget, capturedGen);
 }
 
 function submitDeleteSet(setId, setName, isRetry, capturedTarget, capturedGen) {
-  const target = capturedTarget || ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-  const binding = captureMemoryBinding(target, capturedGen);
-  activitySync.request('/delete_set', {
-    method: 'POST',
-    headers: withCsrf({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      set_id: target.setId || setId,
-      set_name: setName,
-      expected_version: target.setVersion != null ? Number(target.setVersion) : undefined
-    })
-  })
-    .then(r => r.json())
-    .then(data => {
-      if (!isLiveMemoryBinding(binding)) return;
-      if (data.status === 'success') { loadSets(); appendMessage('Deleted set: ' + setName, 'system-message'); }
-      else if (data.error === 'version_conflict') {
-        noteSetVersionFromResponse(data);
-        target.setVersion = data.current_version;
-        if (ChatConversationState.shouldRetryVersionOnce(isRetry)) return submitDeleteSet(setId, setName, true, target, binding.setGen);
-        appendMessage('The chat was updated elsewhere. Please try deleting again.', 'error-message');
-      } else {
-        appendMessage(data.error || 'Failed to delete set', 'error-message');
-      }
-    })
-    .catch(err => {
-      if (!isLiveMemoryBinding(binding)) return;
-      appendMessage(err && err.message ? err.message : String(err), 'error-message');
-    });
+  conversationMutations.submitDeleteSet(setId, setName, isRetry, capturedTarget, capturedGen);
 }
 
 function showEncKeyGateLoading(message) {
@@ -765,36 +600,20 @@ async function handle401OrRetry(response, retryFn) {
   return sessionClient.handle401OrRetry(response, retryFn);
 }
 
+// Account actions live in static/chat-privacy.js.
+var accountActions = ChatPrivacy.createAccountActions({
+  getAppData: function () { return window.APP_DATA; },
+  getCsrfToken: function () { return window.CSRF_TOKEN; },
+  request: function (url, init) { return activitySync.request(url, init); },
+  confirm: function (message) { return window.confirm(message); },
+  alert: function (message) { alert(message); },
+  navigate: function (href) { window.location.href = href; },
+  getEncKey: function () { return window.EncKey || null; },
+  console: console
+});
+
 function logoutThisComputer() {
-  var username = window.APP_DATA && window.APP_DATA.username;
-  if (!username) {
-    window.location.href = '/logout';
-    return;
-  }
-  if (!window.confirm(
-    'Forget ' + username + ' on this computer? You will need the password to sign in to it again.'
-  )) {
-    return;
-  }
-  var csrf = window.CSRF_TOKEN || '';
-  activitySync.request('/login/forget', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body:
-      'csrf_token=' + encodeURIComponent(csrf) +
-      '&username=' + encodeURIComponent(username),
-  })
-    .then(function (response) {
-      if (!response.ok) throw new Error('Forget request failed');
-      if (window.EncKey && window.EncKey.removeSlot) return window.EncKey.removeSlot(username);
-    })
-    .then(function () {
-      window.location.href = '/logout';
-    })
-    .catch(function (err) {
-      console.debug('forget token revoke failed', err);
-      alert('Could not forget this account. Please try again.');
-    });
+  accountActions.logoutThisComputer();
 }
 
 // Settings panel behavior (collapse on small screens)
@@ -872,10 +691,7 @@ function sanitizeDataImageSrc(src) {
 }
 
 function isSupportedChatImageFile(file) {
-  if (!file) return false;
-  const type = String(file.type || '').toLowerCase();
-  const name = String(file.name || '').toLowerCase();
-  return type.startsWith('image/') && type !== 'image/svg+xml' && !/\.svgz?$/.test(name);
+  return ChatRenderer.isSupportedChatImageFile(file);
 }
 
 // Build the user-message display node without interpreting message text as HTML
@@ -929,35 +745,42 @@ function buildAiStreamChildren() {
   return chatRenderer.buildAiStreamChildren();
 }
 
+// History view (bubble mounting, history pages, load-older bar, older-page
+// loads, full-pair pre-reads) lives in static/history-view.js.
+var historyView = ChatHistoryView.createHistoryView({
+  $: $,
+  document: document,
+  conversationState: ChatConversationState,
+  historyWindow: historyWindow,
+  setContext: setContext,
+  withCsrfAsync: function (headers) { return withCsrfAsync(headers); },
+  request: function (url, init) { return activitySync.request(url, init); },
+  redirectHomeOnAuthFailure: function () { return redirectHomeOnAuthFailure(); },
+  handle401OrRetry: function (response, retryFn) { return handle401OrRetry(response, retryFn); },
+  appendMessage: function (text, cls, pairIndex, mountOpts) { return appendMessage(text, cls, pairIndex, mountOpts); },
+  replaceChildrenNative: function (parent, node) { replaceChildrenNative(parent, node); },
+  buildAiHistoryChildren: function (safeHtml) { return buildAiHistoryChildren(safeHtml); },
+  formatAiMessage: function (text) { return formatAiMessage(text); },
+  bindMessagePlaybackSource: function (hostEl, site) { return bindMessagePlaybackSource(hostEl, site); },
+  finishLiveStreamSource: function () { chatGeneration.finishLiveStreamSource(); },
+  shouldStickChatToBottom: function () { return shouldStickChatToBottom(); },
+  scrollToBottom: function () { scrollToBottom(); },
+  startDeferredThumbs: function (root, newestFirst) { startDeferredThumbs(root, newestFirst); },
+  getAppData: function () { return window.APP_DATA; },
+  setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
+  console: console
+});
+
 // Mount a pre-built message node into #chat-content (shared chrome, no content).
 function mountChatMessage(hostEl, mountOpts) {
-  const $chatContent = $('#chat-content');
-  const parent = $chatContent[0];
-  // Sample before insert: a new bubble taller than the at-bottom slop would
-  // otherwise unpin and skip the scroll (voice transcripts are often a paragraph).
-  const follow = !(mountOpts && mountOpts.skipScroll) && shouldStickChatToBottom();
-  if (parent && hostEl) {
-    if (mountOpts && mountOpts.fragment) {
-      mountOpts.fragment.appendChild(hostEl);
-    } else if (mountOpts && mountOpts.before) {
-      parent.insertBefore(hostEl, mountOpts.before);
-    } else {
-      parent.appendChild(hostEl);
-    }
-  }
-  if (follow) {
-    scrollToBottom();
-  }
+  historyView.mountChatMessage(hostEl, mountOpts);
 }
 
 // History AI bubble — separate entry point from appendMessage so exception text
 // that flows into appendMessage(message, 'error-message') cannot reach innerHTML
 // via field-insensitive joining of the shared `message` parameter.
 function appendAiHistoryMessage(safeHtml, mountOpts) {
-  const $messageElement = $('<div>').addClass('message ai-message');
-  replaceChildrenNative($messageElement[0], buildAiHistoryChildren(safeHtml));
-  mountChatMessage($messageElement[0], mountOpts);
-  return $messageElement;
+  return historyView.appendAiHistoryMessage(safeHtml, mountOpts);
 }
 
 // Sets-load failure with logout affordance — not routed through appendMessage.
@@ -1163,74 +986,42 @@ function desktopTtsIsLive(sessionId) {
 }
 
 // A saved chat is not authorized by the DOM's default selection. Only an
-// explicitly loaded server policy can unlock its outbound controls.
-let loadedPrivacy = null;
-let privacyChanging = false;
-const PRIVACY_LEVELS = ['private', 'standard', 'non_private'];
-const SELECTABLE_PRIVACY_LEVELS = ['private', 'standard', 'non_private'];
+// explicitly loaded server policy can unlock its outbound controls
+// (static/chat-privacy.js owns the loaded policy and the gates).
+const PRIVACY_LEVELS = ChatPrivacy.PRIVACY_LEVELS;
+var chatPrivacy = ChatPrivacy.createChatPrivacy({
+  $: $,
+  getAppData: function () { return window.APP_DATA; },
+  currentSetId: function () { return currentSetId(); },
+  isVoiceModeActive: function () { return !!window.voiceModeActive; },
+  confirm: function (message) { return confirm(message); },
+  captureBinding: function () { return captureVoiceBinding(); },
+  isLiveBinding: function (binding) { return isLiveMemoryBinding(binding); },
+  request: function (url, init) { return activitySync.request(url, init); },
+  withCsrf: function (headers) { return withCsrf(headers); },
+  noteSetVersionFromResponse: function (data) { noteSetVersionFromResponse(data); },
+  stopVoiceAndTts: function () {
+    if (typeof window.stopVoiceMode === 'function' && window.voiceModeActive) window.stopVoiceMode();
+    if (typeof window.stopAllTtsPlayback === 'function') window.stopAllTtsPlayback();
+  }
+});
 function privacyEligible(destination, chatLevel) {
-  const required = PRIVACY_LEVELS.indexOf(chatLevel);
-  const classified = PRIVACY_LEVELS.indexOf(destination);
-  return required >= 0 && (classified < 0 ? 2 : classified) <= required;
+  return ChatPrivacy.privacyEligible(destination, chatLevel);
 }
 function privacyLabel(level) {
-  return level === 'private' ? 'Private' : level === 'standard' ? 'Standard' : 'Non-private';
+  return ChatPrivacy.privacyLabel(level);
 }
 function chatPolicyReady() {
-  return !window.APP_DATA.loggedIn || (!!loadedPrivacy && loadedPrivacy.setId === currentSetId() && !privacyChanging);
+  return chatPrivacy.chatPolicyReady();
 }
 function voicePathReady(path) {
-  return chatPolicyReady() && (!window.APP_DATA.loggedIn
-    || !!(window.APP_DATA.voiceCapabilities && window.APP_DATA.voiceCapabilities[path]
-      && privacyEligible(window.APP_DATA.voiceCapabilities[path].privacy_level, loadedPrivacy.level)));
+  return chatPrivacy.voicePathReady(path);
 }
 function selectedModelProblem() {
-  if (!$('#modelSelect').length && !window.APP_DATA.loggedIn) return '';
-  const name = $('#modelSelect').val();
-  const model = (window.APP_DATA.availableModels || []).find(m => m.provider_name === name);
-  if (!model) return 'Select an available model before sending.';
-  if (model.tier === 'premium' && window.APP_DATA.userTier !== 'premium') return 'This model requires a Premium Account.';
-  if (window.APP_DATA.loggedIn && loadedPrivacy && !privacyEligible(model.privacy_level, loadedPrivacy.level)) {
-    return 'This model is unavailable for ' + privacyLabel(loadedPrivacy.level) + ' chats. Choose an eligible model or change this chat’s privacy level.';
-  }
-  return '';
-}
-function searchProblem() {
-  if (!$('#web-search-toggle').hasClass('btn-primary')) return '';
-  if (!$('#modelSelect').length && !window.APP_DATA.loggedIn) return '';
-  const model = (window.APP_DATA.availableModels || []).find(m => m.provider_name === $('#modelSelect').val());
-  if (!model || !model.search) return 'Search is unavailable for this model.';
-  if (window.APP_DATA.loggedIn && loadedPrivacy && !privacyEligible(model.search_privacy_level, loadedPrivacy.level)) {
-    return 'Search is unavailable for this ' + privacyLabel(loadedPrivacy.level) + ' chat; its search destination is not eligible.';
-  }
-  return '';
-}
-function canSubmitChat() {
-  return chatPolicyReady() && !selectedModelProblem() && !searchProblem();
+  return chatPrivacy.selectedModelProblem();
 }
 function refreshPrivacyControls() {
-  const saved = !!window.APP_DATA.loggedIn;
-  const ready = chatPolicyReady();
-  const currentPolicy = loadedPrivacy && loadedPrivacy.setId === currentSetId();
-  $('#chat-privacy-indicator').text(saved
-    ? (currentPolicy ? privacyLabel(loadedPrivacy.level) : 'Loading chat privacy…')
-    : 'Temporary in this app — providers may retain your requests independently.');
-  $('#privacy-select').prop('disabled', !ready).val(saved && ready && loadedPrivacy ? loadedPrivacy.level : '');
-  $('#modelSelect option').each(function() {
-    const model = (window.APP_DATA.availableModels || []).find(m => m.provider_name === this.value);
-    const reason = !model ? 'Unavailable' : model.tier === 'premium' && window.APP_DATA.userTier !== 'premium'
-      ? 'Premium required' : saved && loadedPrivacy && !privacyEligible(model.privacy_level, loadedPrivacy.level)
-        ? 'Not ' + privacyLabel(loadedPrivacy.level) + '-eligible' : '';
-    // Keep an incompatible selection visible (including a missing saved model).
-    const selected = this.selected;
-    $(this).text(this.value + (reason ? ' — ' + reason : ''))
-      .prop('hidden', !!reason && !selected).prop('disabled', !!reason && !selected);
-  });
-  $('#model-availability').text(ready ? (selectedModelProblem() || searchProblem()) : 'Waiting for chat privacy to load.');
-  $('#send-button').prop('disabled', !ready || (!$('#send-button').hasClass('is-generating') && !canSubmitChat()));
-  $('#web-search-toggle').prop('disabled', !ready || !!selectedModelProblem());
-  $('#mic-button').prop('disabled', !voicePathReady('stt') && !$('#mic-button').hasClass('recording'));
-  $('#voice-mode-btn').prop('disabled', (!voicePathReady('stt') || !voicePathReady('tts')) && !window.voiceModeActive);
+  chatPrivacy.refreshPrivacyControls();
 }
 function updateSearchToggleVisibility() {
     const $selected = $('#modelSelect option:checked');
@@ -1269,70 +1060,11 @@ function composeUserMessageContent(text, imageSrc, hasImage) {
 }
 
 function fetchHistoryPair(pairIndex, extra) {
-  var pairTarget = ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-  var pairGen = historyWindow.snapshot().setGen;
-  return withCsrfAsync({ 'Content-Type': 'application/json' }).then(function(headers) {
-    return activitySync.request('/history_pair', {
-      method: 'POST',
-      headers: headers,
-      body: JSON.stringify(ChatConversationState.buildActiveSetPayload(pairTarget, Object.assign({ pair_index: pairIndex }, extra || {})))
-    });
-  }).then(function(r) {
-    if (r.status === 401) {
-      redirectHomeOnAuthFailure();
-      throw new Error('Session expired');
-    }
-    if (!r.ok) throw new Error('Failed to load message');
-    return r.json();
-  }).then(function(data) {
-    if (!historyWindow.isLiveGen(pairGen)) throw new Error('Conversation switched while loading the message.');
-    var currentId = currentSetId();
-    if (data && data.set_id != null && data.set_id !== '' && String(data.set_id) !== String(currentId)) {
-      throw new Error('Conversation switched while loading the message.');
-    }
-    noteSetVersionFromRead(data);
-    return data;
-  });
-}
-
-function ensureLoadOlderBar() {
-  var existing = document.getElementById('load-older-bar');
-  if (existing) return existing;
-  var chat = document.getElementById('chat-content');
-  if (!chat) return null;
-  var bar = document.createElement('div');
-  bar.id = 'load-older-bar';
-  bar.className = 'load-older-bar';
-  bar.hidden = true;
-  var btn = document.createElement('button');
-  btn.type = 'button';
-  btn.id = 'load-older-btn';
-  btn.className = 'btn btn-sm btn-outline-secondary load-older-btn';
-  btn.textContent = 'Load older messages';
-  btn.addEventListener('click', function() { loadOlderMessages(); });
-  bar.appendChild(btn);
-  chat.insertBefore(bar, chat.firstChild);
-  return bar;
+  return historyView.fetchHistoryPair(pairIndex, extra);
 }
 
 function updateLoadOlderBar() {
-  var bar = ensureLoadOlderBar();
-  if (!bar) return;
-  var btn = document.getElementById('load-older-btn');
-  var snap = historyWindow.snapshot();
-  if (snap.hasMore && snap.offset > 0) {
-    bar.hidden = false;
-    if (btn) {
-      btn.disabled = !!snap.loadingOlder;
-      btn.textContent = snap.loadingOlder
-        ? 'Loading…'
-        : (snap.offset === 1
-          ? 'Load older message'
-          : 'Load older messages (' + snap.offset + ' earlier)');
-    }
-  } else {
-    bar.hidden = true;
-  }
+  historyView.updateLoadOlderBar();
 }
 
 // Image sinks live in static/history-images.js (blob object URLs only).
@@ -1344,106 +1076,12 @@ function startDeferredThumbs(root, newestFirst) {
   historyImages.startDeferred(root || document, newestFirst);
 }
 
-function appendHistoryPair(userMsg, aiMsg, pairIndex, mountOpts) {
-  var opts = Object.assign({ thumbnail: true, deferSrc: true }, mountOpts || {});
-  appendMessage(userMsg, 'user-message', pairIndex, opts);
-  var formattedAi = formatAiMessage(aiMsg);
-  var $aiMsg = appendAiHistoryMessage(formattedAi, opts);
-  $aiMsg.attr('data-original', aiMsg);
-  // Settled history seeds its source from the known message data; the null
-  // sequence means it never reports generating, however busy the tracker is.
-  bindMessagePlaybackSource($aiMsg[0], { original: aiMsg, visible: '', boundSeq: null, finished: true });
-}
-
 function applyHistoryPage(data, mode) {
-  var page = historyWindow.applyPage(data, mode);
-  var pairs = page.pairs;
-  var start = page.start;
-
-  if (page.mode === 'prepend') {
-    var chat = document.getElementById('chat-content');
-    var prevHeight = chat ? chat.scrollHeight : 0;
-    var prevTop = chat ? chat.scrollTop : 0;
-    var frag = document.createDocumentFragment();
-    for (var i = 0; i < pairs.length; i++) {
-      appendHistoryPair(pairs[i][0], pairs[i][1], start + i, {
-        fragment: frag,
-        thumbnail: true,
-        skipScroll: true
-      });
-    }
-    var bar = ensureLoadOlderBar();
-    var before = bar && bar.nextSibling ? bar.nextSibling : (chat ? chat.firstChild : null);
-    if (chat) chat.insertBefore(frag, before);
-    if (chat) chat.scrollTop = prevTop + (chat.scrollHeight - prevHeight);
-    startDeferredThumbs(chat, false);
-    updateLoadOlderBar();
-    return;
-  }
-
-  var $chat = $('#chat-content');
-  // Replacing the page detaches every bubble; finish the live stream source
-  // so its queue completes instead of following the detached stream.
-  if (liveStreamPlaybackSource) liveStreamPlaybackSource.finish();
-  liveStreamPlaybackSource = null;
-  $chat.empty();
-  ensureLoadOlderBar();
-  // Build the page off-DOM and mount it once: one stick sample and one pin
-  // instead of a layout read and pin per bubble.
-  var follow = shouldStickChatToBottom();
-  var pageFrag = document.createDocumentFragment();
-  for (var j = 0; j < pairs.length; j++) {
-    appendHistoryPair(pairs[j][0], pairs[j][1], start + j, {
-      thumbnail: true, deferSrc: true, fragment: pageFrag, skipScroll: true
-    });
-  }
-  if ($chat[0]) $chat[0].appendChild(pageFrag);
-  if (follow) scrollToBottom();
-  updateLoadOlderBar();
-  setTimeout(function() {
-    scrollToBottom();
-    startDeferredThumbs(document.getElementById('chat-content'), true);
-  }, 0);
+  historyView.applyHistoryPage(data, mode);
 }
 
 function loadOlderMessages() {
-  if (!window.APP_DATA || !window.APP_DATA.loggedIn) return;
-  var req = historyWindow.beginOlderLoad({
-    setId: window.APP_DATA.lastSetId,
-    setName: window.APP_DATA.lastSet
-  });
-  if (!req) return;
-  updateLoadOlderBar();
-  var before = req.before;
-  var gen = req.gen;
-  var setId = req.setId;
-  var setName = req.setName;
-  withCsrfAsync({ 'Content-Type': 'application/json' }).then(function(headers) {
-    return activitySync.request('/load_set', {
-      method: 'POST',
-      headers: headers,
-      body: JSON.stringify({
-        set_id: setId,
-        set_name: setName,
-        limit: req.limit,
-        before: before,
-        thumbnails: true
-      })
-    });
-  }).then(function(r) {
-    if (r.status === 401) return handle401OrRetry(r, function() { return Promise.reject(new Error('unauthorized')); });
-    if (!r.ok) throw new Error('Failed to load older messages');
-    return r.json();
-  }).then(function(data) {
-    if (!historyWindow.isLiveGen(gen)) return;
-    noteSetVersionFromRead(data);
-    applyHistoryPage(data, 'prepend');
-  }).catch(function(err) {
-    console.error('Failed to load older messages:', err);
-  }).then(function() {
-    historyWindow.noteOlderSettled(gen);
-    updateLoadOlderBar();
-  });
+  historyView.loadOlderMessages();
 }
 
 function sizeEditTextarea(textarea) {
@@ -1612,49 +1250,12 @@ function appendMessage(message, className, pairIndex, mountOpts) {
 // of the sequence and the live AbortController.
 var chatRequests = ChatConversationState.createChatRequestTracker();
 
-function beginChatRequest() {
-  var seq = chatRequests.begin();
-  setGeneratingState(true);
-  return seq;
-}
-
-function isLiveChatRequest(seq) {
-  return chatRequests.isLive(seq);
-}
-
-function captureChatBinding(seq) {
-  return ChatConversationState.captureConversationBinding(
-    seq, currentSetId(), historyWindow.snapshot().setGen);
-}
-
-function isLiveConversation(binding) {
-  if (!binding) return false;
-  return ChatConversationState.isLiveConversationBinding(
-    binding, chatRequests.isLive(binding.seq),
-    historyWindow.isLiveGen(binding.setGen), currentSetId());
-}
-
-function shouldApplyChatResponse(binding, data) {
-  if (!binding) return false;
-  return ChatConversationState.shouldApplySetResponseForBinding(
-    binding, data, chatRequests.isLive(binding.seq),
-    historyWindow.isLiveGen(binding.setGen), currentSetId());
-}
-
-function captureMemoryBinding(target, gen) {
-  var setId = target && target.setId != null ? target.setId : currentSetId();
-  var setGen = (gen != null) ? gen : historyWindow.snapshot().setGen;
-  return ChatConversationState.captureSetBinding(setId, setGen);
-}
-
 function isLiveMemoryBinding(binding) {
-  if (!binding) return false;
-  return ChatConversationState.isLiveSetBinding(
-    binding, historyWindow.isLiveGen(binding.setGen), currentSetId());
+  return setContext.isLiveTargetBinding(binding);
 }
 
 function captureVoiceBinding() {
-  return ChatConversationState.captureSetBinding(currentSetId(), historyWindow.snapshot().setGen);
+  return setContext.captureVoiceBinding();
 }
 
 function isLiveVoiceBinding(binding) {
@@ -1664,18 +1265,6 @@ function isLiveVoiceBinding(binding) {
 
 function appendVoiceSetId(form, binding) {
   if (window.APP_DATA && window.APP_DATA.loggedIn && binding.setId) form.append('set_id', binding.setId);
-}
-
-function shouldApplyMemoryResponse(binding, data) {
-  if (!binding) return false;
-  return ChatConversationState.shouldApplySetResponseForSetBinding(
-    binding, data, historyWindow.isLiveGen(binding.setGen), currentSetId());
-}
-
-function finishChatRequest(seq) {
-  if (!chatRequests.finish(seq)) return false;
-  syncSendButtonState();
-  return true;
 }
 
 function isVoiceTtsActive() {
@@ -1692,33 +1281,9 @@ function abortChatRequestQuietly() {
   chatRequests.abortQuietly();
 }
 
-// A set switch abandons the outgoing generation: abort its fetch so the
-// reader settles, finish its detached playback source, drop its callbacks
-// via the bumped sequence, and leave the send controls usable. A replacement
-// request starts afterwards unaffected.
+// A set switch abandons the outgoing generation (static/chat-generation.js).
 function settleChatRequestForSetSwitch() {
-  if (chatRequests.isGenerating()) {
-    abortChatRequestQuietly();
-    if (typeof liveStreamPlaybackSource !== 'undefined' && liveStreamPlaybackSource) {
-      try { liveStreamPlaybackSource.finish(); } catch (e) {}
-      liveStreamPlaybackSource = null;
-    }
-    syncSendButtonState();
-  }
-}
-
-// Cancellation promises must never reject unobserved.
-function swallowCancel(promise) {
-  if (promise && typeof promise.catch === 'function') promise.catch(function () {});
-}
-
-function generationResponse(kind, init) {
-  return activitySync.generationResponse(kind, init).then(function (response) {
-    if (response.status === 409 && activitySync.queued()) {
-      $('#user-input').val(activitySync.queued().message || '');
-    }
-    return response;
-  });
+  chatGeneration.settleForSetSwitch();
 }
 
 function setGeneratingState(isGenerating) {
@@ -1761,8 +1326,6 @@ var messagePlaybackRegistry = ChatPlaybackSource.createMessageSourceRegistry({
   },
   captureVoiceBinding: function () { return captureVoiceBinding(); }
 });
-var liveStreamPlaybackSource = null;
-
 function bindMessagePlaybackSource(hostEl, site) {
   return messagePlaybackRegistry.bind(hostEl, site);
 }
@@ -1782,39 +1345,60 @@ function publishMessagePlaybackText($messageElement, original, visible) {
 // Terminal progress event; text is kept so queued sentences drain.
 function finishMessagePlayback($messageElement) {
   var source = messagePlaybackRegistry.finish($messageElement && $messageElement[0]);
-  if (liveStreamPlaybackSource === source) liveStreamPlaybackSource = null;
+  chatGeneration.dropLiveStreamSource(source);
 }
 
-// Canonical wire shape for data-original and source publishes alike.
-function combinedAiOriginal(fullVisibleText, fullThinkingText) {
-  return fullVisibleText + (fullThinkingText ? '<think>' + fullThinkingText + '</think>' : '');
-}
-
-// Streaming bubbles re-render their whole text, so coalesce renders to one
-// per animation frame (immediate where frames are unavailable). flush()
-// renders a pending frame now; cancel() drops it.
-function createFrameRenderer(render) {
-  let handle = null;
-  function run() { handle = null; render(); }
-  function cancel() {
-    if (handle === null) return;
-    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(handle);
-    handle = null;
-  }
-  return {
-    request() {
-      if (handle !== null) return;
-      if (typeof requestAnimationFrame !== 'function') { render(); return; }
-      handle = requestAnimationFrame(run);
-    },
-    flush() {
-      if (handle === null) return;
-      cancel();
-      render();
-    },
-    cancel,
-  };
-}
+// Send, regenerate, durable admission, streamed rendering and recovered
+// activity live in static/chat-generation.js; chat supplies DOM/render and
+// playback sinks.
+var chatGeneration = ChatGeneration.createChatGeneration({
+  $: $,
+  querySelectorAll: function (selector) { return document.querySelectorAll(selector); },
+  isDocumentHidden: function () { return document.hidden; },
+  conversationState: ChatConversationState,
+  streamDecoder: ChatStreamDecoder,
+  setContext: setContext,
+  historyWindow: historyWindow,
+  chatRequests: chatRequests,
+  activitySync: activitySync,
+  privacy: chatPrivacy,
+  voiceLifecycle: voiceLifecycle,
+  getAppData: function () { return window.APP_DATA; },
+  getDefaultSystemPrompt: function () { return window.DEFAULT_SYSTEM_PROMPT; },
+  isVoiceModeActive: function () { return !!window.voiceModeActive; },
+  withCsrf: function (headers) { return withCsrf(headers); },
+  sessionExpiredSendMessage: SESSION_EXPIRED_SEND_MSG,
+  redirectHomeOnAuthFailure: function () { return redirectHomeOnAuthFailure(); },
+  appendMessage: function (text, cls, pairIndex) { return appendMessage(text, cls, pairIndex); },
+  paintFailedAiTurn: function ($user, text) { return paintFailedAiTurn($user, text); },
+  replaceChildrenNative: function (parent, node) { replaceChildrenNative(parent, node); },
+  buildAiStreamChildren: function () { return buildAiStreamChildren(); },
+  buildAiErrorChildren: function (text) { return buildAiErrorChildren(text); },
+  renderMarkdown: function (text) { return renderMarkdown(text); },
+  bindMessagePlaybackSource: function (hostEl, site) { return bindMessagePlaybackSource(hostEl, site); },
+  retargetMessagePlaybackSource: function (hostEl, seq) { return retargetMessagePlaybackSource(hostEl, seq); },
+  publishMessagePlaybackText: function ($el, original, visible) { publishMessagePlaybackText($el, original, visible); },
+  finishMessagePlayback: function ($el) { finishMessagePlayback($el); },
+  clearLocalOnlyTurn: function ($user, $ai) { clearLocalOnlyTurn($user, $ai); },
+  removeLocalOnlyTurn: function ($user) { removeLocalOnlyTurn($user); },
+  liveUserPairIndex: function ($user) { return liveUserPairIndex($user); },
+  fetchHistoryPair: function (pairIndex) { return fetchHistoryPair(pairIndex); },
+  playMessageTts: function (button) { playMessageTts(button); },
+  primeDesktopTtsAudioFromGesture: function () { primeDesktopTtsAudioFromGesture(); },
+  scrollToBottom: function () { scrollToBottom(); },
+  shouldStickChatToBottom: function () { return shouldStickChatToBottom(); },
+  setGeneratingState: function (on) { setGeneratingState(on); },
+  syncSendButtonState: function () { syncSendButtonState(); },
+  getLoadSets: currentLoadSets,
+  setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
+  requestAnimationFrame: typeof requestAnimationFrame === 'function'
+    ? function (fn) { return requestAnimationFrame(fn); }
+    : undefined,
+  cancelAnimationFrame: typeof cancelAnimationFrame === 'function'
+    ? function (id) { cancelAnimationFrame(id); }
+    : undefined,
+  console: console
+});
 
 /**
  * Plain text for an element matching TreeWalker / Range offset math.
@@ -2186,409 +1770,19 @@ function playMessageTts(button, options) {
 window.playMessageTts = playMessageTts;
 
 window.regenerateMessage = function regenerateMessage(button) {
-  if (window.APP_DATA && (window.APP_DATA.autoplayTTS || window.voiceModeActive)) {
-    primeDesktopTtsAudioFromGesture();
-  }
-  const $aiMessageElement = $(button).closest('.message');
-  const $previousUserMessage = $aiMessageElement.prev('.message.user-message');
-  if ($previousUserMessage.length === 0) return;
-  let userText = ($previousUserMessage.attr('data-original') || ($previousUserMessage.find('.user-message-text').text() || $previousUserMessage.text() || '').replace(/^\s*You:\s*/, '')).trim();
-  // Ghost (never-saved) turns resend via /chat; only saved turns regenerate.
-  if (ChatConversationState.resolveRegenerateAction($previousUserMessage.attr('data-local-only') === '1') === 'resend-chat') {
-    if (typeof window.sendMessage === 'function') {
-      window.sendMessage({ reuseLastUser: true, message: userText });
-    }
-    return;
-  }
-  const pairIndex = liveUserPairIndex($previousUserMessage);
-  if (pairIndex < 0) return;
-  const needsFull = $previousUserMessage.attr('data-thumb') === '1' || /\[IMAGE:/.test(userText);
-  if (needsFull && window.APP_DATA && window.APP_DATA.loggedIn) {
-    var pairGen = historyWindow.snapshot().setGen;
-    fetchHistoryPair(pairIndex).then(function(full) {
-      if (!historyWindow.isLiveGen(pairGen)) return;
-      if (full && full.user) userText = full.user;
-      window.performRegeneration($aiMessageElement[0], userText, pairIndex);
-    }).catch(function() {
-      if (!historyWindow.isLiveGen(pairGen)) return;
-      window.performRegeneration($aiMessageElement[0], userText, pairIndex);
-    });
-    return;
-  }
-  window.performRegeneration($aiMessageElement[0], userText, pairIndex);
+  chatGeneration.regenerateMessage(button);
 };
 
 window.performRegeneration = function performRegeneration(aiMessageElement, userText, pairIndex, opts) {
-  opts = opts || {};
-  if (!canSubmitChat()) { appendMessage(selectedModelProblem() || searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
-  const $target = $(aiMessageElement);
-  $target.removeAttr('data-original');
-  replaceChildrenNative($target[0], buildAiStreamChildren());
-
-  const seq = beginChatRequest();
-  // Initiating set plus generation; the tracker sequence alone stays live
-  // across a set switch.
-  const regenBinding = captureChatBinding(seq);
-  // Same bubble, replacement generation: migrate its playback source so an
-  // active queue continues seamlessly into the new text, and autoplay finds
-  // the fresh sequence.
-  liveStreamPlaybackSource = retargetMessagePlaybackSource($target[0], seq);
-
-if (window.APP_DATA.autoplayTTS || window.voiceModeActive) {
-    const playBtn = $target.find('.play-button')[0];
-    // The timer fires a task later; recheck the initiating binding so a
-    // queued timer cannot start playback after a switch or replacement.
-    if (playBtn) setTimeout(() => { if (isLiveChatRequest(seq) && isLiveConversation(regenBinding)) playMessageTts(playBtn); }, 50);
-  }
-
-  generationResponse('regenerate', {
-    method: 'POST', headers: withCsrf({ 'Content-Type': 'application/json' }),
-    signal: chatRequests.signal(),
-    body: JSON.stringify(activeSetPayload({
-      message: userText,
-      system_prompt: $('#user-system-prompt').val(),
-      model_name: $('#modelSelect').val(),
-      pair_index: pairIndex,
-      web_search: $('#web-search-toggle').hasClass('btn-primary'),
-      save_thoughts: $('#check-save-thoughts').is(':checked'),
-      send_thoughts: $('#check-send-thoughts').is(':checked'),
-      repeat_system_prompt: $('#check-repeat-system-prompt').is(':checked')
-    }))
-  })
-  .then(response => {
-    if (response.status === 401) { redirectHomeOnAuthFailure(); throw new Error('Session expired'); }
-    if (!response.ok) {
-      return response.text().then(t => {
-        let errData = null;
-        try { errData = t ? JSON.parse(t) : null; } catch (e) { errData = null; }
-        if (errData && errData.error === 'version_conflict' && isLiveChatRequest(seq) && isLiveConversation(regenBinding)) {
-          // Adopt the authoritative version and replay the regeneration once.
-          if (shouldApplyChatResponse(regenBinding, errData)) noteSetVersionFromResponse(errData);
-          if (ChatConversationState.shouldRetryVersionOnce(opts.versionRetried)) {
-            return window.performRegeneration(aiMessageElement, userText, pairIndex, { versionRetried: true });
-          }
-          throw new Error('Chat state changed elsewhere; please try again.');
-        }
-        throw new Error(apiErrorText(t, 'Network response was not ok'));
-      });
-    }
-    if (!isLiveChatRequest(seq) || !isLiveConversation(regenBinding)) {
-      try { if (response.body && typeof response.body.cancel === 'function') swallowCancel(response.body.cancel()); } catch (e) {}
-          return;
-        }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    const $msgText = $target.find('.ai-message-text');
-    const $thinkingWrap = $target.find('.thinking-container');
-    const $thinkingContent = $target.find('.thinking-content');
-    // Regenerate adapter: no console stripping, no EOF flush (residual is
-    // dropped; console detail stays visible).
-    const streamState = ChatStreamDecoder.createStreamState();
-    let hasWrittenToDOM = false;
-    let fullVisibleText = '';
-    let fullThinkingText = '';
-    let wasSearching = false;
-    let wasRateLimited = false;
-    let visibleDirty = false;
-    let thinkingDirty = false;
-    let originalDirty = false;
-    // One frame writes data-original, publishes to playback, renders, and
-    // pins to the bottom once for every chunk since the last frame.
-    const frame = createFrameRenderer(function () {
-      if (!isLiveChatRequest(seq) || !isLiveConversation(regenBinding)) return;
-      const nearBottom = shouldStickChatToBottom();
-      if (originalDirty) {
-        const aiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
-        $target.attr('data-original', aiOriginal);
-        publishMessagePlaybackText($target, aiOriginal, fullVisibleText);
-      }
-      if (visibleDirty) $msgText.html(renderMarkdown(fullVisibleText));
-      if (thinkingDirty) $thinkingContent.text(fullThinkingText);
-      visibleDirty = thinkingDirty = originalDirty = false;
-      if (nearBottom) scrollToBottom();
-    });
-
-    function appendVisible(content) {
-      if (!content) return;
-      if (!isLiveConversation(regenBinding)) return;
-      fullVisibleText += content;
-      visibleDirty = true;
-      frame.request();
-      hasWrittenToDOM = true;
-      if (wasSearching) {
-          const $toggle = $target.find('.toggle-thinking');
-          if ($target.find('.thinking-content').css('display') === 'none') {
-             $toggle.html('<i class="bi bi-caret-right-fill"></i> Search completed.');
-          }
-      } else if (wasRateLimited) {
-          const $toggle = $target.find('.toggle-thinking');
-          if ($target.find('.thinking-content').css('display') === 'none') {
-             $toggle.html('<i class="bi bi-caret-right-fill"></i> Show Thinking');
-          }
-      }
-      originalDirty = true;
-    }
-    function appendThinking(content) {
-      if (!content) return;
-      if (!isLiveConversation(regenBinding)) return;
-      fullThinkingText += content;
-      $thinkingWrap.show();
-      const $toggle = $thinkingWrap.find('.toggle-thinking');
-      $toggle.show();
-
-      if (!wasSearching && (content.includes('Searching') || content.includes('web search'))) {
-          wasSearching = true;
-          if ($target.find('.thinking-content').css('display') === 'none') {
-             $toggle.html('<i class="bi bi-caret-right-fill"></i> Searching the web...');
-          }
-      }
-
-      if (content.toLowerCase().includes('rate limited')) {
-          wasRateLimited = true;
-          if ($target.find('.thinking-content').css('display') === 'none') {
-             $toggle.html('<i class="bi bi-caret-right-fill"></i> Rate limited — retrying...');
-          }
-      }
-
-      thinkingDirty = true;
-      frame.request();
-      if (!hasWrittenToDOM) { $msgText.text(''); hasWrittenToDOM = true; }
-      originalDirty = true;
-    }
-    function processBuffer(chunk) {
-      ChatStreamDecoder.pushChunk(streamState, chunk, {
-        onVisible: appendVisible,
-        onThinking: appendThinking,
-        stripConsoleDetail: false
-      });
-    }
-            function read() {
-          reader.read().then(({done, value}) => {
-            if (!isLiveChatRequest(seq) || !isLiveConversation(regenBinding)) {
-              frame.cancel();
-              try { if (typeof reader.cancel === 'function') swallowCancel(reader.cancel()); } catch (e) {}
-              return;
-            }
-            if (done) {
-              frame.flush();
-              // Regenerate does not flush: the residual stays dropped.
-              const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
-              $target.attr('data-original', finalAiOriginal);
-              
-              try {
-                $target.find('.regenerate-button').prop('disabled', false);
-                const playBtn = $target.find('.play-button').prop('disabled', false);
-                if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
-              } catch (e) {}
-              finishChatRequest(seq);
-              finishMessagePlayback($target);
-              var $regenUser = $target.prev('.message.user-message');
-              clearLocalOnlyTurn($regenUser, $target);
-                            if (typeof loadSets === 'function') loadSets(false);
-              return;
-            }
-            const chunk = decoder.decode(value, {stream:true});
-            processBuffer(chunk);
-            // Hidden pages get no animation frames; publish per chunk so
-            // background voice playback still receives text.
-            if (typeof document !== 'undefined' && document.hidden) frame.flush();
-            read();
-          }).catch(err => {
-            if (!isLiveChatRequest(seq) || !isLiveConversation(regenBinding)) return;
-            frame.flush();
-            try {
-              $target.find('.regenerate-button').prop('disabled', false);
-              const playBtn = $target.find('.play-button').prop('disabled', false);
-              if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
-            } catch (e) {}
-            if (activitySync.interrupted()) replaceChildrenNative($target[0], buildAiErrorChildren(err.message));
-            finishChatRequest(seq);
-            finishMessagePlayback($target);
-          });
-        }
-        read();
-      })
-      .catch(err => {
-        if (!isLiveChatRequest(seq) || !isLiveConversation(regenBinding)) return;
-        if (err.name === 'AbortError') {
-          $target.find('.ai-message-text').append(' [Stopped]');
-        } else {
-          // Dedicated builder: exception text → textContent only (js/xss-through-exception).
-          replaceChildrenNative($target[0], buildAiErrorChildren(err.message));
-        }
-        try {
-          $target.find('.regenerate-button').prop('disabled', false);
-          const playBtn = $target.find('.play-button').prop('disabled', false);
-          if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
-        } catch (e) {}
-        finishChatRequest(seq);
-        // The [Stopped] suffix lives in visible DOM only; the source keeps
-        // the last published original, so it is never spoken. Error chrome
-        // likewise keeps the last published partial text.
-        finishMessagePlayback($target);
-      });
+  chatGeneration.performRegeneration(aiMessageElement, userText, pairIndex, opts);
 };
 
 function handleDeleteMessage(buttonElement, isRetry, capturedTarget, capturedGen) {
-  const target = capturedTarget || ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-  const binding = captureMemoryBinding(target, capturedGen);
-  const deleteBtn = $(buttonElement);
-  const userMessageElement = deleteBtn.closest('.message.user-message');
-  if (userMessageElement.length === 0) return;
-
-  const aiMessageElement = userMessageElement.next('.ai-message');
-  if (userMessageElement.attr('data-local-only') === '1' || isLocalOnlyTurn(userMessageElement)) {
-    removeLocalOnlyTurn(userMessageElement);
-    return;
-  }
-  if (aiMessageElement.length === 0) {
-    removeLocalOnlyTurn(userMessageElement);
-    return;
-  }
-
-  const userText = (userMessageElement.attr('data-original') || userMessageElement.find('.user-message-text').text() || userMessageElement.text() || '').replace(/^\s*You:\s*/, '').trim();
-  if (!userText) {
-    console.error('Cannot delete: missing message text');
-    return;
-  }
-
-  // Live DOM order is the source of truth after local deletes. Stale
-  // data-pair-index from load_set caused every delete after the first to 409.
-  const pairIndex = liveUserPairIndex(userMessageElement);
-  if (pairIndex < 0) {
-    console.error('Cannot delete: could not resolve pair index');
-    return;
-  }
-  userMessageElement.attr('data-pair-index', String(pairIndex));
-
-  console.debug('Deleting message pair:', { pairIndex, userTextLen: userText.length, isRetry: !!isRetry });
-
-  // Server matches pair_index + user_message only (ai_message is ignored). Do not
-  // send aiText — image-bearing user_message alone can approach the body limit.
-  activitySync.request('/delete_message', {
-    method: 'POST',
-    headers: withCsrf({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(ChatConversationState.buildActiveSetPayload(target, {
-      pair_index: pairIndex,
-      user_message: userText
-    }))
-  })
-  .then(r => {
-    if (r.status === 401) { redirectHomeOnAuthFailure(); return null; }
-    return r.json().then(data => ({ ok: r.ok, status: r.status, data }));
-  })
-  .then(result => {
-    if (!result) return;
-    if (!isLiveMemoryBinding(binding)) return;
-    if (result.data && result.data.error === 'version_conflict') {
-      applySetVersion(result.data.current_version, result.data.set_id, { allowRewind: true });
-      target.setVersion = result.data.current_version;
-      if (ChatConversationState.shouldRetryVersionOnce(isRetry)) {
-        return handleDeleteMessage(buttonElement, true, target, binding.setGen);
-      }
-      return handleVersionConflict(null, result.data);
-    }
-    if (result.status === 409) {
-      const mismatch = result.data && /content mismatch/i.test(String(result.data.error || ''));
-      if (mismatch) {
-        reindexUserPairIndices();
-        if (!isRetry) {
-          return handleDeleteMessage(buttonElement, true, target, binding.setGen);
-        }
-        var users = document.querySelectorAll('#chat-content .message.user-message');
-        var isLast = users.length && users[users.length - 1] === userMessageElement[0];
-        if (isLast) {
-          removeLocalOnlyTurn(userMessageElement);
-          return;
-        }
-      }
-      const errMsg = (result.data && result.data.error) || 'delete conflict';
-      console.error('Server failed to delete message:', errMsg);
-      appendMessage('Failed to delete message: ' + errMsg, 'error-message');
-      return;
-    }
-    if (result.ok && result.data && result.data.status === 'success') {
-      noteSetVersionFromResponse(result.data);
-      aiMessageElement.remove();
-      userMessageElement.remove();
-      historyWindow.noteDeletedPersisted();
-      reindexUserPairIndices();
-      updateLoadOlderBar();
-      return;
-    }
-    const errMsg = (result.data && result.data.error) || `delete failed (${result.status})`;
-    if (result.status === 404 || (errMsg && /out of range/i.test(errMsg))) {
-      // Pair was never saved server-side (failed/stopped AI response) and only
-      // existed client-side in the DOM. Remove it locally without error.
-      aiMessageElement.remove();
-      userMessageElement.remove();
-      reindexUserPairIndices();
-      console.debug('Removed client-side-only message pair (server reported out of range)');
-      return;
-    }
-    console.error('Server failed to delete message:', errMsg);
-    appendMessage('Failed to delete message: ' + errMsg, 'error-message');
-  })
-  .catch(err => {
-    if (!isLiveMemoryBinding(binding)) return;
-    console.error('Error deleting message:', err);
-    appendMessage('Failed to delete message: ' + (err && err.message ? err.message : String(err)), 'error-message');
-  });
+  conversationMutations.handleDeleteMessage(buttonElement, isRetry, capturedTarget, capturedGen);
 }
 
-// Fork the conversation at a user turn: copies history up to and including
-// that pair into a new chat and switches to it. Source stays untouched.
 function handleForkMessage(buttonElement, isRetry, capturedTarget, capturedGen) {
-  const target = capturedTarget || ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-  const binding = captureMemoryBinding(target, capturedGen);
-  const $user = $(buttonElement).closest('.message.user-message');
-  if (!$user.length) return;
-  // Only saved turns can be branched; ghost turns must send first.
-  if (!ChatConversationState.canForkTurn(ChatConversationState.isGhostTurn({
-    attrLocalOnly: $user.attr('data-local-only'),
-    computedLocalOnly: isLocalOnlyTurn($user)
-  }))) {
-    appendMessage('Send this message first — only saved turns can be branched.', 'error-message');
-    return;
-  }
-  const pairIndex = liveUserPairIndex($user);
-  if (pairIndex < 0) return;
-  const $btn = $(buttonElement).prop('disabled', true);
-  activitySync.request('/fork_set', {
-    method: 'POST',
-    headers: withCsrf({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(ChatConversationState.buildActiveSetPayload(target, { pair_index: pairIndex }))
-  })
-  .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
-  .then(result => {
-    if (!isLiveMemoryBinding(binding)) return;
-    if (result.data && result.data.error === 'version_conflict') {
-      applySetVersion(result.data.current_version, result.data.set_id, { allowRewind: true });
-      target.setVersion = result.data.current_version;
-      if (ChatConversationState.shouldRetryVersionOnce(isRetry)) return handleForkMessage(buttonElement, true, target, binding.setGen);
-      return handleVersionConflict(null, result.data);
-    }
-    if (result.ok && result.data && result.data.status === 'success') {
-      if (typeof loadSets === 'function') {
-        loadSets(false).then(function() {
-          if (!isLiveMemoryBinding(binding)) return;
-          window.APP_DATA.lastSetId = result.data.set_id;
-          window.APP_DATA.lastSet = result.data.name;
-          $('#set-selector').val(result.data.set_id);
-          $('#set-selector').trigger('change');
-        });
-      }
-      appendMessage('Branched to ' + (result.data.name || 'new chat') + '.', 'system-message');
-      return;
-    }
-    const errMsg = (result.data && (result.data.error || result.data.message)) || ('fork failed (' + result.status + ')');
-    appendMessage('Failed to branch: ' + errMsg, 'error-message');
-  })
-  .catch(err => {
-    if (!isLiveMemoryBinding(binding)) return;
-    appendMessage('Failed to branch: ' + (err && err.message ? err.message : String(err)), 'error-message');
-  })
-  .then(function() { $btn.prop('disabled', false); });
+  conversationMutations.handleForkMessage(buttonElement, isRetry, capturedTarget, capturedGen);
 }
 
 // Long press logic for delete button
@@ -2653,10 +1847,7 @@ $(document).ready(function() {
     $('#check-autoplay-tts').prop('checked', window.APP_DATA.autoplayTTS);
   }
 
-  // Image attachment handling
-  let pendingImageData = null;
-  let pendingImagePreview = null;
-
+  // Image attachment handling (the pending attachment is owned by chatGeneration)
   $('#attach-button').on('click', function() {
     $('#image-input').trigger('click');
   });
@@ -2679,8 +1870,6 @@ $(document).ready(function() {
         $('#image-input').val('');
         return;
       }
-      pendingImageData = imgData;
-
       // Show preview in the UI
       const $preview = $('<div class="image-preview-container" style="position: relative; display: inline-block; margin: 5px 0;"></div>');
       const $img = $('<img>').css({'max-width': '200px', 'max-height': '150px', 'border-radius': '8px', 'border': '1px solid #444'});
@@ -2690,14 +1879,13 @@ $(document).ready(function() {
 
       // Remove existing preview if any
       $('#image-preview').remove();
-      pendingImagePreview = $preview;
+      chatGeneration.setPendingImage(imgData, $preview);
 
       // Insert preview before the input group
       $('#chat-area .input-group').before($preview);
 
       $removeBtn.on('click', function() {
-        pendingImageData = null;
-        pendingImagePreview = null;
+        chatGeneration.setPendingImage(null, null);
         $preview.remove();
         $('#image-input').val('');
       });
@@ -3094,58 +2282,8 @@ $(document).ready(function() {
   // Load sets for logged-in users (HttpOnly enc_key cookie is sent automatically)
   if (window.APP_DATA.loggedIn) {
     // A mode write is never replayed after a switch, including across 401s.
-    $('#privacy-select').on('change', async function() {
-      const requested = this.value;
-      this.value = loadedPrivacy ? loadedPrivacy.level : '';
-      if (!chatPolicyReady() || !SELECTABLE_PRIVACY_LEVELS.includes(requested) || requested === loadedPrivacy.level) return;
-      if (PRIVACY_LEVELS.indexOf(requested) > PRIVACY_LEVELS.indexOf(loadedPrivacy.level)) {
-        const warning = requested === 'standard'
-          ? 'Standard services may have limited or anonymized retention. Earlier transmissions cannot be undone. Allow this chat to use them?'
-          : 'Non-private services may retain data or train on it. Earlier transmissions cannot be undone. Allow this chat to use them?';
-        if (!confirm(warning)) return;
-      }
-      const binding = captureVoiceBinding();
-      const expectedVersion = window.APP_DATA.setVersion;
-      if (expectedVersion == null || !binding.setId) return;
-      privacyChanging = true;
-      $('#privacy-status').text('Saving privacy setting…');
-      refreshPrivacyControls();
-      try {
-        const response = await activitySync.request('/set_privacy', {
-          method: 'POST', headers: withCsrf({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ set_id: binding.setId, expected_version: Number(expectedVersion), privacy_level: requested })
-        });
-        const data = await response.json();
-        if (!isLiveMemoryBinding(binding)) return;
-        if (data.error === 'privacy_busy') {
-          $('#privacy-status').text('Privacy cannot change while this chat is in use. Stop active requests and try again.');
-          return;
-        }
-        // Another mutation on this set may have advanced the version while
-        // the policy write was in flight. Never paint a stale acknowledgement.
-        if (Number(window.APP_DATA.setVersion) !== Number(expectedVersion)) {
-          $('#privacy-status').text('Chat changed while saving privacy. Reloading this chat.');
-          $('#set-selector').trigger('change');
-          return;
-        }
-        if (response.ok && data.status === 'success' && data.set_id === binding.setId && data.privacy_level === requested) {
-          noteSetVersionFromResponse(data);
-          loadedPrivacy = { setId: binding.setId, level: data.privacy_level };
-          if (typeof window.stopVoiceMode === 'function' && window.voiceModeActive) window.stopVoiceMode();
-          if (typeof window.stopAllTtsPlayback === 'function') window.stopAllTtsPlayback();
-          $('#privacy-status').text('Chat privacy saved.');
-        } else if (data.error === 'version_conflict') {
-          $('#privacy-status').text('Chat changed elsewhere. Refresh this chat before changing privacy; no change was made.');
-          $('#set-selector').trigger('change');
-        } else {
-          $('#privacy-status').text('Could not save chat privacy. No change was made.');
-        }
-      } catch (_) {
-        if (isLiveMemoryBinding(binding)) $('#privacy-status').text('Could not save chat privacy. No change was made.');
-      } finally {
-        privacyChanging = false;
-        refreshPrivacyControls();
-      }
+    $('#privacy-select').on('change', function() {
+      return chatPrivacy.changePrivacy(this);
     });
     function loadSets(shouldTriggerChange = true) {
       async function fetchSets() {
@@ -3238,7 +2376,7 @@ $(document).ready(function() {
       window.APP_DATA.lastSet = setName;
       activitySync.navigate(setId);
       var loadGen = historyWindow.beginSetLoad();
-      loadedPrivacy = null;
+      chatPrivacy.setLoaded(null);
       $('#privacy-status').text('');
       refreshPrivacyControls();
       if (typeof window.stopVoiceMode === 'function' && window.voiceModeActive) window.stopVoiceMode();
@@ -3286,7 +2424,7 @@ $(document).ready(function() {
           }
           noteSetVersionFromRead(data);
           if (PRIVACY_LEVELS.includes(data.privacy_level)) {
-            loadedPrivacy = { setId: setId, level: data.privacy_level };
+            chatPrivacy.setLoaded({ setId: setId, level: data.privacy_level });
           } else {
             $('#privacy-status').text('Chat privacy is unavailable. Refresh before sending.');
           }
@@ -3360,415 +2498,16 @@ $(document).ready(function() {
     return $opt.attr('data-name') || $opt.text() || 'default';
   }
 
-  // Save buttons retain the initiating set target across 401 and
-  // version-conflict retries instead of rereading the live selection.
-  function saveSystemPromptNow(sysPromptText, isRetry, capturedTarget, capturedGen) {
-    var target = capturedTarget || ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-    var binding = captureMemoryBinding(target, capturedGen);
-    return activitySync.request('/update_system_prompt', {
-      method: 'POST',
-      headers: withCsrf({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(ChatConversationState.buildActiveSetPayload(target, {
-        system_prompt: sysPromptText,
-        logged_in: window.APP_DATA && window.APP_DATA.loggedIn
-      }))
-    })
-      .then(function (r) {
-        if (r.status === 401 && !isRetry) {
-          return refreshSession().then(function (restored) {
-            if (!restored) {
-              redirectHomeOnAuthFailure();
-              return null;
-            }
-            return saveSystemPromptNow(sysPromptText, true, target, binding.setGen).then(function () { return null; });
-          });
-        }
-        return r.json();
-      })
-      .then(data => {
-        if (!data) return;
-        if (data.status === 'success') {
-          if (!shouldApplyMemoryResponse(binding, data)) return;
-          noteSetVersionFromResponse(data);
-          appendMessage('System prompt saved successfully.', 'system-message');
-          if (typeof loadSets === 'function') loadSets(false);
-        } else if (data.error === 'version_conflict') {
-          // Sync the authoritative version and retry once — e.g. a chat turn
-          // finalized (or a prompt updated from another tab) since page load.
-          // The retry keeps the initiating set; only the version refreshes.
-          if (shouldApplyMemoryResponse(binding, data)) noteSetVersionFromResponse(data);
-          if (ChatConversationState.shouldRetryVersionOnce(isRetry)) {
-            var auth = data.current_version != null ? data.current_version : data.version;
-            var retryTarget = { setName: target.setName, setId: target.setId };
-            if (auth != null && auth !== '') retryTarget.setVersion = auth;
-            else if (target.setVersion != null) retryTarget.setVersion = target.setVersion;
-            return saveSystemPromptNow(sysPromptText, true, retryTarget, binding.setGen);
-          }
-          if (isLiveMemoryBinding(binding)) appendMessage('The chat was updated elsewhere. Please try saving again.', 'error-message');
-        }
-        else if (isLiveMemoryBinding(binding)) appendMessage(data.error || 'Failed to save system prompt.', 'error-message');
-      })
-      .catch(error => { if (isLiveMemoryBinding(binding)) appendMessage(error && error.message ? error.message : String(error), 'error-message'); });
-  }
-
-  function saveMemoryNow(memText, isRetry, capturedTarget, capturedGen) {
-    var target = capturedTarget || ChatConversationState.snapshotSetIdentity(currentSetIdentity());
-    var binding = captureMemoryBinding(target, capturedGen);
-    return activitySync.request('/update_memory', {
-      method: 'POST',
-      headers: withCsrf({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(ChatConversationState.buildActiveSetPayload(target, {
-        memory: memText,
-        logged_in: window.APP_DATA && window.APP_DATA.loggedIn
-      }))
-    })
-      .then(function (r) {
-        if (r.status === 401 && !isRetry) {
-          return refreshSession().then(function (restored) {
-            if (!restored) {
-              redirectHomeOnAuthFailure();
-              return null;
-            }
-            return saveMemoryNow(memText, true, target, binding.setGen).then(function () { return null; });
-          });
-        }
-        return r.json();
-      })
-      .then(data => {
-        if (!data) return;
-        if (data.status === 'success') {
-          if (!shouldApplyMemoryResponse(binding, data)) return;
-          noteSetVersionFromResponse(data);
-          appendMessage('Memory saved successfully.', 'system-message');
-          if (typeof loadSets === 'function') loadSets(false);
-        } else if (data.error === 'version_conflict') {
-          if (shouldApplyMemoryResponse(binding, data)) noteSetVersionFromResponse(data);
-          if (ChatConversationState.shouldRetryVersionOnce(isRetry)) {
-            var auth = data.current_version != null ? data.current_version : data.version;
-            var retryTarget = { setName: target.setName, setId: target.setId };
-            if (auth != null && auth !== '') retryTarget.setVersion = auth;
-            else if (target.setVersion != null) retryTarget.setVersion = target.setVersion;
-            return saveMemoryNow(memText, true, retryTarget, binding.setGen);
-          }
-          if (isLiveMemoryBinding(binding)) appendMessage('The chat was updated elsewhere. Please try saving again.', 'error-message');
-        }
-        else if (isLiveMemoryBinding(binding)) appendMessage(data.error || 'Failed to save memory.', 'error-message');
-      })
-      .catch(error => { if (isLiveMemoryBinding(binding)) appendMessage(error && error.message ? error.message : String(error), 'error-message'); });
-  }
-
   $('#save-system-prompt').on('click', function() {
-    saveSystemPromptNow($('#user-system-prompt').val(), false);
+    conversationMutations.saveSystemPromptNow($('#user-system-prompt').val(), false);
   });
 
   $('#save-memory').on('click', function() {
-    saveMemoryNow($('#user-memory').val(), false);
+    conversationMutations.saveMemoryNow($('#user-memory').val(), false);
   });
 
   function sendMessage(opts) {
-    opts = opts || {};
-    if (!canSubmitChat()) { appendMessage(selectedModelProblem() || searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
-    if (window.APP_DATA && (window.APP_DATA.autoplayTTS || window.voiceModeActive)) {
-      primeDesktopTtsAudioFromGesture();
-    }
-    const $systemPromptElement = $('#user-system-prompt');
-    const $userInputElement = $('#user-input');
-    if ($systemPromptElement.length === 0 || $userInputElement.length === 0) {
-      appendMessage('Chat system not properly initialized. Please refresh the page.', 'error-message');
-      return;
-    }
-    const message = (opts.message != null ? String(opts.message) : $userInputElement.val()).trim();
-    if (!message && !pendingImageData) return;
-    const systemPrompt = $systemPromptElement.val() || window.DEFAULT_SYSTEM_PROMPT;
-    const activeSet = (typeof activeSetName === 'function' ? activeSetName() : ($('#set-selector option:selected').attr('data-name') || 'default'));
-
-    // Same wire format as durable history: plain text + optional [IMAGE:data:...] tag.
-    // appendMessage parses that tag into a preview <img> (same path as load_set).
-    // Do not pre-build HTML with <img> here — textContent extraction would strip it and
-    // leave no [IMAGE:...] tag to reconstruct, so the image only appeared after reload.
-    // reuseLastUser retries already carry the composed text — do not append twice.
-    let fullMessage = message;
-    if (pendingImageData && !opts.reuseLastUser) {
-      fullMessage = message + '\n[IMAGE:' + pendingImageData + ']';
-    }
-
-    const reuseLastUser = !!opts.reuseLastUser;
-    let pairIndex;
-    let $pendingUserMessage;
-    if (reuseLastUser) {
-      $pendingUserMessage = $('#chat-content .message.user-message').last();
-      pairIndex = liveUserPairIndex($pendingUserMessage);
-    } else {
-      const $ghost = $('#chat-content .message.user-message').last();
-      if (ChatConversationState.isGhostTurn({
-        attrLocalOnly: $ghost.attr('data-local-only'),
-        computedLocalOnly: false
-      })) {
-        removeLocalOnlyTurn($ghost);
-      }
-      pairIndex = ChatConversationState.userPairIndexForDomIndex(
-        historyWindow.getOffset(),
-        document.querySelectorAll('#chat-content .message.user-message').length);
-      appendMessage(fullMessage, 'user-message', pairIndex);
-      $pendingUserMessage = $('#chat-content .message.user-message').last();
-    }
-
-    const requestData = activeSetPayload({
-      message: fullMessage,
-      system_prompt: systemPrompt,
-      model_name: $('#modelSelect').val(),
-      web_search: $('#web-search-toggle').hasClass('btn-primary'),
-      save_thoughts: $('#check-save-thoughts').is(':checked'),
-      send_thoughts: $('#check-send-thoughts').is(':checked'),
-      repeat_system_prompt: $('#check-repeat-system-prompt').is(':checked')
-    });
-
-    const seq = beginChatRequest();
-    // Initiating set plus generation; the tracker sequence alone stays live
-    // across a set switch.
-    const chatBinding = captureChatBinding(seq);
-
-    generationResponse('chat', {
-      method: 'POST',
-      headers: withCsrf({ 'Content-Type': 'application/json' }),
-      signal: chatRequests.signal(),
-      body: JSON.stringify(requestData)
-    })
-      .then(response => {
-        // Guard before every success mutation: a resolved response queued
-        // behind a switch or replacement must not clear the live draft,
-        // attachment, or ghost flag. The next stage drops undefined.
-        if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) return;
-        if (response.status === 401) throw new Error(SESSION_EXPIRED_SEND_MSG);
-        if (!response.ok) {
-          return response.text().then(t => {
-            let errData = null;
-            try { errData = t ? JSON.parse(t) : null; } catch (e) { errData = null; }
-            if (errData && errData.error === 'version_conflict' && isLiveChatRequest(seq) && isLiveConversation(chatBinding)) {
-              // Server rejected our stale version (e.g. the system prompt was
-              // updated, or a turn finalized, elsewhere mid-flight). Adopt the
-              // authoritative version and replay this turn once.
-              if (shouldApplyChatResponse(chatBinding, errData)) noteSetVersionFromResponse(errData);
-              if (ChatConversationState.shouldRetryVersionOnce(opts.versionRetried)) {
-                return sendMessage({
-                  reuseLastUser: true,
-                  message: fullMessage,
-                  versionRetried: true
-                });
-              }
-              throw new Error('Chat state changed elsewhere; please try again.');
-            }
-            throw new Error(apiErrorText(t, 'Network response was not ok'));
-          });
-        }
-        $userInputElement.val('');
-        if (pendingImagePreview) {
-          pendingImagePreview.remove();
-          pendingImagePreview = null;
-        }
-        pendingImageData = null;
-        $('#image-input').val('');
-        if ($pendingUserMessage.length) $pendingUserMessage.removeAttr('data-local-only');
-        return response;
-      })
-      .then(response => {
-        if (!response) return;
-        if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) {
-          try { if (response.body && typeof response.body.cancel === 'function') swallowCancel(response.body.cancel()); } catch (e) {}
-          return;
-        }
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        appendMessage(null, 'ai-message');
-
-        const $targetElement = $('.ai-message:last-child');
-        // Bind this bubble's playback source to the new request sequence
-        // before any text streams or autoplay fires.
-        liveStreamPlaybackSource = bindMessagePlaybackSource($targetElement[0], { original: '', visible: '', boundSeq: seq });
-
-        if (window.APP_DATA.autoplayTTS || window.voiceModeActive) {
-          const playBtn = $targetElement.find('.play-button')[0];
-          // The timer fires a task later; recheck the initiating binding so a
-          // queued timer cannot start playback after a switch or replacement.
-          if (playBtn) setTimeout(() => { if (isLiveChatRequest(seq) && isLiveConversation(chatBinding)) playMessageTts(playBtn); }, 50);
-        }
-
-        // Initial scroll to bottom when AI starts responding
-        scrollToBottom();
-        const $messageTextElement = $targetElement.find('.ai-message-text');
-        const $thinkingContainerWrapper = $targetElement.find('.thinking-container');
-        const $thinkingContentElement = $targetElement.find('.thinking-content');
-        // Chat adapter: strips console detail to the console and flushes the
-        // residual at EOF/interrupt.
-        const streamState = ChatStreamDecoder.createStreamState();
-        let hasWrittenToDOM = false;
-        let fullVisibleText = '';
-        let fullThinkingText = '';
-        let wasSearching = false;
-        let wasRateLimited = false;
-        let visibleDirty = false;
-        let thinkingDirty = false;
-        let originalDirty = false;
-        // One frame writes data-original, publishes to playback, renders, and
-        // pins to the bottom once for every chunk since the last frame.
-        const frame = createFrameRenderer(function () {
-          if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) return;
-          const nearBottom = shouldStickChatToBottom();
-          if (originalDirty) {
-            const aiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
-            $targetElement.attr('data-original', aiOriginal);
-            publishMessagePlaybackText($targetElement, aiOriginal, fullVisibleText);
-          }
-          if (visibleDirty) $messageTextElement.html(renderMarkdown(fullVisibleText));
-          if (thinkingDirty) $thinkingContentElement.text(fullThinkingText);
-          visibleDirty = thinkingDirty = originalDirty = false;
-          if (nearBottom) scrollToBottom();
-        });
-
-        function appendVisible(content) {
-          if (!content) return;
-          if (!isLiveConversation(chatBinding)) return;
-          fullVisibleText += content;
-          visibleDirty = true;
-          frame.request();
-          hasWrittenToDOM = true;
-          if (wasSearching) {
-              const $toggle = $targetElement.find('.toggle-thinking');
-              if ($targetElement.find('.thinking-content').css('display') === 'none') {
-                 $toggle.html('<i class="bi bi-caret-right-fill"></i> Search completed.');
-              }
-          } else if (wasRateLimited) {
-              const $toggle = $targetElement.find('.toggle-thinking');
-              if ($targetElement.find('.thinking-content').css('display') === 'none') {
-                 $toggle.html('<i class="bi bi-caret-right-fill"></i> Show Thinking');
-              }
-          }
-          originalDirty = true;
-        }
-        function appendThinking(content) {
-          if (!content) return;
-          if (!isLiveConversation(chatBinding)) return;
-          fullThinkingText += content;
-          $thinkingContainerWrapper.show();
-          const $toggle = $thinkingContainerWrapper.find('.toggle-thinking');
-          $toggle.show();
-
-          if (!wasSearching && (content.includes('Searching') || content.includes('web search'))) {
-              wasSearching = true;
-              if ($thinkingContentElement.css('display') === 'none') {
-                 $toggle.html('<i class="bi bi-caret-right-fill"></i> Searching the web...');
-              }
-          }
-
-          if (content.toLowerCase().includes('rate limited')) {
-              wasRateLimited = true;
-              if ($thinkingContentElement.css('display') === 'none') {
-                 $toggle.html('<i class="bi bi-caret-right-fill"></i> Rate limited — retrying...');
-              }
-          }
-
-          thinkingDirty = true;
-          frame.request();
-          if (!hasWrittenToDOM) { $messageTextElement.text(''); hasWrittenToDOM = true; }
-          originalDirty = true;
-        }
-        function processChunk(chunk) {
-          ChatStreamDecoder.pushChunk(streamState, chunk, {
-            onVisible: appendVisible,
-            onThinking: appendThinking,
-            stripConsoleDetail: true,
-            onConsoleDetail(detail) { try { console.error(detail); } catch (e) {} }
-          });
-        }
-        function flushStreamRemainder() {
-          ChatStreamDecoder.flushRemainder(streamState, {
-            onVisible: appendVisible,
-            onThinking: appendThinking
-          });
-        }
-        function readStream() {
-          return reader.read().then(({ done, value }) => {
-            if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) {
-              frame.cancel();
-              try { if (typeof reader.cancel === 'function') swallowCancel(reader.cancel()); } catch (e) {}
-              return;
-            }
-            if (done) {
-              flushStreamRemainder();
-              frame.flush();
-              
-              const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
-              $targetElement.attr('data-original', finalAiOriginal);
-
-              try {
-                $targetElement.find('.regenerate-button').prop('disabled', false);
-                const playBtn = $targetElement.find('.play-button').prop('disabled', false);
-                if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
-              } catch (e) {}
-              finishChatRequest(seq);
-              finishMessagePlayback($targetElement);
-              historyWindow.noteChatPersisted(pairIndex);
-              clearLocalOnlyTurn($pendingUserMessage, $targetElement);
-                            if (typeof loadSets === 'function') loadSets(false);
-              return;
-            }
-            const chunk = decoder.decode(value, { stream: true });
-            processChunk(chunk);
-            // Hidden pages get no animation frames; publish per chunk so
-            // background voice playback still receives text.
-            if (typeof document !== 'undefined' && document.hidden) frame.flush();
-            return readStream();
-          }).catch(err => {
-            if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) return;
-            try {
-              $targetElement.find('.regenerate-button').prop('disabled', false);
-              const playBtn = $targetElement.find('.play-button').prop('disabled', false);
-              if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
-            } catch (e) {}
-            try { console.error('Stream read failed:', err); } catch (e) {}
-            const errText = err && err.message ? err.message : String(err);
-            flushStreamRemainder();
-            appendVisible('\n[Error] The response stream was interrupted.');
-            frame.flush();
-            if (activitySync.interrupted()) paintFailedAiTurn($pendingUserMessage, errText);
-            finishChatRequest(seq);
-            finishMessagePlayback($targetElement);
-          });
-        }
-        readStream();
-      })
-      .catch(error => {
-        if (!isLiveChatRequest(seq) || !isLiveConversation(chatBinding)) return;
-        try { console.error('Chat request failed:', error); } catch (e) {}
-        if (error.name === 'AbortError') {
-          const $lastAI = $('.ai-message:last-child');
-          $lastAI.find('.ai-message-text').append(' [Stopped]');
-          try {
-            $lastAI.find('.regenerate-button').prop('disabled', false);
-            const playBtn = $lastAI.find('.play-button').prop('disabled', false);
-            if (!playBtn.is(voiceLifecycle.getCurrentButton())) playBtn.html('<i class="bi bi-play-fill"></i>');
-          } catch (e) {}
-          // Visible-only suffix; the source keeps the last published
-          // original so it is never spoken.
-          finishMessagePlayback($lastAI);
-        } else {
-          const errText = error && error.message ? error.message : String(error);
-          if ($pendingUserMessage.length) {
-            paintFailedAiTurn($pendingUserMessage, errText);
-            if (window.voiceModeActive && !opts.voiceRetried) {
-              sendMessage({
-                reuseLastUser: true,
-                message: fullMessage,
-                voiceRetried: true
-              });
-              return;
-            }
-          } else {
-            appendMessage(errText, 'error-message');
-          }
-        }
-        finishChatRequest(seq);
-      });
+    chatGeneration.sendMessage(opts);
   }
   window.sendMessage = sendMessage;
 
@@ -3794,8 +2533,8 @@ $(document).ready(function() {
       if (!chatPolicyReady() || selectedModelProblem()) return;
       const model = (window.APP_DATA.availableModels || []).find(m => m.provider_name === $('#modelSelect').val());
       if (!$(this).hasClass('btn-primary') && window.APP_DATA.loggedIn
-          && (!model || !privacyEligible(model.search_privacy_level, loadedPrivacy.level))) {
-          $('#model-availability').text('Search is unavailable for this ' + privacyLabel(loadedPrivacy.level) + ' chat.');
+          && (!model || !privacyEligible(model.search_privacy_level, chatPrivacy.loaded().level))) {
+          $('#model-availability').text('Search is unavailable for this ' + privacyLabel(chatPrivacy.loaded().level) + ' chat.');
           return;
       }
       const isActive = $(this).hasClass('btn-primary');

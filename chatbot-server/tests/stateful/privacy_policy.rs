@@ -70,35 +70,6 @@ async fn start_barrier_openai() -> (SocketAddr, mpsc::UnboundedReceiver<oneshot:
     (address,arrived_rx,hits,shutdown_tx,server)
 }
 
-async fn start_xai_search_mock() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let openai_hits=Arc::new(AtomicUsize::new(0));
-    let xai_hits=Arc::new(AtomicUsize::new(0));
-    let openai_counter=openai_hits.clone();
-    let xai_counter=xai_hits.clone();
-    let app=Router::new()
-        .route("/v1/chat/completions",post(move || {
-            let hits=openai_counter.clone();
-            async move {
-                hits.fetch_add(1,Ordering::SeqCst);
-                (StatusCode::OK,[(header::CONTENT_TYPE,"text/event-stream")],
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"Brave approved answer\"}}]}\n\ndata: [DONE]\n\n")
-            }
-        }))
-        .route("/v1/responses",post(move || {
-            let hits=xai_counter.clone();
-            async move {
-                hits.fetch_add(1,Ordering::SeqCst);
-                (StatusCode::OK,[(header::CONTENT_TYPE,"text/event-stream")],
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"native XAI answer\"}\n\ndata: {\"type\":\"response.completed\"}\n\ndata: [DONE]\n\n")
-            }
-        }));
-    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address=listener.local_addr().unwrap();
-    let (shutdown_tx,shutdown_rx)=oneshot::channel();
-    let server=tokio::spawn(async move { let _=axum::serve(listener,app).with_graceful_shutdown(async { let _=shutdown_rx.await; }).await; });
-    (address,openai_hits,xai_hits,shutdown_tx,server)
-}
-
 async fn listed_version(app: &Router, cookie: &str, key: &str, set_id: &str) -> u64 {
     let response=app.clone().oneshot(Request::builder().uri("/get_sets").header(header::COOKIE,cookie).header("X-Enc-Key",key).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(),StatusCode::OK);
@@ -145,24 +116,25 @@ async fn cancelled_content_operation_releases_its_permit() {
 async fn set_privacy_requires_csrf_updates_version_and_rejects_stale_cas() {
     let _guard=common::test_lock();
     env::set_var("SECRET_KEY","integration_test_secret");
-    let workspace=common::TestWorkspace::with_config(r#"
+    let mock=common::MockUpstream::start();
+    let workspace=common::TestWorkspace::with_config(&format!(r#"
 llms:
   - provider_name: default
     type: openai
     model_name: gpt-test
-    base_url: https://api.openai.com/v1
-    api_key: "${OPENAI_API_KEY}"
+    base_url: "{}"
+    api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: non_private
   - provider_name: private-model
     type: openai
     model_name: gpt-private-test
     base_url: https://api.openai.com/v1
-    api_key: "${OPENAI_API_KEY}"
+    api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: private
     search: true
-"#);
+"#,mock.base_url()));
     let password="PrivacyPass!234";
     let mut users=chatbot_core::user_store::UserStore::new().unwrap();
     let hashed=hash(password,DEFAULT_COST).unwrap();
@@ -183,7 +155,7 @@ llms:
     assert_eq!(app_data["voiceCapabilities"]["stt"]["privacy_level"],"non_private");
     assert_eq!(app_data["voiceCapabilities"]["tts"]["privacy_level"],"non_private");
     let serialized=app_data.to_string();
-    assert!(!serialized.contains("api.openai.com") && !serialized.contains("api_key"),"APP_DATA must not expose provider endpoints or credentials");
+    assert!(!serialized.contains("api.openai.com") && !serialized.contains(&mock.base_url()) && !serialized.contains("api_key"),"APP_DATA must not expose provider endpoints or credentials");
     let (cookie_two,csrf_two,key_two)=login(&app,"privacy-owner",password).await;
     let (status,created)=post_json(&app,"/create_set",&cookie,Some(&csrf),&key,json!({"set_name":"policy"})).await;
     assert_eq!(status,StatusCode::OK,"{created}");
@@ -218,9 +190,8 @@ llms:
     let (status,loaded)=post_json(&app,"/load_set",&cookie_two,Some(&csrf_two),&key_two,json!({"set_id":set_id})).await;
     assert_eq!(status,StatusCode::OK,"{loaded}");
     assert_eq!(loaded["privacy_level"],"non_private");
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS",r#"["seed"]"#);
+    mock.set_chunks(&["seed"]);
     let (status,_body)=post_json(&app,"/chat",&cookie_two,Some(&csrf_two),&key_two,json!({"message":"seed","set_id":set_id,"model_name":"default"})).await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status,StatusCode::OK,"seed stream expected");
     let (status,body)=post_json(&app,"/set_privacy",&cookie_two,Some(&csrf_two),&key_two,json!({"set_id":set_id,"expected_version":version+2,"privacy_level":"private"})).await;
     assert_eq!(status,StatusCode::OK,"{body}");
@@ -237,7 +208,6 @@ llms:
 async fn active_upstream_blocks_privacy_update_and_denial_and_drop_release_the_permit() {
     let _guard=common::test_lock();
     env::set_var("SECRET_KEY","privacy_barrier_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let (address,mut arrivals,hits,shutdown,server)=start_barrier_openai().await;
     let config=format!(r#"
 llms:
@@ -312,25 +282,27 @@ async fn private_chat_can_use_private_brave_without_promoting_native_xai_search(
     env::set_var("SECRET_KEY","private_brave_search_secret");
     let previous_xai=env::var("XAI_API_KEY").ok();
     env::set_var("XAI_API_KEY","test-xai-key");
-    let (address,brave_path_hits,native_hits,shutdown,server)=start_xai_search_mock().await;
+    let mock=common::MockUpstream::start();
+    mock.set_chunks(&["Brave approved answer"]);
     let config=format!(r#"
 search_providers:
   brave:
     privacy_level: private
+    base_url: "{brave}"
 llms:
   - provider_name: default
     type: xai
     model_name: grok-private-search
-    base_url: "http://{address}/v1"
+    base_url: "{base}"
     api_key: "${{XAI_API_KEY}}"
     context_size: 4096
     privacy_level: private
     xai_search: false
-"#);
+"#,brave=mock.brave_base_url(),base=mock.base_url());
     let workspace=common::TestWorkspace::with_config(&config);
     env::set_var("BRAVE_API_KEY","test-brave-key");
-    env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY","private search query");
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS","verified private Brave result");
+    mock.set_tool_query(Some("private search query"));
+    mock.set_brave_results(Some("verified private Brave result"));
     let username="private-brave-user";
     let password="BravePassword!42";
     let mut users=chatbot_core::user_store::UserStore::new().unwrap();
@@ -345,8 +317,8 @@ llms:
     assert_eq!(response.status(),StatusCode::OK);
     let body=to_bytes(response.into_body(),512*1024).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("Brave approved answer"),"chat stream: {}",String::from_utf8_lossy(&body));
-    assert_eq!(brave_path_hits.load(Ordering::SeqCst),1,"approved Brave search must complete through the OpenAI-compatible final request");
-    assert_eq!(native_hits.load(Ordering::SeqCst),0,"the Non-private native XAI search route must not receive the private prompt");
+    assert_eq!(mock.request_count(),2,"approved Brave search must complete through the OpenAI-compatible tool and final requests");
+    assert_eq!(mock.xai_requests().len(),0,"the Non-private native XAI search route must not receive the private prompt");
 
     env::remove_var("BRAVE_API_KEY");
     let request=Request::builder().method(Method::POST).uri("/chat")
@@ -359,12 +331,8 @@ llms:
     let denial:Value=serde_json::from_slice(&denial).unwrap();
     assert_eq!(denial["error"],"privacy_restricted");
     assert_eq!(denial["destination"],"native_search");
-    assert_eq!(native_hits.load(Ordering::SeqCst),0,"native XAI must remain untouched when Brave is unavailable");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
+    assert_eq!(mock.xai_requests().len(),0,"native XAI must remain untouched when Brave is unavailable");
     if let Some(value)=previous_xai { env::set_var("XAI_API_KEY",value); } else { env::remove_var("XAI_API_KEY"); }
-    shutdown.send(()).ok();
-    server.await.unwrap();
     drop(workspace);
 }
 
@@ -372,28 +340,29 @@ llms:
 async fn standard_chat_allows_standard_and_private_models_but_not_non_private() {
     let _guard=common::test_lock();
     env::set_var("SECRET_KEY","standard_model_policy_secret");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    let (address,model_hits,_,shutdown,server)=start_xai_search_mock().await;
+    let mock=common::MockUpstream::start();
+    mock.set_chunks(&["Brave approved answer"]);
+    let address=mock.base_url();
     let config=format!(r#"
 llms:
   - provider_name: default
     type: openai
     model_name: gpt-standard
-    base_url: "http://{address}/v1"
+    base_url: "{address}"
     api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: standard
   - provider_name: private-model
     type: openai
     model_name: gpt-private
-    base_url: "http://{address}/v1"
+    base_url: "{address}"
     api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: private
   - provider_name: non-private-model
     type: openai
     model_name: gpt-non-private
-    base_url: "http://{address}/v1"
+    base_url: "{address}"
     api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: non_private
@@ -421,16 +390,14 @@ llms:
         let body=to_bytes(response.into_body(),512*1024).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("Brave approved answer"),"model {model}: {}",String::from_utf8_lossy(&body));
     }
-    assert_eq!(model_hits.load(Ordering::SeqCst),2,"both eligible models must reach upstream");
+    assert_eq!(mock.request_count(),2,"both eligible models must reach upstream");
 
     let (status,denied)=post_json(&app,"/chat",&cookie,Some(&csrf),&key,json!({"message":"must not leave","set_id":set_id,"model_name":"non-private-model"})).await;
     assert_eq!(status,StatusCode::FORBIDDEN,"{denied}");
     assert_eq!(denied["error"],"privacy_restricted");
     assert_eq!(denied["destination"],"model");
-    assert_eq!(model_hits.load(Ordering::SeqCst),2,"denied model must not receive the prompt");
+    assert_eq!(mock.request_count(),2,"denied model must not receive the prompt");
 
-    shutdown.send(()).ok();
-    server.await.unwrap();
     drop(workspace);
 }
 
@@ -479,30 +446,31 @@ async fn standard_chat_can_search_with_standard_brave_but_private_chat_cannot_us
     let _guard=common::test_lock();
     env::set_var("SECRET_KEY","standard_brave_policy_secret");
     env::set_var("BRAVE_API_KEY","test-brave-key");
-    env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY","standard search query");
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS","standard Brave result");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    let (address,model_hits,_,shutdown,server)=start_xai_search_mock().await;
+    let mock=common::MockUpstream::start();
+    mock.set_chunks(&["Brave approved answer"]);
+    mock.set_tool_query(Some("standard search query"));
+    mock.set_brave_results(Some("standard Brave result"));
     let config=format!(r#"
 search_providers:
   brave:
     privacy_level: standard
+    base_url: "{brave}"
 llms:
   - provider_name: default
     type: openai
     model_name: gpt-standard-search
-    base_url: "http://{address}/v1"
+    base_url: "{base}"
     api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: standard
   - provider_name: private-model
     type: openai
     model_name: gpt-private-search
-    base_url: "http://{address}/v1"
+    base_url: "{base}"
     api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
     privacy_level: private
-"#);
+"#,brave=mock.brave_base_url(),base=mock.base_url());
     let workspace=common::TestWorkspace::with_config(&config);
     let username="standard-brave-user";
     let password="StandardPassword!42";
@@ -518,12 +486,12 @@ llms:
     assert_eq!(status,StatusCode::FORBIDDEN,"{denied}");
     assert_eq!(denied["error"],"privacy_restricted");
     assert_eq!(denied["destination"],"model");
-    assert_eq!(model_hits.load(Ordering::SeqCst),0,"private denial must not contact the standard model");
+    assert_eq!(mock.request_count(),0,"private denial must not contact the standard model");
     let (status,denied_search)=post_json(&app,"/chat",&cookie,Some(&csrf),&key,json!({"message":"private cannot use standard Brave","set_id":set_id,"model_name":"private-model","web_search":true})).await;
     assert_eq!(status,StatusCode::FORBIDDEN,"{denied_search}");
     assert_eq!(denied_search["error"],"privacy_restricted");
     assert_eq!(denied_search["destination"],"brave_search");
-    assert_eq!(model_hits.load(Ordering::SeqCst),0,"private denial must not contact upstream search or model");
+    assert_eq!(mock.request_count()+mock.brave_requests().len(),0,"private denial must not contact upstream search or model");
 
     let (status,changed)=post_json(&app,"/set_privacy",&cookie,Some(&csrf),&key,json!({"set_id":set_id,"expected_version":created["version"],"privacy_level":"standard"})).await;
     assert_eq!(status,StatusCode::OK,"{changed}");
@@ -531,12 +499,8 @@ llms:
     assert_eq!(response.status(),StatusCode::OK);
     let body=to_bytes(response.into_body(),512*1024).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("Brave approved answer"),"chat stream: {}",String::from_utf8_lossy(&body));
-    assert_eq!(model_hits.load(Ordering::SeqCst),1,"standard Brave search must complete through the model");
+    assert_eq!(mock.request_count(),2,"standard Brave search must complete through the model (tool and final requests)");
 
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    shutdown.send(()).ok();
-    server.await.unwrap();
     drop(workspace);
 }

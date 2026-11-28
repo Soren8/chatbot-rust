@@ -15,11 +15,6 @@ use chatbot_server::{build_router, resolve_static_root};
 use serde_json::json;
 use tower::ServiceExt;
 
-fn set_chunks(chunks: &[&str]) {
-    let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
-    std::env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", serde_json::to_string(&owned).unwrap());
-}
-
 async fn guest_session(app: &Router) -> (String, String) {
     let response = app.clone().oneshot(Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap()).await.expect("GET /");
     let set_cookie = response.headers().get(header::SET_COOKIE).and_then(|v| v.to_str().ok()).expect("session cookie").to_owned();
@@ -42,24 +37,25 @@ async fn post_chat(app: &Router, cookie: &str, csrf: &str) -> (StatusCode, Strin
 
 async fn search_chat(results: String) -> (StatusCode, String) {
     std::env::set_var("SECRET_KEY", "search_truncation_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     std::env::set_var("BRAVE_API_KEY", "test-brave-key");
-    std::env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "weather today");
-    std::env::set_var("CHATBOT_TEST_BRAVE_RESULTS", results);
-    set_chunks(&["The final answer."]);
+    mock.set_tool_query(Some("weather today"));
+    mock.set_brave_results(Some(&results));
+    mock.set_chunks(&["The final answer."]);
     let app = build_router(resolve_static_root());
     let (cookie, csrf) = guest_session(&app).await;
     let result = post_chat(&app, &cookie, &csrf).await;
-    for key in ["BRAVE_API_KEY", "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "CHATBOT_TEST_BRAVE_RESULTS", "CHATBOT_TEST_OPENAI_CHUNKS"] {
-        std::env::remove_var(key);
-    }
+    std::env::remove_var("BRAVE_API_KEY");
     result
 }
 
 #[tokio::test]
 async fn truncating_multibyte_search_result_does_not_panic() {
     let _guard = common::test_lock();
-    let results = format!("{}{}", "a".repeat(7_999), "é".repeat(10));
+    // The 8 000-byte cut must land inside a two-byte character.
+    let pad = 7_999 - common::BRAVE_RESULT_PREFIX.len();
+    let results = format!("{}{}", "a".repeat(pad), "é".repeat(10));
     let (status, body) = search_chat(results).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("<think>Search complete.</think>"), "search completion marker missing: {body}");

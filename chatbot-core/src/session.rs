@@ -89,7 +89,6 @@ pub struct ChatContext {
     pub encrypted: bool,
     pub model_name: String,
     pub provider: ProviderConfig,
-    pub test_chunks: Option<Vec<String>>,
     pub send_thoughts: bool,
     pub repeat_system_prompt: bool,
     /// Immutable prepare snapshot for authenticated durable commits.
@@ -537,10 +536,7 @@ impl ChatSessionStore {
 /// (per-call account stores plus live verifier secret,
 /// `HistoryService::global`, `ChatSessionStore::global`). Owned handles
 /// ([`ChatService::new`]) use only their explicit stores/accounts and the
-/// session store's default prompt, and never read ambient config or env:
-/// test chunks come from `provider.test_chunks` only. The global handle keeps
-/// the explicit `CHATBOT_TEST_OPENAI_CHUNKS` env plus `provider.test_chunks`
-/// compatibility hook in [`resolve_test_chunks`] with its lazy per-prepare timing untouched.
+/// session store's default prompt, and never read ambient config or env.
 ///
 /// Only the HMAC verifier secret is stored via the account service; no live
 /// data-key is retained.
@@ -726,16 +722,6 @@ impl ChatService {
         self.sessions().default_prompt().to_owned()
     }
 
-    /// Test chunks for the prepare context. Owned handles use only the
-    /// explicit `provider.test_chunks` with no env read; the global handle
-    /// keeps the lazy `CHATBOT_TEST_OPENAI_CHUNKS` plus provider hook.
-    fn test_chunks_for(&self, provider: &ProviderConfig) -> Option<Vec<String>> {
-        if self.owned.is_some() {
-            provider.test_chunks.clone()
-        } else {
-            resolve_test_chunks(provider)
-        }
-    }
 
     fn history_for_prepare(&self) -> Result<&HistoryService, PrepareHistoryError> {
         self.history().map_err(map_history_to_prepare)
@@ -1038,8 +1024,6 @@ impl ChatService {
             .unwrap_or_else(|| provider.provider_name.as_str())
             .to_string();
 
-        let test_chunks = self.test_chunks_for(provider);
-
         let (memory_text, system_prompt, history) = if let Some(ref cap) = prepare_capture {
             (
                 cap.memory.clone(),
@@ -1066,7 +1050,6 @@ impl ChatService {
             encrypted: request.encrypted,
             model_name,
             provider: provider.clone(),
-            test_chunks,
             send_thoughts: request.send_thoughts,
             repeat_system_prompt: request.repeat_system_prompt,
             prepare_capture,
@@ -1558,8 +1541,6 @@ impl ChatService {
             .unwrap_or_else(|| provider.provider_name.as_str())
             .to_string();
 
-        let test_chunks = self.test_chunks_for(provider);
-
         let history = full_history.into_iter().take(insertion_index).collect();
 
         let context = ChatContext {
@@ -1574,7 +1555,6 @@ impl ChatService {
             encrypted: request.encrypted,
             model_name,
             provider: provider.clone(),
-            test_chunks,
             send_thoughts: request.send_thoughts,
             repeat_system_prompt: request.repeat_system_prompt,
             prepare_capture,
@@ -2889,18 +2869,6 @@ fn normalise_set_name(candidate: Option<&str>) -> Result<String, PrepareError> {
         .map_err(|_| validation_failed(PrepareValidationError::InvalidSetName))
 }
 
-fn resolve_test_chunks(provider: &ProviderConfig) -> Option<Vec<String>> {
-    if let Ok(env_value) = std::env::var("CHATBOT_TEST_OPENAI_CHUNKS") {
-        match serde_json::from_str::<Vec<String>>(&env_value) {
-            Ok(chunks) => return Some(chunks),
-            Err(err) => {
-                warn!(?err, "invalid CHATBOT_TEST_OPENAI_CHUNKS payload; ignoring");
-            }
-        }
-    }
-    provider.test_chunks.clone()
-}
-
 fn map_fernet_error(context: &str, err: &FernetError) -> SessionOperationError {
     error!(?err, "{context}");
     SessionOperationError::HistoryUnavailable
@@ -3151,7 +3119,6 @@ mod tests {
             request_timeout: None,
             rate_limit_retries: None,
             rate_limit_max_wait_secs: None,
-            test_chunks: None,
             search: false,
             xai_search: true,
             xai_zdr: false,
@@ -3228,7 +3195,6 @@ mod tests {
             request_timeout: None,
             rate_limit_retries: None,
             rate_limit_max_wait_secs: None,
-            test_chunks: None,
             search: false,
             xai_search: true,
             xai_zdr: false,
@@ -3286,7 +3252,6 @@ mod tests {
             request_timeout: None,
             rate_limit_retries: None,
             rate_limit_max_wait_secs: None,
-            test_chunks: None,
             search: false,
             xai_search: true,
             xai_zdr: false,

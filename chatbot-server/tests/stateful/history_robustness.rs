@@ -201,16 +201,18 @@ async fn load_set_by_name(app: &axum::Router, auth: &AuthCtx, name: &str) -> ser
 }
 
 async fn chat(
+    mock: &common::MockUpstream,
     app: &axum::Router,
     auth: &AuthCtx,
     set_name: &str,
     message: &str,
     system_prompt: Option<&str>,
 ) {
-    chat_with_set_id(app, auth, set_name, None, message, system_prompt).await;
+    chat_with_set_id(mock, app, auth, set_name, None, message, system_prompt).await;
 }
 
 async fn chat_with_set_id(
+    mock: &common::MockUpstream,
     app: &axum::Router,
     auth: &AuthCtx,
     set_name: &str,
@@ -218,7 +220,7 @@ async fn chat_with_set_id(
     message: &str,
     system_prompt: Option<&str>,
 ) {
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["chunk"]"#);
+    mock.set_chunks(&["chunk"]);
     let mut payload = json!({
         "message": message,
         "set_name": set_name,
@@ -246,7 +248,6 @@ async fn chat_with_set_id(
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK, "chat failed");
     let _ = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 }
 
 async fn post_json(
@@ -281,6 +282,7 @@ async fn post_json(
 }
 
 async fn regenerate(
+    mock: &common::MockUpstream,
     app: &axum::Router,
     auth: &AuthCtx,
     set_name: &str,
@@ -288,7 +290,7 @@ async fn regenerate(
     message: &str,
     pair_index: usize,
 ) {
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["regen-chunk"]"#);
+    mock.set_chunks(&["regen-chunk"]);
     let (status, _) = post_json(
         app,
         auth,
@@ -301,7 +303,6 @@ async fn regenerate(
         }),
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "regenerate failed");
 }
 
@@ -513,7 +514,8 @@ async fn multi_set_chat_does_not_clobber_other_set() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "multiset_user", "Mult1set!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "multiset_user", "Mult1set!").await;
@@ -522,7 +524,7 @@ async fn multi_set_chat_does_not_clobber_other_set() {
     create_set(&app, &auth, "beta").await;
 
     // Seed alpha with one chat
-    chat(&app, &auth, "alpha", "alpha-msg-1", None).await;
+    chat(&mock, &app, &auth, "alpha", "alpha-msg-1", None).await;
 
     // Pollute session with beta (simulates other tab load_set)
     let beta_loaded = load_set_by_name(&app, &auth, "beta").await;
@@ -533,7 +535,7 @@ async fn multi_set_chat_does_not_clobber_other_set() {
     );
 
     // Chat still targeting alpha by name — must not use beta's empty history as base
-    chat(&app, &auth, "alpha", "alpha-msg-2", None).await;
+    chat(&mock, &app, &auth, "alpha", "alpha-msg-2", None).await;
 
     let alpha = load_set_by_name(&app, &auth, "alpha").await;
     let alpha_hist = alpha["history"].as_array().unwrap();
@@ -558,13 +560,14 @@ async fn regenerate_prepare_without_finalize_keeps_durable_history() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "regen_abort_user", "Reg3nAbort!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "regen_abort_user", "Reg3nAbort!").await;
 
-    chat(&app, &auth, "default", "keep-me", None).await;
-    chat(&app, &auth, "default", "also-keep", None).await;
+    chat(&mock, &app, &auth, "default", "keep-me", None).await;
+    chat(&mock, &app, &auth, "default", "also-keep", None).await;
 
     let before = load_set_by_name(&app, &auth, "default").await;
     assert_eq!(before["history"].as_array().unwrap().len(), 2);
@@ -572,7 +575,7 @@ async fn regenerate_prepare_without_finalize_keeps_durable_history() {
     // Invalid pair_index must not apply LLM chunks to an existing pair.
     // The user turn is saved as a new pair with an [Error] assistant so it
     // can be regenerated instead of discarded.
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["should-not-persist"]"#);
+    mock.set_chunks(&["should-not-persist"]);
     let res = app
         .clone()
         .oneshot(
@@ -604,7 +607,6 @@ async fn regenerate_prepare_without_finalize_keeps_durable_history() {
                 || err_text.to_lowercase().contains("out of range")),
         "unexpected error body: {err_text}"
     );
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let after = load_set_by_name(&app, &auth, "default").await;
     let hist = after["history"].as_array().unwrap();
@@ -626,16 +628,17 @@ async fn regenerate_pair_index_equal_len_creates_joined_turn() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "voice_amend_user", "V0iceAmend!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "voice_amend_user", "V0iceAmend!").await;
 
-    chat(&app, &auth, "default", "first fragment", None).await;
+    chat(&mock, &app, &auth, "default", "first fragment", None).await;
     let before = load_set_by_name(&app, &auth, "default").await;
     assert_eq!(before["history"].as_array().unwrap().len(), 1);
 
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["joined-reply"]"#);
+    mock.set_chunks(&["joined-reply"]);
     let res = app
         .clone()
         .oneshot(
@@ -669,7 +672,6 @@ async fn regenerate_pair_index_equal_len_creates_joined_turn() {
         !text.to_lowercase().contains("pair_index"),
         "pair_index == len must not be treated as out of range: {text}"
     );
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let after = load_set_by_name(&app, &auth, "default").await;
     let hist = after["history"].as_array().unwrap();
@@ -684,16 +686,17 @@ async fn regenerate_replaces_pair_keeps_later_messages() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "regen_keep_user", "Reg3nKeep!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "regen_keep_user", "Reg3nKeep!").await;
 
-    chat(&app, &auth, "default", "u1", None).await;
-    chat(&app, &auth, "default", "u2", None).await;
-    chat(&app, &auth, "default", "u3", None).await;
+    chat(&mock, &app, &auth, "default", "u1", None).await;
+    chat(&mock, &app, &auth, "default", "u2", None).await;
+    chat(&mock, &app, &auth, "default", "u3", None).await;
 
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["regenerated-mid"]"#);
+    mock.set_chunks(&["regenerated-mid"]);
     let res = app
         .clone()
         .oneshot(
@@ -720,7 +723,6 @@ async fn regenerate_replaces_pair_keeps_later_messages() {
     let body = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
     let text = std::str::from_utf8(&body).unwrap();
     assert!(text.contains("regenerated-mid"));
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let loaded = load_set_by_name(&app, &auth, "default").await;
     let hist = loaded["history"].as_array().unwrap();
@@ -740,7 +742,8 @@ async fn chat_advances_version_stale_followup_mutations_conflict() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "chat_ver_user", "ChatVer1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "chat_ver_user", "ChatVer1!").await;
@@ -749,7 +752,7 @@ async fn chat_advances_version_stale_followup_mutations_conflict() {
     let stale_version = set_version(&initial);
     let set_id = set_id_str(&initial);
 
-    chat(&app, &auth, "default", "after-chat-stale", None).await;
+    chat(&mock, &app, &auth, "default", "after-chat-stale", None).await;
 
     let after = load_set_by_name(&app, &auth, "default").await;
     let fresh_version = set_version(&after);
@@ -825,18 +828,19 @@ async fn regenerate_advances_version_stale_followup_mutations_conflict() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "regen_ver_user", "Reg3nVer!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "regen_ver_user", "Reg3nVer!").await;
 
-    chat(&app, &auth, "default", "hello", None).await;
+    chat(&mock, &app, &auth, "default", "hello", None).await;
     let before = load_set_by_name(&app, &auth, "default").await;
     let stale_version = set_version(&before);
     let set_id = set_id_str(&before);
     let user_msg = before["history"][0][0].as_str().unwrap().to_string();
 
-    regenerate(&app, &auth, "default", &set_id, &user_msg, 0).await;
+    regenerate(&mock, &app, &auth, "default", &set_id, &user_msg, 0).await;
 
     let after = load_set_by_name(&app, &auth, "default").await;
     let fresh_version = set_version(&after);
@@ -926,7 +930,8 @@ async fn version_refresh_via_get_sets_allows_delete_and_reset_after_streams() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "ver_refresh_user", "VerRefr1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "ver_refresh_user", "VerRefr1!").await;
@@ -934,13 +939,13 @@ async fn version_refresh_via_get_sets_allows_delete_and_reset_after_streams() {
     let initial = load_set_by_name(&app, &auth, "default").await;
     let set_id = set_id_str(&initial);
 
-    chat(&app, &auth, "default", "first", None).await;
+    chat(&mock, &app, &auth, "default", "first", None).await;
     let v_after_chat = version_in_get_sets(&get_sets(&app, &auth).await, &set_id)
         .expect("version after chat in get_sets");
 
     let snap = load_set_by_name(&app, &auth, "default").await;
     let user_msg = snap["history"][0][0].as_str().unwrap().to_string();
-    regenerate(&app, &auth, "default", &set_id, &user_msg, 0).await;
+    regenerate(&mock, &app, &auth, "default", &set_id, &user_msg, 0).await;
 
     let v_after_regen = version_in_get_sets(&get_sets(&app, &auth).await, &set_id)
         .expect("version after regenerate in get_sets");
@@ -949,7 +954,7 @@ async fn version_refresh_via_get_sets_allows_delete_and_reset_after_streams() {
         "regenerate should advance beyond post-chat version"
     );
 
-    chat(&app, &auth, "default", "second", None).await;
+    chat(&mock, &app, &auth, "default", "second", None).await;
     let v_ready = version_in_get_sets(&get_sets(&app, &auth).await, &set_id)
         .expect("version after second chat");
     let snap = load_set_by_name(&app, &auth, "default").await;
@@ -1084,7 +1089,8 @@ async fn guest_chat_does_not_touch_redb_user_store() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     let (app, _services) = common::workspace_router(resolve_static_root());
 
     // Guest home for csrf
@@ -1109,7 +1115,7 @@ async fn guest_chat_does_not_touch_redb_user_store() {
     let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).unwrap())
         .expect("csrf");
 
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["guest-chunk"]"#);
+    mock.set_chunks(&["guest-chunk"]);
     let res = app
         .clone()
         .oneshot(
@@ -1132,7 +1138,6 @@ async fn guest_chat_does_not_touch_redb_user_store() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let _ = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     // Guest get_sets unauthorized
     let sets = app
@@ -1161,13 +1166,14 @@ async fn stale_chat_capture_conflict_surfaces_error_chunk() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "stale_cap_user", "StaleCap1!");
     let (app, services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "stale_cap_user", "StaleCap1!").await;
 
     // Seed one message
-    chat(&app, &auth, "default", "first", None).await;
+    chat(&mock, &app, &auth, "default", "first", None).await;
 
     // Concurrently advance version via HistoryService while simulating stale capture commit
     let key = enc_key_obj(&auth);
@@ -1222,12 +1228,13 @@ async fn delete_message_content_mismatch_and_out_of_range() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "delmsg_user", "DelMsg1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "delmsg_user", "DelMsg1!").await;
 
-    chat(&app, &auth, "default", "hello", None).await;
+    chat(&mock, &app, &auth, "default", "hello", None).await;
 
     let mismatch = app
         .clone()
@@ -1312,14 +1319,15 @@ async fn sequential_deletes_from_front_use_returned_version() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "seq_del_user", "SeqDel1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "seq_del_user", "SeqDel1!").await;
 
-    chat(&app, &auth, "default", "first", None).await;
-    chat(&app, &auth, "default", "second", None).await;
-    chat(&app, &auth, "default", "third", None).await;
+    chat(&mock, &app, &auth, "default", "first", None).await;
+    chat(&mock, &app, &auth, "default", "second", None).await;
+    chat(&mock, &app, &auth, "default", "third", None).await;
 
     let initial = load_set_by_name(&app, &auth, "default").await;
     let set_id = set_id_str(&initial);
@@ -1368,14 +1376,15 @@ async fn stale_pair_index_after_delete_is_content_mismatch_not_version_conflict(
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "stale_idx_user", "StaleIdx1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "stale_idx_user", "StaleIdx1!").await;
 
-    chat(&app, &auth, "default", "first", None).await;
-    chat(&app, &auth, "default", "second", None).await;
-    chat(&app, &auth, "default", "third", None).await;
+    chat(&mock, &app, &auth, "default", "first", None).await;
+    chat(&mock, &app, &auth, "default", "second", None).await;
+    chat(&mock, &app, &auth, "default", "third", None).await;
 
     let initial = load_set_by_name(&app, &auth, "default").await;
     let set_id = set_id_str(&initial);
@@ -1449,14 +1458,15 @@ async fn reset_chat_clears_only_named_set() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "reset_iso_user", "ResetIso1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "reset_iso_user", "ResetIso1!").await;
 
     create_set(&app, &auth, "keep").await;
-    chat(&app, &auth, "default", "wipe-me", None).await;
-    chat(&app, &auth, "keep", "preserve-me", None).await;
+    chat(&mock, &app, &auth, "default", "wipe-me", None).await;
+    chat(&mock, &app, &auth, "keep", "preserve-me", None).await;
 
     let res = app
         .clone()
@@ -1489,15 +1499,13 @@ async fn provider_stream_error_does_not_persist_chat() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "stream_err_user", "StreamErr1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "stream_err_user", "StreamErr1!").await;
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        r#"["partial","__STREAM_ERROR__"]"#,
-    );
+    mock.set_chunks(&["partial", "__STREAM_ERROR__"]);
     let res = app
         .clone()
         .oneshot(
@@ -1523,7 +1531,6 @@ async fn provider_stream_error_does_not_persist_chat() {
     let body = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains("partial") || text.contains("Error"));
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let loaded = load_set_by_name(&app, &auth, "default").await;
     assert_eq!(
@@ -1538,15 +1545,13 @@ async fn provider_stream_error_chain_reaches_client() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "stream_chain_user", "StreamChain1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "stream_chain_user", "StreamChain1!").await;
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        r#"["partial","__STREAM_ERROR__"]"#,
-    );
+    mock.set_chunks(&["partial", "__STREAM_ERROR__"]);
     let res = app
         .clone()
         .oneshot(
@@ -1571,22 +1576,25 @@ async fn provider_stream_error_chain_reaches_client() {
     assert_eq!(res.status(), StatusCode::OK);
     let body = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
     let text = String::from_utf8_lossy(&body);
-    // The visible message stays a clean one-liner, not the verbose anyhow chain.
+    // The visible message stays a clean one-liner (the root cause), not the
+    // verbose anyhow chain of the aborted upstream body.
+    let visible = text
+        .lines()
+        .find(|line| line.starts_with("[Error] "))
+        .unwrap_or_else(|| panic!("client must see an error line, got: {text}"));
     assert!(
-        text.contains("[Error] Injected test stream error by backend LLM provider."),
+        visible.ends_with(" by backend LLM provider."),
         "client must see a clean error message, got: {text}"
     );
     // The full chain still reaches the client, but only via the console marker.
     assert!(
-        text.contains("[ConsoleError]")
-            && text.contains("provider stream failed: injected test stream error"),
+        text.contains("[ConsoleError]LLM stream read error: "),
         "full error chain must reach the client console marker, got: {text}"
     );
     assert!(
-        !text.contains("[Error] provider stream failed"),
+        !visible.contains("LLM stream read error"),
         "visible error must stay clean of context-chain detail, got: {text}"
     );
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let loaded = load_set_by_name(&app, &auth, "default").await;
     assert_eq!(
@@ -1601,15 +1609,16 @@ async fn mutating_other_set_does_not_pollute_session_cache() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "cache_iso_user", "CacheIso1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "cache_iso_user", "CacheIso1!").await;
 
     create_set(&app, &auth, "alpha").await;
     create_set(&app, &auth, "beta").await;
-    chat(&app, &auth, "alpha", "alpha-only", None).await;
-    chat(&app, &auth, "beta", "beta-only", None).await;
+    chat(&mock, &app, &auth, "alpha", "alpha-only", None).await;
+    chat(&mock, &app, &auth, "beta", "beta-only", None).await;
 
     // Session cache still mirrors beta (last chat). Mutate alpha history on durable store
     // directly without loading it, which would switch the session mirror to alpha.
@@ -1642,7 +1651,7 @@ async fn mutating_other_set_does_not_pollute_session_cache() {
     assert_eq!(alpha_after["history"].as_array().unwrap().len(), 0);
 
     // Session still mirrors beta content: chat append on beta should keep beta's first message
-    chat(&app, &auth, "beta", "beta-second", None).await;
+    chat(&mock, &app, &auth, "beta", "beta-second", None).await;
     let beta = load_set_by_name(&app, &auth, "beta").await;
     let hist = beta["history"].as_array().unwrap();
     assert_eq!(hist.len(), 2);
@@ -1655,7 +1664,8 @@ async fn chat_and_regenerate_prefer_set_id_over_name() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "setid_chat_user", "SetIdChat1!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "setid_chat_user", "SetIdChat1!").await;
@@ -1665,6 +1675,7 @@ async fn chat_and_regenerate_prefer_set_id_over_name() {
 
     // Intentionally wrong set_name — set_id must win
     chat_with_set_id(
+        &mock,
         &app,
         &auth,
         "default",
@@ -1685,7 +1696,7 @@ async fn chat_and_regenerate_prefer_set_id_over_name() {
         "default must stay empty when chat used set_id of another set"
     );
 
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["regen-by-id"]"#);
+    mock.set_chunks(&["regen-by-id"]);
     let res = app
         .clone()
         .oneshot(
@@ -1711,7 +1722,6 @@ async fn chat_and_regenerate_prefer_set_id_over_name() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let _ = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let after = load_set_by_name(&app, &auth, "by-id-set").await;
     assert_eq!(after["history"].as_array().unwrap().len(), 1);

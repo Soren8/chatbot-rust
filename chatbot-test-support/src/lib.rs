@@ -42,21 +42,12 @@ const BASELINE_ENV: &[&str] = &[
     "RATE_LIMIT_GLOBAL_PER_MINUTE",
 ];
 
-/// Fake-provider hooks read by shipped code; `test_lock` always clears them.
-const CLEARED_ENV: &[&str] = &[
-    "CHATBOT_TEST_OPENAI_CHUNKS",
-    "CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS",
-    "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY",
-    "CHATBOT_TEST_BRAVE_RESULTS",
-];
-
 /// Serialises tests that touch process-global state (cwd, env, config).
 /// A panicking test does not poison the lock for the tests after it.
 ///
 /// Each acquisition restores the env vars tests set to their values before
-/// the first test, clears the fake-provider hooks and resets the global
-/// config and rate limiter, so a test sees the state of a fresh process
-/// rather than an earlier test's leftovers.
+/// the first test and resets the global config and rate limiter, so a test
+/// sees the state of a fresh process rather than an earlier test's leftovers.
 pub fn test_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     static BASELINE: OnceLock<Vec<(&str, Option<OsString>)>> = OnceLock::new();
@@ -72,9 +63,6 @@ pub fn test_lock() -> MutexGuard<'static, ()> {
             Some(value) => env::set_var(name, value),
             None => env::remove_var(name),
         }
-    }
-    for name in CLEARED_ENV {
-        env::remove_var(name);
     }
     config::reset();
     rate_limit::reset();

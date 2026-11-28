@@ -115,7 +115,6 @@ async fn chat(kind: &str, tool_aware: bool) {
     }
     if tool_aware {
         env::set_var("BRAVE_API_KEY", "test-brave-key");
-        env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "fixture results");
     }
 
     let app = build_router(resolve_static_root());
@@ -137,7 +136,6 @@ async fn chat(kind: &str, tool_aware: bool) {
     let text = String::from_utf8(body.to_vec()).expect("chat stream is UTF-8");
     mock.abort();
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
     env::remove_var("XAI_API_KEY");
     assert!(text.contains("café ☕"), "expected intact multibyte delta, got: {text}");
     assert!(!text.contains('\u{FFFD}'), "replacement character in stream: {text}");

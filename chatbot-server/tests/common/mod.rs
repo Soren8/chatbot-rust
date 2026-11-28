@@ -2,6 +2,9 @@
 
 pub use chatbot_test_support::*;
 
+mod mock_upstream;
+pub use mock_upstream::*;
+
 use std::path::PathBuf;
 
 use axum::{
@@ -31,6 +34,12 @@ pub fn workspace_router(static_root: PathBuf) -> (Router, AppServices) {
 pub fn setup_workspace() -> TestWorkspace {
     std::env::set_var("SECRET_KEY", "integration_test_secret");
     TestWorkspace::with_openai_provider()
+}
+
+/// [`setup_workspace`] with the provider and Brave pointed at `mock`.
+pub fn setup_mock_workspace(mock: &MockUpstream) -> TestWorkspace {
+    std::env::set_var("SECRET_KEY", "integration_test_secret");
+    mock.workspace()
 }
 
 /// Creates `username` in the workspace user store; an existing user is kept.

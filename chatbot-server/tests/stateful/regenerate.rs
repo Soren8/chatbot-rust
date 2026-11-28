@@ -35,7 +35,8 @@ async fn regenerate_endpoint_streams_response() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
 
     let static_root = resolve_static_root();
     let (app, _services) = common::workspace_router(static_root);
@@ -68,10 +69,7 @@ async fn regenerate_endpoint_streams_response() {
     let csrf_token = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token in page");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["initial chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["initial chunk"]);
 
     let chat_payload = json!({
         "message": "Hello",
@@ -102,15 +100,7 @@ async fn regenerate_endpoint_streams_response() {
         .await
         .expect("read chat response body");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec![
-            "regen chunk 1".to_string(),
-            "<think>hidden</think>".to_string(),
-            "regen final".to_string(),
-        ])
-        .expect("chunk json"),
-    );
+    mock.set_chunks(&["regen chunk 1", "<think>hidden</think>", "regen final"]);
 
     let regen_payload = json!({
         "message": "Hello",
@@ -189,7 +179,6 @@ async fn regenerate_endpoint_streams_response() {
         error_count
     );
 
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 }
 
 #[tokio::test]
@@ -198,7 +187,8 @@ async fn regenerate_stream_replaces_history_entry_for_logged_in_user() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
 
     const USERNAME: &str = "regen_user";
     const PASSWORD: &str = "R3genSecret!";
@@ -303,10 +293,7 @@ async fn regenerate_stream_replaces_history_entry_for_logged_in_user() {
 
     let enc_key = common::derive_encryption_key_header(USERNAME, PASSWORD);
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["initial chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["initial chunk"]);
 
     let initial_payload = json!({
         "message": "Initial prompt",
@@ -338,10 +325,7 @@ async fn regenerate_stream_replaces_history_entry_for_logged_in_user() {
         .await
         .expect("drain initial chat body");
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["regen chunk".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["regen chunk"]);
 
     let regen_payload = json!({
         "message": "Initial prompt",
@@ -379,7 +363,6 @@ async fn regenerate_stream_replaces_history_entry_for_logged_in_user() {
         "regenerate stream should include stub chunk"
     );
 
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 
     let store = UserStore::new().expect("open user store");
     let key_bytes = store
@@ -415,7 +398,8 @@ async fn regenerate_updates_system_prompt_in_history() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
 
     const USERNAME: &str = "regen_sys_user";
     const PASSWORD: &str = "SysP@ss!";
@@ -475,10 +459,7 @@ async fn regenerate_updates_system_prompt_in_history() {
     let auth_cookie = session_cookie.unwrap_or(initial_cookie);
 
     // Initial Chat
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["init".to_string()]).unwrap(),
-    );
+    mock.set_chunks(&["init"]);
 
     // Actually, other tests extract CSRF from home page. Let's do that to be safe.
     let home_res = app.clone().oneshot(Request::builder().uri("/").header(header::COOKIE, &auth_cookie).body(Body::empty()).unwrap()).await.unwrap();
@@ -515,10 +496,7 @@ async fn regenerate_updates_system_prompt_in_history() {
     let _ = to_bytes(chat_res.into_body(), 1024 * 1024).await.unwrap();
 
     // Regenerate with NEW system prompt
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["regen".to_string()]).unwrap(),
-    );
+    mock.set_chunks(&["regen"]);
 
     let regen_payload = json!({
         "message": "Hi",

@@ -8,17 +8,11 @@
 
 use crate::common;
 
-use std::{
-    env,
-    fs,
-    net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{env, fs};
 
 use axum::{
     body::Body,
     http::{header, Method, Request, Response, StatusCode},
-    routing::post,
     Router,
 };
 use chatbot_server::resolve_static_root;
@@ -27,100 +21,7 @@ use tower::ServiceExt;
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
     env::remove_var("XAI_API_KEY");
-}
-
-fn set_chunks(chunks: &[&str]) {
-    let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&owned).unwrap(),
-    );
-}
-
-fn openai_config(base_url: &str) -> String {
-    // Test-only classification: the local loopback mock retains nothing, so
-    // it is eligible for the default-Private sets these tests create.
-    // Production enforcement is unchanged.
-    format!(
-        r#"
-llms:
-  - provider_name: "default"
-    type: "openai"
-    model_name: "gpt-test"
-    base_url: "{base_url}"
-    api_key: "${{OPENAI_API_KEY}}"
-    context_size: 4096
-    privacy_level: "private"
-"#
-    )
-}
-
-/// Local mock OpenAI-compatible upstream with hit-count-switched behavior and
-/// no production test hooks. Hits before `fail_on_hit` answer `delta_before`,
-/// exactly that hit fails with `failure_status`, and later hits answer
-/// `delta_after`. A failing hit exercises the real post-lease provider-error
-/// path through the router (first-poll stream failure renders the error turn
-/// without persisting and releases the lease); no
-/// `CHATBOT_TEST_OPENAI_CHUNKS` fake is involved.
-async fn spawn_switching_openai_mock(
-    hits: std::sync::Arc<AtomicUsize>,
-    fail_on_hit: usize,
-    delta_before: &str,
-    delta_after: &str,
-    failure_status: StatusCode,
-    failure_body: &str,
-) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let (delta_before, delta_after, failure_body) = (
-        delta_before.to_owned(),
-        delta_after.to_owned(),
-        failure_body.to_owned(),
-    );
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(move || {
-            let hits = hits.clone();
-            let (delta_before, delta_after, failure_body) = (
-                delta_before.clone(),
-                delta_after.clone(),
-                failure_body.clone(),
-            );
-            async move {
-                let n = hits.fetch_add(1, Ordering::SeqCst);
-                let delta = if n < fail_on_hit {
-                    delta_before
-                } else if n == fail_on_hit {
-                    return (
-                        failure_status,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        failure_body,
-                    );
-                } else {
-                    delta_after
-                };
-                let body = format!(
-                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{delta}\"}}}}]}}\n\ndata: [DONE]\n\n"
-                );
-                (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    body,
-                )
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind openai mock");
-    let addr = listener.local_addr().expect("mock addr");
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (addr, handle)
 }
 
 struct AuthCtx {
@@ -295,14 +196,15 @@ async fn chat_preprepare_error_skips_save_and_keeps_lock_when_busy() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_busy_chat", "LeaseBusyChat1!");
 
     let (app, services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_busy_chat", "LeaseBusyChat1!").await;
 
-    set_chunks(&["first answer"]);
+    mock.set_chunks(&["first answer"]);
     let (first_status, _) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -376,14 +278,15 @@ async fn regenerate_preprepare_error_skips_save_and_keeps_lock_when_busy() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "lease_busy_regen", "LeaseBusyRegen1!");
 
     let (app, services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "lease_busy_regen", "LeaseBusyRegen1!").await;
 
-    set_chunks(&["v1 answer"]);
+    mock.set_chunks(&["v1 answer"]);
     let (chat_status, _) = read_body(
         app.clone()
             .oneshot(chat_request(
@@ -457,23 +360,18 @@ async fn chat_upstream_500_renders_error_without_persisting_and_releases_lease()
     common::init_tracing();
     let _guard = common::test_lock();
 
-    // Actual provider error after a successful prepare (no test-chunks fake):
-    // the mock fails the first upstream call with HTTP 500, then answers.
-    let hits = std::sync::Arc::new(AtomicUsize::new(0));
-    let (mock_addr, mock_handle) = spawn_switching_openai_mock(
-        hits.clone(),
-        0,
-        "unused before answer",
-        "recovered answer",
+    // Actual provider error after a successful prepare: the mock fails the
+    // first upstream call with HTTP 500, then answers.
+    let mock = common::MockUpstream::start();
+    mock.push_reply(common::Reply::Raw(
         StatusCode::INTERNAL_SERVER_ERROR,
-        r#"{"error":{"message":"mock upstream failure"}}"#,
-    )
-    .await;
+        r#"{"error":{"message":"mock upstream failure"}}"#.to_owned(),
+    ));
+    mock.set_chunks(&["recovered answer"]);
 
     clear_generation_env();
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let base_url = format!("http://{mock_addr}/v1");
-    let workspace = common::TestWorkspace::with_config(&openai_config(&base_url));
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "lease_setup_chat", "LeaseSetupChat1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -518,7 +416,6 @@ async fn chat_upstream_500_renders_error_without_persisting_and_releases_lease()
     )
     .await;
 
-    mock_handle.abort();
     clear_generation_env();
 
     assert_eq!(
@@ -530,7 +427,7 @@ async fn chat_upstream_500_renders_error_without_persisting_and_releases_lease()
         follow_body.contains("recovered answer"),
         "follow-up must stream after upstream failure, got: {follow_body}"
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.request_count(), 2);
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
         0
@@ -543,22 +440,18 @@ async fn regenerate_upstream_500_preserves_pair_and_releases_lease() {
     let _guard = common::test_lock();
 
     // Hit 0 streams the seed pair, hit 1 fails the regenerate upstream call
-    // with HTTP 500, later hits answer replacements. No test-chunks fake.
-    let hits = std::sync::Arc::new(AtomicUsize::new(0));
-    let (mock_addr, mock_handle) = spawn_switching_openai_mock(
-        hits.clone(),
-        1,
-        "v1 answer",
-        "v2 answer",
+    // with HTTP 500, later hits answer replacements.
+    let mock = common::MockUpstream::start();
+    mock.push_reply(common::Reply::Chunks(vec!["v1 answer".to_owned()]));
+    mock.push_reply(common::Reply::Raw(
         StatusCode::INTERNAL_SERVER_ERROR,
-        r#"{"error":{"message":"mock upstream failure"}}"#,
-    )
-    .await;
+        r#"{"error":{"message":"mock upstream failure"}}"#.to_owned(),
+    ));
+    mock.set_chunks(&["v2 answer"]);
 
     clear_generation_env();
     env::set_var("SECRET_KEY", "generation_lease_secret");
-    let base_url = format!("http://{mock_addr}/v1");
-    let workspace = common::TestWorkspace::with_config(&openai_config(&base_url));
+    let workspace = mock.workspace();
     seed_user(workspace.path(), "lease_setup_regen", "LeaseSetupRegen1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -631,7 +524,6 @@ async fn regenerate_upstream_500_preserves_pair_and_releases_lease() {
     )
     .await;
 
-    mock_handle.abort();
     clear_generation_env();
 
     assert_eq!(
@@ -643,7 +535,7 @@ async fn regenerate_upstream_500_preserves_pair_and_releases_lease() {
         follow_body.contains("v2 answer"),
         "follow-up regenerate must stream after failure, got: {follow_body}"
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(mock.request_count(), 3);
     assert_eq!(
         chatbot_server::test_instrumentation::take_error_count(),
         0

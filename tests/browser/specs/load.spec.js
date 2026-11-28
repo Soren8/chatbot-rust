@@ -8,7 +8,8 @@ const CHAT_PAGE_GLOBALS = [
   'NativeBridge', 'ChatCredentialMetadata', 'ChatCredentialCrypto', 'EncKey', 'NativeAudio', 'ChatVoiceText', 'ChatPlaybackSource', 'ChatStreamDecoder',
   'ChatConversationState', 'ChatSessionClient', 'ChatActivitySync', 'ChatVoiceLifecycle',
   'ChatVoiceEvents', 'ChatRenderer', 'ChatHistoryImages', 'ChatClipboard', 'ChatEncKeyGate', 'ChatTtsPlayback',
-  'ChatVoiceCapture', 'ChatVoiceMode', 'ChatScroll',
+  'ChatVoiceCapture', 'ChatVoiceMode', 'ChatScroll', 'ChatPrivacy', 'ChatConversationMutations',
+  'ChatHistoryView', 'ChatGeneration',
 ];
 
 function staticFailures(diag) {

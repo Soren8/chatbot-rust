@@ -6,10 +6,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -31,11 +28,9 @@ use chatbot_server::{
     policy::RatePolicy, resolve_static_root, services::AppServices,
 };
 use serde_json::{json, Value};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-};
 use tower::ServiceExt;
+
+use crate::common;
 
 const KEY: &str = "provider-timeout-user-key";
 const TIMEOUT_SECS: f64 = 0.5;
@@ -50,71 +45,16 @@ enum Hang {
     MidStream,
 }
 
-fn sse_event(kind: &str, text: &str) -> String {
-    let event = if kind == "xai" {
-        json!({"type": "response.output_text.delta", "delta": text})
-    } else {
-        json!({"choices": [{"delta": {"content": text}}]})
-    };
-    format!("data: {event}\n\n")
-}
-
-async fn read_request(stream: &mut TcpStream) {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let read = stream.read(&mut chunk).await.unwrap_or(0);
-        if read == 0 {
-            return;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if buffer.len() >= end + 4 + length {
-                return;
-            }
-        }
-    }
-}
-
 /// Fake provider: the first request hangs as `hang`, later ones answer
-/// "recovered". Hung sockets stay open until the test ends.
-async fn spawn_upstream(kind: &'static str, hang: Hang) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
-    let task = tokio::spawn(async move {
-        let mut held = Vec::new();
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_request(&mut stream).await;
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                if let Hang::MidStream = hang {
-                    let first = sse_event(kind, "partial");
-                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
-                    let chunk = format!("{:x}\r\n{first}\r\n", first.len());
-                    let _ = stream.write_all(format!("{head}{chunk}").as_bytes()).await;
-                    let _ = stream.flush().await;
-                }
-                held.push(stream);
-                continue;
-            }
-            let body = format!("{}data: [DONE]\n\n", sse_event(kind, "recovered"));
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        }
+/// "recovered". Hung requests stay open until the fixture drops.
+fn spawn_upstream(hang: Hang) -> common::MockUpstream {
+    let upstream = common::MockUpstream::start();
+    upstream.push_reply(match hang {
+        Hang::Silent => common::Reply::Hang,
+        Hang::MidStream => common::Reply::StallAfter(vec!["partial".to_owned()]),
     });
-    (base, hits, task)
+    upstream.set_chunks(&["recovered"]);
+    upstream
 }
 
 struct Fixture {
@@ -125,23 +65,23 @@ struct Fixture {
     set_id: String,
     /// Set version before any turn; a failed turn persists nothing.
     version: u64,
-    hits: Arc<AtomicUsize>,
-    upstream: tokio::task::JoinHandle<()>,
+    upstream: common::MockUpstream,
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.upstream.abort();
+impl Fixture {
+    fn hits(&self) -> usize {
+        self.upstream.request_count() + self.upstream.xai_requests().len()
     }
 }
 
 async fn fixture(kind: &'static str, hang: Hang) -> Fixture {
-    let (base, hits, upstream) = spawn_upstream(kind, hang).await;
+    let upstream = spawn_upstream(hang);
+    let base = upstream.base_url();
     let provider = ProviderConfig {
         privacy_level: PrivacyLevel::Private, provider_name: "default".into(), provider_type: kind.into(),
         tier: None, model_name: "model".into(), context_size: Some(32768), base_url: base,
         api_key: Some("test-key".into()), allowed_providers: Vec::new(), request_timeout: Some(TIMEOUT_SECS),
-        rate_limit_retries: Some(0), rate_limit_max_wait_secs: None, test_chunks: None,
+        rate_limit_retries: Some(0), rate_limit_max_wait_secs: None,
         search: false, xai_search: false, xai_zdr: false,
     };
     let config = ConfigSource::new(true, 3600, "system".into(), "http://127.0.0.1:9".into())
@@ -175,7 +115,6 @@ async fn fixture(kind: &'static str, hang: Hang) -> Fixture {
         csrf: login.csrf_token,
         set_id,
         version,
-        hits,
         upstream,
     }
 }
@@ -224,7 +163,7 @@ async fn hung_turn_errors_then_next_turn_succeeds(kind: &'static str, hang: Hang
     let (status, text, _) = chat(&f, "second question", false).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("recovered") && !text.contains("[Error]"), "the lease must be released: {text}");
-    assert_eq!(f.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(f.hits(), 2);
 }
 
 #[tokio::test]

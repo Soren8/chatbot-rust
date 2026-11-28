@@ -206,7 +206,8 @@ async fn chat_missing_set_saved_as_chat_turn_and_releases_lock() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     write_user(&workspace, "hist_missing_chat", "HistM1ssing!");
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf, enc_key) = login_user(&app, "hist_missing_chat", "HistM1ssing!").await;
@@ -225,10 +226,7 @@ async fn chat_missing_set_saved_as_chat_turn_and_releases_lock() {
     assert_saved_turn(status, &content_type, &text, "invalid set name");
 
     // Prepare failure must release the generation lock for the next request.
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["recovered".to_string()]).expect("chunk json"),
-    );
+    mock.set_chunks(&["recovered"]);
     let (status, _, text) = read_raw(
         post_chat_authed(
             &app,
@@ -240,7 +238,6 @@ async fn chat_missing_set_saved_as_chat_turn_and_releases_lock() {
         .await,
     )
     .await;
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     assert_eq!(status, StatusCode::OK, "lock must be released, got {text}");
     assert!(
         text.contains("recovered") && !text.contains("[Error]"),

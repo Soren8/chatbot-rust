@@ -260,6 +260,112 @@
     return isLiveSetResponse(binding, data, isGenLive, currentSetId);
   }
 
+  // Live-selection view over the single store (window.APP_DATA) and the
+  // selected set option: identity, version sync and request bindings.
+  // deps: getAppData(), ensureAppData(), selectorValue(), selectedOption() ->
+  // { name, text, value }, syncSelectedOptionVersion(version), currentGen(),
+  // isLiveGen(gen), isLiveSeq(seq).
+  function createSetContext(deps) {
+    function syncResult(result) {
+      if (result && result.syncVersion != null) deps.syncSelectedOptionVersion(result.syncVersion);
+    }
+
+    function currentSetId() {
+      var app = deps.getAppData();
+      try {
+        if (app && app.lastSetId != null && app.lastSetId !== '') {
+          return app.lastSetId;
+        }
+        var v = deps.selectorValue();
+        return v || null;
+      } catch (e) {
+        return (app && app.lastSetId) || null;
+      }
+    }
+
+    function currentSetIdentity() {
+      var opt = deps.selectedOption();
+      var app = deps.getAppData();
+      return {
+        setName: opt.name || opt.text || 'default',
+        setId: (app && app.lastSetId) || opt.value,
+        setVersion: app ? app.setVersion : undefined
+      };
+    }
+
+    function activeSetPayload(extra) {
+      return buildActiveSetPayload(currentSetIdentity(), extra);
+    }
+
+    function applySetVersion(version, setId, options) {
+      syncResult(applySetVersionTo(deps.ensureAppData(), version, setId, options));
+    }
+
+    function noteSetVersionFromResponse(data) {
+      if (!data) return;
+      syncResult(noteSetVersionFromResponseTo(deps.ensureAppData(), data));
+    }
+
+    function noteSetVersionFromRead(data) {
+      if (!data) return;
+      syncResult(noteSetVersionFromReadTo(deps.ensureAppData(), data));
+    }
+
+    function captureChatBinding(seq) {
+      return captureConversationBinding(seq, currentSetId(), deps.currentGen());
+    }
+
+    function isLiveConversation(binding) {
+      if (!binding) return false;
+      return isLiveConversationBinding(
+        binding, deps.isLiveSeq(binding.seq), deps.isLiveGen(binding.setGen), currentSetId());
+    }
+
+    function shouldApplyChatResponse(binding, data) {
+      if (!binding) return false;
+      return shouldApplySetResponseForBinding(
+        binding, data, deps.isLiveSeq(binding.seq), deps.isLiveGen(binding.setGen), currentSetId());
+    }
+
+    // Mutations and saves bind to their initiating target and generation.
+    function captureTargetBinding(target, gen) {
+      var setId = target && target.setId != null ? target.setId : currentSetId();
+      var setGen = (gen != null) ? gen : deps.currentGen();
+      return captureSetBinding(setId, setGen);
+    }
+
+    function isLiveTargetBinding(binding) {
+      if (!binding) return false;
+      return isLiveSetBinding(binding, deps.isLiveGen(binding.setGen), currentSetId());
+    }
+
+    function shouldApplyTargetResponse(binding, data) {
+      if (!binding) return false;
+      return shouldApplySetResponseForSetBinding(
+        binding, data, deps.isLiveGen(binding.setGen), currentSetId());
+    }
+
+    function captureVoiceBinding() {
+      return captureSetBinding(currentSetId(), deps.currentGen());
+    }
+
+    return {
+      currentSetId: currentSetId,
+      currentSetIdentity: currentSetIdentity,
+      activeSetPayload: activeSetPayload,
+      applySetVersion: applySetVersion,
+      noteSetVersionFromResponse: noteSetVersionFromResponse,
+      noteSetVersionFromRead: noteSetVersionFromRead,
+      captureChatBinding: captureChatBinding,
+      isLiveConversation: isLiveConversation,
+      shouldApplyChatResponse: shouldApplyChatResponse,
+      captureTargetBinding: captureTargetBinding,
+      isLiveTargetBinding: isLiveTargetBinding,
+      shouldApplyTargetResponse: shouldApplyTargetResponse,
+      captureVoiceBinding: captureVoiceBinding
+    };
+  }
+
   function createChatRequestTracker(createController) {
     var seq = 0;
     var controller = null;
@@ -338,6 +444,7 @@
     canForkTurn: canForkTurn,
     userPairIndexForDomIndex: userPairIndexForDomIndex,
     createHistoryWindow: createHistoryWindow,
+    createSetContext: createSetContext,
     createChatRequestTracker: createChatRequestTracker
   };
 }));

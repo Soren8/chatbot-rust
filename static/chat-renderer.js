@@ -58,6 +58,15 @@
     return 'data:image/' + subtype + ';base64,' + b64;
   }
 
+  // Chat uploads accept raster images only; SVG is rejected by MIME type and
+  // by extension (a mislabeled .svg must not pass).
+  function isSupportedChatImageFile(file) {
+    if (!file) return false;
+    const type = String(file.type || '').toLowerCase();
+    const name = String(file.name || '').toLowerCase();
+    return type.startsWith('image/') && type !== 'image/svg+xml' && !/\.svgz?$/.test(name);
+  }
+
   // Wire format: plain text + optional [IMAGE:data:image/...;base64,...] tag.
   // Keep image payload out of the edit textarea (1MB+ base64 freezes the browser).
   var USER_IMAGE_ANY_RE = /\[IMAGE:([^\]]*)\]/;
@@ -458,6 +467,7 @@
     escapeHTML: escapeHTML,
     decodeHTMLEntities: decodeHTMLEntities,
     sanitizeDataImageSrc: sanitizeDataImageSrc,
+    isSupportedChatImageFile: isSupportedChatImageFile,
     dataImageObjectUrl: dataImageObjectUrl,
     parseUserMessageContent: parseUserMessageContent,
     composeUserMessageContent: composeUserMessageContent,

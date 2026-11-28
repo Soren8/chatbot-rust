@@ -25,6 +25,8 @@ test('privacy change is confirmed, saved and survives a reload', async ({ page, 
   await signUpAndOpenChat(page, 'privacy');
   const select = page.locator('#privacy-select');
   await expect(select).toHaveValue('private');
+  expect(await select.locator('option').evaluateAll((os) => os.map((o) => o.value)))
+    .toEqual(['private', 'standard', 'non_private']);
   await select.selectOption('standard');
   await expect(page.locator('#privacy-status')).toHaveText('Chat privacy saved.');
   await expect(select).toHaveValue('standard');

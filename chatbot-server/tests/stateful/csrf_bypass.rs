@@ -14,25 +14,26 @@ use crate::common;
 async fn chat_endpoint_bypasses_csrf_when_disabled() {
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    
+
     // Config with csrf: false
-    let config = r#"
+    let mock = common::MockUpstream::start();
+    let config = format!(
+        r#"
 csrf: false
 llms:
   - provider_name: "default"
     type: "openai"
     model_name: "gpt-test"
-    base_url: "https://api.openai.com/v1"
-    api_key: "${OPENAI_API_KEY}"
+    base_url: "{}"
+    api_key: "${{OPENAI_API_KEY}}"
     context_size: 4096
-"#;
-    
-    let _workspace = common::TestWorkspace::with_config(config);
-
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec!["Bypassed".to_string()]).expect("chunk json"),
+"#,
+        mock.base_url()
     );
+
+    let _workspace = common::TestWorkspace::with_config(&config);
+
+    mock.set_chunks(&["Bypassed"]);
 
     let static_root = resolve_static_root();
     let app = build_router(static_root);
@@ -69,8 +70,6 @@ llms:
     let body_text = std::str::from_utf8(&body_bytes).expect("chat utf8");
     
     assert!(body_text.contains("Bypassed"));
-
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
 }
 
 #[tokio::test]

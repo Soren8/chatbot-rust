@@ -29,7 +29,6 @@ fn test_provider() -> ProviderConfig {
         request_timeout: None,
         rate_limit_retries: None,
         rate_limit_max_wait_secs: None,
-        test_chunks: None,
         search: false,
         xai_search: true,
         xai_zdr: false,

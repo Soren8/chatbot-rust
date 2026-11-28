@@ -150,6 +150,19 @@ function makeRenderer(overrides) {
     assert.deepEqual(findAll(renderer.buildUserMessageSpan('caption', svg, {}), node => node.tagName === 'img'), []);
   });
 
+  check('chat uploads accept raster images and reject SVG by type or name', () => {
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/svg+xml', name: 'photo.svg' }), false,
+      'SVG is rejected by MIME type');
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/png', name: 'photo.svg' }), false,
+      'SVG is rejected even when its MIME type is mislabeled');
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/png', name: 'photo.SVGZ' }), false);
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'text/plain', name: 'notes.png' }), false,
+      'non-image types are rejected');
+    assert.equal(Renderer.isSupportedChatImageFile(null), false);
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/png', name: 'photo.png' }), true,
+      'ordinary raster uploads remain supported');
+  });
+
   check('user text reaches the tree as text, never markup', () => {
     const { renderer } = makeRenderer({});
     const evil = 'Hello <img src=x onerror=alert(1)>';

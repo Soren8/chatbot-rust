@@ -615,7 +615,6 @@ async fn legacy_search_fallback_rejection_does_not_persist_inline_prompt() {
         request_timeout: Some(1.0),
         rate_limit_retries: Some(0),
         rate_limit_max_wait_secs: Some(0.02),
-        test_chunks: None,
         search: false,
         xai_search: false,
         xai_zdr: false,
@@ -765,7 +764,6 @@ async fn blocked_provider_connection_is_worker_owned_and_deadline_bounded() {
     );
     let mut provider = chatbot_core::config::get_provider_config(None).unwrap();
     provider.base_url = format!("http://{address}/v1");
-    provider.test_chunks = None;
     let deps = GenerationDeps::new(
         HashMap::from([("default".into(), provider)]),
         "default".into(),

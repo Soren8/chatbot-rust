@@ -33,9 +33,6 @@ use chatbot_server::resolve_static_root;
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     env::remove_var("XAI_API_KEY");
 }
 
@@ -49,13 +46,6 @@ fn valid_png_data_url() -> String {
     )
 }
 
-fn set_chunks(chunks: &[&str]) {
-    let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&owned).unwrap(),
-    );
-}
 
 async fn post_chat(app: &Router, cookie: &str, csrf: &str, payload: Value) -> (StatusCode, String) {
     let response = app
@@ -290,11 +280,12 @@ async fn chat_search_tool_streams_search_markers_and_final_answer() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "weather today");
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "Atlanta: 72F, sunny");
-    set_chunks(&["The weather is nice today."]);
+    mock.set_tool_query(Some("weather today"));
+    mock.set_brave_results(Some("Atlanta: 72F, sunny"));
+    mock.set_chunks(&["The weather is nice today."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -339,9 +330,10 @@ async fn regenerate_search_tool_streams_search_markers_and_final_answer() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     clear_generation_env();
-    set_chunks(&["initial chunk"]);
+    mock.set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -360,9 +352,9 @@ async fn regenerate_search_tool_streams_search_markers_and_final_answer() {
     assert_eq!(chat_status, StatusCode::OK);
 
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "weather today");
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "Atlanta: 72F, sunny");
-    set_chunks(&["Regenerated forecast."]);
+    mock.set_tool_query(Some("weather today"));
+    mock.set_brave_results(Some("Atlanta: 72F, sunny"));
+    mock.set_chunks(&["Regenerated forecast."]);
 
     let (status, body) = post_regenerate(
         &app,
@@ -405,11 +397,10 @@ async fn chat_search_direct_streams_without_search_markers() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    set_chunks(&["Direct answer while search is enabled."]);
+    mock.set_chunks(&["Direct answer while search is enabled."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -450,9 +441,10 @@ async fn regenerate_search_direct_streams_without_search_markers() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     clear_generation_env();
-    set_chunks(&["initial chunk"]);
+    mock.set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -471,9 +463,7 @@ async fn regenerate_search_direct_streams_without_search_markers() {
     assert_eq!(chat_status, StatusCode::OK);
 
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    set_chunks(&["Regenerated direct answer."]);
+    mock.set_chunks(&["Regenerated direct answer."]);
 
     let (status, body) = post_regenerate(
         &app,
@@ -512,14 +502,11 @@ async fn chat_search_disabled_ignores_tool_request() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY",
-        "should not be called",
-    );
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    set_chunks(&["Direct answer."]);
+    mock.set_tool_query(Some("should not be called"));
+    mock.set_chunks(&["Direct answer."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -560,9 +547,10 @@ async fn regenerate_search_disabled_ignores_tool_request() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     clear_generation_env();
-    set_chunks(&["initial chunk"]);
+    mock.set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -581,12 +569,8 @@ async fn regenerate_search_disabled_ignores_tool_request() {
     assert_eq!(chat_status, StatusCode::OK);
 
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY",
-        "should not be called",
-    );
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    set_chunks(&["Regenerated without search."]);
+    mock.set_tool_query(Some("should not be called"));
+    mock.set_chunks(&["Regenerated without search."]);
 
     let (status, body) = post_regenerate(
         &app,
@@ -625,11 +609,10 @@ async fn chat_search_without_brave_key_falls_back_to_direct() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    set_chunks(&["Regular answer without search."]);
+    mock.set_chunks(&["Regular answer without search."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -670,9 +653,10 @@ async fn regenerate_search_without_brave_key_falls_back_to_direct() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     clear_generation_env();
-    set_chunks(&["initial chunk"]);
+    mock.set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -691,9 +675,7 @@ async fn regenerate_search_without_brave_key_falls_back_to_direct() {
     assert_eq!(chat_status, StatusCode::OK);
 
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    set_chunks(&["Regenerated without Brave."]);
+    mock.set_chunks(&["Regenerated without Brave."]);
 
     let (status, body) = post_regenerate(
         &app,
@@ -732,14 +714,15 @@ async fn chat_stream_error_renders_clean_error_and_persists_nothing() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "gen_dispatch_err", "GenDispatch1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "gen_dispatch_err", "GenDispatch1!").await;
 
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["partial","__STREAM_ERROR__"]"#);
+    mock.set_chunks(&["partial", "__STREAM_ERROR__"]);
     let res = app
         .clone()
         .oneshot(
@@ -767,7 +750,9 @@ async fn chat_stream_error_renders_clean_error_and_persists_nothing() {
     clear_generation_env();
 
     assert!(
-        text.contains("[Error] Injected test stream error by backend LLM provider."),
+        text.lines().any(|line| line.starts_with("[Error] ")
+            && line.ends_with(" by backend LLM provider.")
+            && !line.contains("LLM stream read error")),
         "client must see a clean error message, got: {text}"
     );
     assert!(
@@ -793,14 +778,15 @@ async fn regenerate_stream_error_preserves_original_pair() {
     let _guard = common::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     clear_generation_env();
     seed_user(workspace.path(), "gen_dispatch_regen_err", "GenRegenErr1!");
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let auth = login_user(&app, "gen_dispatch_regen_err", "GenRegenErr1!").await;
 
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["initial"]"#);
+    mock.set_chunks(&["initial"]);
     let chat_res = app
         .clone()
         .oneshot(
@@ -825,7 +811,7 @@ async fn regenerate_stream_error_preserves_original_pair() {
     assert_eq!(chat_res.status(), StatusCode::OK);
     let _ = to_bytes(chat_res.into_body(), 512 * 1024).await.unwrap();
 
-    env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["partial","__STREAM_ERROR__"]"#);
+    mock.set_chunks(&["partial", "__STREAM_ERROR__"]);
     let regen_res = app
         .clone()
         .oneshot(
@@ -1003,20 +989,21 @@ async fn chat_xai_brave_search_uses_openai_compatible_tool_path() {
     common::init_tracing();
     let _guard = common::test_lock();
 
-    let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
-    let hits = std::sync::Arc::new(AtomicUsize::new(0));
-    let (mock_addr, mock_handle) =
-        spawn_xai_mock(captured.clone(), hits.clone(), "should not be used").await;
+    let mock = common::MockUpstream::start();
 
     clear_generation_env();
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     env::set_var("XAI_API_KEY", "test-key");
-    let base_url = format!("http://{mock_addr}/v1");
-    let _workspace = common::TestWorkspace::with_config(&xai_config(&base_url, false));
+    let config = format!(
+        "search_providers:\n  brave:\n    base_url: \"{}\"\n{}",
+        mock.brave_base_url(),
+        xai_config(&mock.base_url(), false)
+    );
+    let _workspace = common::TestWorkspace::with_config(&config);
     env::set_var("BRAVE_API_KEY", "test-brave-key");
-    env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "weather today");
-    env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "Atlanta: 72F, sunny");
-    set_chunks(&["Brave answer via XAI."]);
+    mock.set_tool_query(Some("weather today"));
+    mock.set_brave_results(Some("Atlanta: 72F, sunny"));
+    mock.set_chunks(&["Brave answer via XAI."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (cookie, csrf) = common::guest_session(&app).await;
@@ -1034,8 +1021,7 @@ async fn chat_xai_brave_search_uses_openai_compatible_tool_path() {
     )
     .await;
 
-    let hit_count = hits.load(Ordering::SeqCst);
-    mock_handle.abort();
+    let hit_count = mock.xai_requests().len();
     clear_generation_env();
     env::remove_var("XAI_API_KEY");
 

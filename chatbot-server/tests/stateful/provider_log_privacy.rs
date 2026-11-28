@@ -2,7 +2,7 @@ use crate::common;
 
 use std::{io::Write, sync::{Arc, Mutex}};
 
-use axum::{body::{to_bytes, Body}, http::{header, Request, StatusCode}, routing::post, Router};
+use axum::{body::{to_bytes, Body}, http::{header, Request, StatusCode}};
 use chatbot_server::{build_router, resolve_static_root};
 use serde_json::json;
 use tower::ServiceExt;
@@ -23,21 +23,24 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
     fn make_writer(&'a self) -> Self::Writer { self.clone() }
 }
 
-async fn upstream(path: &'static str, status: StatusCode, body: String) -> (String, tokio::task::JoinHandle<()>) {
-    let app = Router::new().route(path, post(move || {
-        let body = body.clone();
-        async move { (status, [(header::CONTENT_TYPE, "text/event-stream")], body) }
-    }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}/v1", listener.local_addr().unwrap());
-    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (address, handle)
+/// Mock upstream that answers every model request with `status` and `body`.
+fn upstream(status: StatusCode, body: String) -> common::MockUpstream {
+    let mock = common::MockUpstream::start();
+    mock.set_reply(common::Reply::Raw(status, body));
+    mock
+}
+
+fn provider_config(base: &str, provider: &str) -> String {
+    format!("llms:\n  - provider_name: default\n    type: {provider}\n    model_name: test\n    base_url: '{base}'\n    api_key: '${{OPENAI_API_KEY}}'\n    context_size: 4096\n    rate_limit_retries: 0\n")
 }
 
 async fn chat(base: &str, provider: &str, message: &str, search: bool) -> String {
+    chat_with_config(&provider_config(base, provider), message, search).await
+}
+
+async fn chat_with_config(config: &str, message: &str, search: bool) -> String {
     std::env::set_var("SECRET_KEY", "provider_log_privacy_secret");
-    let config = format!("llms:\n  - provider_name: default\n    type: {provider}\n    model_name: test\n    base_url: '{base}'\n    api_key: '${{OPENAI_API_KEY}}'\n    context_size: 4096\n    rate_limit_retries: 0\n");
-    let _workspace = common::TestWorkspace::with_config(&config);
+    let _workspace = common::TestWorkspace::with_config(config);
     let app = build_router(resolve_static_root());
     let home = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
     let cookie = common::extract_cookie(home.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap());
@@ -66,21 +69,19 @@ async fn upstream_content_never_enters_logs() {
     let delta = "SEC006_PRIVATE_CHUNK_8351";
     let secret = "SEC006_PRIVATE_KEY_6943";
     let error = format!("upstream echoed {prompt} and {secret}");
-    for (kind, path) in [("xai", "/v1/responses"), ("openai", "/v1/chat/completions")] {
+    for kind in ["xai", "openai"] {
         let success = if kind == "xai" {
             format!("data: {}\n\ndata: [DONE]\n\n", json!({"type":"response.output_text.delta","delta":delta}))
         } else {
             format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content":delta}}]}))
         };
-        let (base, task) = upstream(path, StatusCode::OK, success).await;
-        let answer = chat(&base, kind, prompt, false).await;
+        let mock = upstream(StatusCode::OK, success);
+        let answer = chat(&mock.base_url(), kind, prompt, false).await;
         assert!(answer.contains(delta));
-        task.abort();
-        let (base, task) = upstream(path, StatusCode::BAD_REQUEST, error.clone()).await;
-        let answer = chat(&base, kind, prompt, false).await;
+        let mock = upstream(StatusCode::BAD_REQUEST, error.clone());
+        let answer = chat(&mock.base_url(), kind, prompt, false).await;
         assert!(answer.contains("400"), "{answer}");
         assert!(!answer.contains(prompt) && !answer.contains(secret), "upstream echo must not reach client");
-        task.abort();
     }
     let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     for sentinel in [prompt, delta, secret] {
@@ -107,9 +108,8 @@ async fn in_band_sse_error_does_not_echo_private_content() {
         if search {
             std::env::set_var("BRAVE_API_KEY", "fake-brave-key");
         }
-        let (base, task) = upstream("/v1/chat/completions", StatusCode::OK, body.clone()).await;
-        let answer = chat(&base, "openai", prompt, search).await;
-        task.abort();
+        let mock = upstream(StatusCode::OK, body.clone());
+        let answer = chat(&mock.base_url(), "openai", prompt, search).await;
         if search {
             std::env::remove_var("BRAVE_API_KEY");
         }
@@ -138,11 +138,18 @@ async fn search_query_never_enters_logs() {
     tracing::callsite::rebuild_interest_cache();
     let query = "SEC006_PRIVATE_SEARCH_QUERY_1607";
     std::env::set_var("BRAVE_API_KEY", "fake-brave-key");
-    std::env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", query);
-    std::env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "fake results");
-    std::env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", "[\"answer\"]");
-    let result = chat("http://127.0.0.1:1/v1", "openai", "hello", true).await;
-    for key in ["BRAVE_API_KEY", "CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY", "CHATBOT_TEST_BRAVE_RESULTS", "CHATBOT_TEST_OPENAI_CHUNKS"] { std::env::remove_var(key); }
+    let mock = common::MockUpstream::start();
+    mock.set_tool_query(Some(query));
+    mock.set_brave_results(Some("fake results"));
+    mock.set_chunks(&["answer"]);
+    let config = format!(
+        "search_providers:\n  brave:\n    base_url: '{}'\n{}",
+        mock.brave_base_url(),
+        provider_config(&mock.base_url(), "openai")
+    );
+    let result = chat_with_config(&config, "hello", true).await;
+    std::env::remove_var("BRAVE_API_KEY");
+    assert_eq!(mock.brave_requests().len(), 1, "the search must reach the Brave upstream");
     assert!(result.contains(query), "query still shown to requesting client: {result}");
     let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(!output.contains(query), "search query entered tracing logs");

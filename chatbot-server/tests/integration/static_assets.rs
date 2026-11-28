@@ -273,6 +273,10 @@ async fn chat_page_loads_shared_units_before_the_chat_script() {
         "/static/tts-playback.js",
         "/static/voice-mode.js",
         "/static/chat-scroll.js",
+        "/static/chat-privacy.js",
+        "/static/conversation-mutations.js",
+        "/static/history-view.js",
+        "/static/chat-generation.js",
     ] {
         assert!(
             position(&srcs, unit) < chat,

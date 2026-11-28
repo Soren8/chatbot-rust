@@ -22,17 +22,10 @@ async fn memory_and_prompt_endpoints_round_trip() {
     common::init_tracing();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
 
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&vec![
-            "assistant response chunk ".to_string(),
-            "<think>hidden</think>".to_string(),
-            "final".to_string(),
-        ])
-        .expect("chunk json"),
-    );
+    mock.set_chunks(&["assistant response chunk ", "<think>hidden</think>", "final"]);
 
     let username = "memory_user";
     let password = "Sup3rS3cret!";

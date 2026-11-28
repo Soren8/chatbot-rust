@@ -12,6 +12,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod account_privacy_ui;
 mod activity_sync;
 mod browser_glue;
 mod chat_renderer_boundary;
@@ -42,7 +43,6 @@ mod operation_receipts;
 mod phase3_client_characterization;
 mod playback_source_boundary;
 mod provider_timeouts;
-mod sec008_browser_ui;
 mod server_settings_entry;
 mod session_client;
 mod static_assets;
