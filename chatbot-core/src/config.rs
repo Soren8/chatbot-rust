@@ -142,8 +142,6 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub rate_limit_max_wait_secs: Option<f64>,
     #[serde(default)]
-    pub test_chunks: Option<Vec<String>>,
-    #[serde(default)]
     pub search: bool,
     /// When true (default), XAI providers use XAI's own web_search tool via the
     /// Responses API. When false, Brave Search is used instead (requires BRAVE_API_KEY).
@@ -175,6 +173,10 @@ pub struct SearchProviderConfig {
     /// `premium`); omitted means free.
     #[serde(default)]
     pub tier: Option<String>,
+    /// API base URL; omitted means the provider's public API. Only Brave
+    /// reads it (`<base_url>/llm/context`).
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 impl SearchProviderConfig {
@@ -785,7 +787,7 @@ fn voice_api_key(configured: Option<String>, base_url: &str) -> Option<String> {
     env::var("OPENROUTER_API_KEY").ok().filter(|key| !key.trim().is_empty())
 }
 
-const ALLOWED_PROVIDER_TYPES: &[&str] = &["openai", "xai", "stub"];
+const ALLOWED_PROVIDER_TYPES: &[&str] = &["openai", "xai"];
 
 const ALLOWED_PROVIDER_TIERS: &[&str] = &["free", "premium"];
 
@@ -1071,7 +1073,6 @@ pub fn fallback_provider() -> ProviderConfig {
         request_timeout: None,
         rate_limit_retries: None,
         rate_limit_max_wait_secs: None,
-        test_chunks: None,
         search: false,
         xai_search: true,
         xai_zdr: false,
@@ -1217,7 +1218,7 @@ mod tests {
         let mut file = fs::File::create(&path).expect("create config");
         writeln!(
             file,
-            "llms:\n  - provider_name: 'env-model'\n    type: 'stub'\n    model_name: '${{MODEL}}'\n"
+            "llms:\n  - provider_name: 'env-model'\n    type: 'openai'\n    model_name: '${{MODEL}}'\n"
         )
         .expect("write config");
 

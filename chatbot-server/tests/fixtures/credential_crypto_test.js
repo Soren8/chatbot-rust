@@ -195,6 +195,25 @@ async function testSupportsPrfWithExplicitCtor() {
   );
 }
 
+async function testRunsWithOnlyExplicitCapabilities() {
+  // Given a page realm with no ambient crypto, storage, DOM or navigator,
+  // when the unit derives and wraps with explicit env, then it still works.
+  const vm = require('node:vm');
+  const ctx = vm.createContext({ Uint8Array, Array, Object, Error, Promise, String, Math, JSON });
+  vm.runInContext(require('node:fs').readFileSync(modPath, 'utf8'), ctx, { filename: modPath });
+  const Bare = ctx.ChatCredentialCrypto;
+  for (const ambient of ['crypto', 'window', 'document', 'indexedDB', 'navigator', 'TextEncoder', 'atob', 'btoa']) {
+    assert.equal(vm.runInContext('typeof ' + ambient, ctx), 'undefined', ambient + ' must be absent from the realm');
+  }
+  const env = webEnv();
+  const saltB64 = Buffer.from('salt123', 'utf8').toString('base64');
+  const expected = nodeCrypto.pbkdf2Sync('correct horse', Buffer.from('salt123', 'utf8'), 100000, 32, 'sha256').toString('base64');
+  assert.equal(await Bare.deriveKeyFromPassword('correct horse', saltB64, env), expected);
+  const wrapKey = await Bare.generateWrapKey({ subtle: env.subtle });
+  const record = await Bare.wrapDataKey(expected, wrapKey, env);
+  assert.equal(await Bare.unwrapDataKey(record, wrapKey, env), expected);
+}
+
 const cases = [
   ['pbkdf2 constants unchanged', testPbkdf2ConstantsUnchanged],
   ['prf wrap label', testPrfWrapLabel],
@@ -211,6 +230,7 @@ const cases = [
   ['unwrap needs no random capability', testUnwrapNeedsNoRandomCapability],
   ['prf import wraps and unwraps', testPrfImportWrapsAndUnwraps],
   ['supports prf with explicit ctor', testSupportsPrfWithExplicitCtor],
+  ['runs with only explicit capabilities', testRunsWithOnlyExplicitCapabilities],
 ];
 
 (async () => {

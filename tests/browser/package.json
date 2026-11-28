@@ -1,0 +1,12 @@
+{
+  "name": "chatbot-browser-tests",
+  "private": true,
+  "description": "Page-level browser tests: real chatbot-server, real Chromium, mock upstream.",
+  "scripts": {
+    "test": "playwright test",
+    "list": "playwright test --list"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  }
+}

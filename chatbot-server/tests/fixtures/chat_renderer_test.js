@@ -150,6 +150,19 @@ function makeRenderer(overrides) {
     assert.deepEqual(findAll(renderer.buildUserMessageSpan('caption', svg, {}), node => node.tagName === 'img'), []);
   });
 
+  check('chat uploads accept raster images and reject SVG by type or name', () => {
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/svg+xml', name: 'photo.svg' }), false,
+      'SVG is rejected by MIME type');
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/png', name: 'photo.svg' }), false,
+      'SVG is rejected even when its MIME type is mislabeled');
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/png', name: 'photo.SVGZ' }), false);
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'text/plain', name: 'notes.png' }), false,
+      'non-image types are rejected');
+    assert.equal(Renderer.isSupportedChatImageFile(null), false);
+    assert.equal(Renderer.isSupportedChatImageFile({ type: 'image/png', name: 'photo.png' }), true,
+      'ordinary raster uploads remain supported');
+  });
+
   check('user text reaches the tree as text, never markup', () => {
     const { renderer } = makeRenderer({});
     const evil = 'Hello <img src=x onerror=alert(1)>';
@@ -234,6 +247,40 @@ function makeRenderer(overrides) {
     assert.equal(
       renderer.sanitizeLightboxSrc('data:image/png;base64,aGk='),
       'data:image/png;base64,aGk=');
+  });
+
+  check('lightbox sources are rebuilt from validated segments, not passed through', () => {
+    const { renderer } = makeRenderer({});
+    assert.equal(
+      renderer.sanitizeLightboxSrc('https://chat/history_image/abc/1/2/3?size=thumb#x'),
+      '/history_image/abc/1/2/3?size=thumb');
+    assert.equal(renderer.sanitizeLightboxSrc('/history_image/a%22b/1/2/3'), null);
+    assert.equal(renderer.sanitizeLightboxSrc('/history_image/abc/1/2/3/4'), null);
+    assert.equal(renderer.sanitizeLightboxSrc('/history_image/abc/1/2/3?size=thumb&x=1'), null);
+    assert.equal(renderer.sanitizeLightboxSrc('javascript:alert(1)'), null);
+  });
+
+  check('message edit text excludes the image payload and saving reattaches it', () => {
+    const png = 'data:image/png;base64,' + 'A'.repeat(4096);
+    const parsed = Renderer.parseUserMessageContent('Describe this\n[IMAGE:' + png + ']');
+    assert.deepEqual(parsed, { text: 'Describe this', imageSrc: png, deferred: false, hasImage: true });
+    assert.equal(Renderer.composeUserMessageContent('Describe it again', parsed.imageSrc, parsed.hasImage),
+      'Describe it again\n[IMAGE:' + png + ']');
+    assert.equal(Renderer.composeUserMessageContent('', parsed.imageSrc, true), '[IMAGE:' + png + ']');
+  });
+
+  check('stored-image placeholders survive an edit without inlining a source', () => {
+    const lazy = Renderer.parseUserMessageContent('hi [IMAGE:]');
+    assert.deepEqual(lazy, { text: 'hi', imageSrc: null, deferred: true, hasImage: true });
+    assert.equal(Renderer.composeUserMessageContent('edited', null, lazy.hasImage), 'edited\n[IMAGE:]');
+    assert.equal(Renderer.composeUserMessageContent('edited', '/history_image/s/1/0/0', false), 'edited\n[IMAGE:]');
+    const gone = Renderer.parseUserMessageContent('[IMAGE:unavailable] text');
+    assert.equal(gone.deferred, false, 'an unavailable image is not fetched');
+    assert.equal(gone.text, 'text');
+    const hostile = Renderer.parseUserMessageContent('x [IMAGE:javascript:alert(1)]');
+    assert.equal(hostile.imageSrc, null);
+    assert.equal(Renderer.composeUserMessageContent('plain', 'javascript:alert(1)', false), 'plain');
+    assert.deepEqual(Renderer.parseUserMessageContent(null), { text: '', imageSrc: null, deferred: false, hasImage: false });
   });
 
   check('formatAiMessage escapes thinking and visible text via the real decoder', () => {

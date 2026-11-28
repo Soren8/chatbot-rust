@@ -8,10 +8,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const [encKeyPath, metadataPath] = process.argv.slice(2);
-assert(encKeyPath && metadataPath, 'usage: node enc_key_idb_test.js <enc-key.js> <credential-metadata.js>');
+const nodeCrypto = require('node:crypto');
+
+const [encKeyPath, metadataPath, cryptoPath] = process.argv.slice(2);
+assert(encKeyPath && metadataPath && cryptoPath,
+  'usage: node enc_key_idb_test.js <enc-key.js> <credential-metadata.js> <credential-crypto.js>');
 const encKeySrc = fs.readFileSync(encKeyPath, 'utf8');
 const metadataSrc = fs.readFileSync(metadataPath, 'utf8');
+const cryptoSrc = fs.readFileSync(cryptoPath, 'utf8');
 
 // Records written inside the VM come from another realm; compare as JSON.
 function plain(value) {
@@ -109,16 +113,21 @@ function createFakeIndexedDb(initial) {
   return { indexedDB, data, stats };
 }
 
-function load(fake) {
-  const ctx = {
+function load(fake, extra) {
+  const ctx = Object.assign({
     indexedDB: fake.indexedDB,
     console: { debug() {}, error() {} },
     sessionStorage: { removeItem() {} },
     setImmediate,
-  };
+    crypto: nodeCrypto.webcrypto,
+    TextEncoder,
+    atob,
+    btoa,
+  }, extra);
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(metadataSrc, ctx, { filename: 'credential-metadata.js' });
+  vm.runInContext(cryptoSrc, ctx, { filename: 'credential-crypto.js' });
   vm.runInContext(encKeySrc, ctx, { filename: 'enc-key.js' });
   return ctx;
 }
@@ -237,7 +246,63 @@ async function testVersionChangeClosesAndReopens() {
   assert.equal(fake.stats.opens, 2, 'reopened connection is cached again');
 }
 
+async function testStoredLoginKeepsNoKeyMaterial() {
+  // Given a verified login, when its key is recorded, then IndexedDB holds
+  // only slot metadata and page lookups never yield the data key.
+  const fake = createFakeIndexedDb();
+  const ctx = load(fake);
+  await flush();
+  const dataKey = Buffer.from('k'.repeat(32)).toString('base64');
+  await ctx.EncKey.storeFromLogin(dataKey, 'indexeddb', 'alice', true);
+  const record = plain(fake.data.get('acct:alice'));
+  assert.equal(record.mode, 'cookie');
+  assert.equal(record.remembered, true);
+  assert.equal(JSON.stringify(plain(Array.from(fake.data.entries()))).includes(dataKey), false,
+    'the data key must not be persisted in page storage');
+  assert.equal(await ctx.EncKey.getKeyForUsername('alice'), null);
+  assert.equal(await ctx.EncKey.getKeyForRequest(), null);
+  assert.equal(ctx.EncKey.getKeyForRequestSync(), null);
+  assert.equal(await ctx.EncKey.verifyStoredKey(null, 'alice'), true);
+}
+
+async function testUnlockWithPasswordDerivesThroughCryptoUnit() {
+  // Given the server salt, when unlocking with a password, then the derived
+  // key matches an independent PBKDF2 oracle and the slot is recorded.
+  const fake = createFakeIndexedDb();
+  const salt = Buffer.from('server-salt').toString('base64');
+  const requested = [];
+  const ctx = load(fake, {
+    fetch: async (url) => { requested.push(url); return { ok: true, json: async () => ({ salt }) }; },
+  });
+  await flush();
+  const derived = await ctx.EncKey.unlockWithPassword('al ice', 'hunter2');
+  assert.deepEqual(requested, ['/auth/salt/al%20ice']);
+  assert.equal(derived, nodeCrypto.pbkdf2Sync('hunter2', Buffer.from('server-salt'), 100000, 32, 'sha256').toString('base64'));
+  assert.ok(fake.data.has('acct:al ice'));
+}
+
+async function testPurgeAndListFollowRememberChoice() {
+  // Given remembered and non-remembered slots, when purging, then only the
+  // non-remembered account is forgotten and listing shows remembered ones.
+  const now = Date.now();
+  const fake = createFakeIndexedDb([
+    ['acct:alice', { mode: 'cookie', remembered: true, updatedAt: now - 1000 }],
+    ['acct:bob', { mode: 'cookie', remembered: false, updatedAt: now }],
+    ['acct:carol', { mode: 'cookie', remembered: true, updatedAt: now }],
+  ]);
+  const ctx = load(fake);
+  await flush();
+  await ctx.EncKey.purgeNonRememberedSlots();
+  assert.deepEqual(Array.from(fake.data.keys()).sort(), ['acct:alice', 'acct:carol']);
+  assert.deepEqual(plain(await ctx.EncKey.listCachedAccounts()), ['carol', 'alice'], 'most recently used first');
+  await ctx.EncKey.touchSlot('alice');
+  assert.deepEqual(plain(await ctx.EncKey.listCachedAccounts())[0], 'alice', 'touch moves the account to the top');
+}
+
 (async () => {
+  await testStoredLoginKeepsNoKeyMaterial();
+  await testUnlockWithPasswordDerivesThroughCryptoUnit();
+  await testPurgeAndListFollowRememberChoice();
   await testCleanPageLoadOpensOnceWithoutWrites();
   await testCleanSlotsLoadOpensOnceWithoutWrites();
   await testDirtyLoadScrubsSameRecords();

@@ -374,8 +374,9 @@ public class VoiceScreen extends Screen {
 
     private void applyIdentity(HttpURLConnection conn, String turnUrl) {
         String cookie = android.webkit.CookieManager.getInstance().getCookie(turnUrl);
-        if (cookie != null) conn.setRequestProperty("Cookie", cookie);
-        if (!csrfToken.isEmpty()) conn.setRequestProperty("X-CSRF-Token", csrfToken);
+        for (java.util.Map.Entry<String, String> header : CarVoiceCodec.identityHeaders(cookie, csrfToken).entrySet()) {
+            conn.setRequestProperty(header.getKey(), header.getValue());
+        }
     }
 
     private void refreshIdentity(String turnUrl) throws IOException {
@@ -384,9 +385,9 @@ public class VoiceScreen extends Screen {
         conn.setConnectTimeout(15000); conn.setReadTimeout(20000);
         try {
             String html = readAll(conn.getInputStream());
-            java.util.regex.Matcher match = java.util.regex.Pattern.compile("<meta name=\"csrf-token\" content=\"([^\"]+)\"").matcher(html);
-            if (!match.find()) throw new IOException("Session unavailable");
-            csrfToken = match.group(1);
+            String token = CarVoiceCodec.csrfToken(html);
+            if (token == null) throw new IOException("Session unavailable");
+            csrfToken = token;
             java.util.regex.Matcher preference = java.util.regex.Pattern.compile("\"lastSet\"\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\"|null)").matcher(html);
             if (preference.find()) {
                 try { preferredSetName = new org.json.JSONArray("[" + preference.group(1) + "]").optString(0, ""); }
@@ -414,7 +415,7 @@ public class VoiceScreen extends Screen {
     }
 
     private String postSttAttempt(String turnUrl, byte[] pcm, String key) throws IOException {
-        byte[] wav = wrapPcmAsWav(pcm, SAMPLE_RATE, 1);
+        byte[] wav = CarVoiceCodec.wrapPcmAsWav(pcm, SAMPLE_RATE, 1);
         String boundary = "----chatbotauto" + UUID.randomUUID();
         URL url = new URL(turnUrl + "/stt");
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -503,7 +504,7 @@ public class VoiceScreen extends Screen {
         HttpURLConnection conn;
         while (true) {
             String key = UUID.randomUUID().toString();
-            String json = String.format(Locale.US, "{\"message\":%s,\"set_id\":%s,\"expected_version\":%d}", escapeJson(text), escapeJson(activeSetId), activeSetVersion);
+            String json = String.format(Locale.US, "{\"message\":%s,\"set_id\":%s,\"expected_version\":%d}", CarVoiceCodec.escapeJson(text), CarVoiceCodec.escapeJson(activeSetId), activeSetVersion);
             conn = admitJson(turnUrl, "/chat", json, key, true);
             int code = conn.getResponseCode();
             if (code == 409) {
@@ -553,7 +554,7 @@ public class VoiceScreen extends Screen {
 
     private void playTts(String turnUrl, String text) throws IOException {
         String key = UUID.randomUUID().toString();
-        String json = String.format(Locale.US, "{\"text\":%s%s}", escapeJson(text), activeSetId.isEmpty() ? "" : ",\"set_id\":" + escapeJson(activeSetId));
+        String json = String.format(Locale.US, "{\"text\":%s%s}", CarVoiceCodec.escapeJson(text), activeSetId.isEmpty() ? "" : ",\"set_id\":" + CarVoiceCodec.escapeJson(activeSetId));
         HttpURLConnection conn = DurableVoiceProtocol.openTts(key, operation -> {
             HttpURLConnection admission = admitJson(turnUrl, "/tts", json, operation, false);
             try {
@@ -699,30 +700,6 @@ public class VoiceScreen extends Screen {
         out.write(bytes, 0, bytes.length);
     }
 
-    private static byte[] wrapPcmAsWav(byte[] pcm, int sampleRate, int channels) {
-        int byteRate = sampleRate * channels * 2;
-        int dataLen = pcm.length;
-        int totalLen = dataLen + 36;
-        ByteBuffer header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
-        header.put("RIFF".getBytes());
-        header.putInt(totalLen);
-        header.put("WAVE".getBytes());
-        header.put("fmt ".getBytes());
-        header.putInt(16);
-        header.putShort((short) 1); // PCM
-        header.putShort((short) channels);
-        header.putInt(sampleRate);
-        header.putInt(byteRate);
-        header.putShort((short) (channels * 2));
-        header.putShort((short) 16);
-        header.put("data".getBytes());
-        header.putInt(dataLen);
-        byte[] out = new byte[44 + dataLen];
-        System.arraycopy(header.array(), 0, out, 0, 44);
-        System.arraycopy(pcm, 0, out, 44, dataLen);
-        return out;
-    }
-
     private static String readAll(InputStream is) throws IOException {
         if (is == null) return "";
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -730,24 +707,6 @@ public class VoiceScreen extends Screen {
         int n;
         while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
         return bos.toString();
-    }
-
-    private static String escapeJson(String s) {
-        if (s == null) return "\"\"";
-        StringBuilder sb = new StringBuilder();
-        sb.append('"');
-        for (char c : s.toCharArray()) {
-            switch (c) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default: sb.append(c);
-            }
-        }
-        sb.append('"');
-        return sb.toString();
     }
 
     private void exitVoiceMode() {

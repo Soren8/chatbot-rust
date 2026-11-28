@@ -60,4 +60,17 @@ TQ-026 is recorded only. TEST-001 is fixed: the 20 identified multi-workspace se
 
 Final gate: full suite `20261003T210405-6ec64fba7bc9` passed (151 nonzero Rust test-result blocks; 1,171 passed, 0 failed; nested DNS 34 and voice 70 Python tests reported separately). `config::tests::config_example_has_no_unknown_keys` passed. Earlier gates remain recorded: at `d074d9f`, suite `20261002T045842-d3567b3fe1b5` passed (155 test binaries, 1,169 tests, 0 failed); suite `20261002T061504-afeafe0db3d6` passed at `2412b78` (152 test binaries, 1,167 tests, 0 failed). An earlier gate's "1222" count was inflated by a duplicated log segment.
 
+## Later overhaul
+
+The findings above describe the suite as it stood at Phase 6. A later overhaul changed its shape; where the two disagree, this section and [testing.md](../testing.md) are current.
+
+- No test asserts on source text. The source pins that TQ-025 and the rejected leads kept (`client_log_reporting`, `native_audio_wav`, `voice_mode_reliability`, the Android wiring pins) were replaced by executed tests or removed.
+- Android code is tested only by the Android JVM unit suite (Gradle `testPhysicalDebugUnitTest`), which CI runs as its own job. The JUnit shim and Java fixtures that ran inside the cargo suite (TQ-021, TQ-022) are gone. Decision logic moved out of `MainActivity` and the plugins into pure classes that the suite exercises directly. Framework behaviour (notification content, `car/VoiceScreen`, device selection) has no automated test.
+- Web client logic is tested by Node fixtures that `require` the real modules under `static/`; `chat.js` keeps wiring only. Page behaviour is tested by the Playwright suite in `tests/browser/` against the real server and a mock upstream.
+- Rust integration tests are two binaries per crate: `integration` (stateless, parallel, owned services) and `stateful` (process-global state, each test serialized by `test_lock()`, which restores a clean environment and config baseline). Three files that assert first-use initialisation of process-wide stores keep their own binary. This supersedes TEST-001's per-binary isolation and TQ-024's drop guards.
+- Tests get model and search output from `common::MockUpstream` over real HTTP. Production code reads no test-only environment variable, and the `test_chunks` and `stub` provider settings no longer exist.
+- TQ-026: the session sweep test uses a 1.5 s timeout through `HttpSessionStore::with_timeout`.
+- Added coverage: CSRF rejection on every mutating route (`csrf_route_table.rs`; the route list is maintained by hand), provider stalls (`provider_timeouts.rs`), history chunk migration and paging, and the legacy database upgrade including damaged files.
+- Known gaps: `GET /logout` has no CSRF check; TTS and STT upstream timeouts are fixed at 30 s and 60 s and untested at short durations; voice requests have no client-side stall timeout or retry cap; no coverage measurement exists.
+
 Applying Phase 6 requires a host rebuild/restart of the server (history-cache sweep and zeroization, `compose_services`, provider/search/user-store fixes and related comments), Android app (audio-focus abort and keepalive fix), and static assets (`chat.js` audio-focus denial handling).

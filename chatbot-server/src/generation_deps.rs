@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use chatbot_core::config::{app_config, get_provider_config, ProviderConfig};
 
-use crate::brave::{brave_client, brave_client_with_key_and_fake, BraveClient};
+use crate::brave::{brave_client, brave_client_with_key, BraveClient};
 use crate::providers::openai::OpenAiProvider;
 use crate::providers::xai::XaiProvider;
 
@@ -127,8 +127,8 @@ impl GenerationDeps {
         }
     }
 
-    /// Owned builder: explicit fake stream chunks overriding
-    /// `provider.test_chunks` with no env read.
+    /// Owned builder: explicit fake stream chunks replacing the provider
+    /// HTTP stream.
     pub fn with_fake_chunks(self, chunks: Vec<String>) -> Self {
         self.with_fake(|owned| owned.fake_chunks = Some(chunks))
     }
@@ -237,15 +237,16 @@ impl GenerationDeps {
     }
 
     /// Brave client for the gated search branches. The global path reads
-    /// `BRAVE_API_KEY` at this call; the owned path uses only its explicit key
-    /// plus optional fake results with no env read or HTTP.
+    /// `BRAVE_API_KEY` and `search_providers.brave.base_url` at this call; the
+    /// owned path uses only its explicit key plus optional fake results, with
+    /// no env read.
     /// Dispatch calls this only when search is gated on.
     pub fn brave_client(&self) -> Option<BraveClient> {
         match &self.owned {
-            Some(owned) => brave_client_with_key_and_fake(
+            Some(owned) => brave_client_with_key(
                 owned.brave_api_key.as_deref(),
                 owned.fake_brave_results.clone(),
-                true,
+                None,
             ),
             None => brave_client(),
         }
@@ -264,8 +265,8 @@ impl GenerationDeps {
     }
 
     /// Concrete OpenAI provider for `config`. The global path delegates to
-    /// [`OpenAiProvider::new`] at this call; the owned path uses only explicit
-    /// fake inputs with no env reads.
+    /// [`OpenAiProvider::new`] at this call; the owned path adds its explicit
+    /// fake inputs.
     pub fn openai_provider(&self, config: &ProviderConfig) -> Result<OpenAiProvider> {
         match &self.owned {
             Some(owned) => OpenAiProvider::new_owned(

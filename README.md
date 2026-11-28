@@ -16,7 +16,7 @@ Not a single line of code in this repository was written manually. Human work in
 
 ## Repository Layout
 - `chatbot-core/` – core business logic, configuration, history store (redb), permanent `legacy_sets_json` migration, Fernet helpers, and session manager.
-- `chatbot-server/` – Axum HTTP server, route handlers, LLM/TTS providers, middleware, and integration tests (one shared `tests/integration/` binary per crate plus isolated targets; see [AGENTS.md](AGENTS.md#running-tests)).
+- `chatbot-server/` – Axum HTTP server, route handlers, LLM/TTS providers, middleware, and integration tests (shared `tests/integration/` and `tests/stateful/` binaries per crate plus a few isolated targets; see [AGENTS.md](AGENTS.md#running-tests)).
 - `chatbot-test-support/` – shared fixtures and helpers for integration tests.
 - `data/` – gitignored persistence for chats, sessions, and users.
 - `static/` – static assets and Minijinja templates.
@@ -32,11 +32,13 @@ Not a single line of code in this repository was written manually. Human work in
 1. Copy `.config.yml.example` to `.config.yml` and adjust provider settings.
    Voice uses the `tts:` and `stt:` blocks (any OpenAI-compatible audio API, e.g. OpenRouter). Omitted blocks default to the standalone [chatbot-voice](../chatbot-voice) service on `localhost:5100`, started from that repo's compose. The host-networked webserver uses `localhost` for host-based providers, not `host.docker.internal`.
 1. Add API keys to environment variables or copy `.env.example` to `.env` and adjust.
-1. Run the integration and unit tests:
+1. Run the integration and unit tests (Rust workspace, CI job `tests`; Android JVM unit, CI job `android-unit`):
    ```bash
    docker compose up -d --build dns
    docker compose run --rm tests
+   npm ci && npx cap sync android && (cd android && ./gradlew testPhysicalDebugUnitTest)
    ```
+   CI runs these and the served-asset secret scan (`secret-scan`) on every branch push and pull request, and smoke-tests the release image before publishing it; [AGENTS.md](AGENTS.md#running-tests) lists every suite.
 1. Build the runtime image and start services:
    ```bash
    docker compose up --build

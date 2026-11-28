@@ -4,9 +4,7 @@
 //! roots, account roots and verifier secrets share nothing, even for the
 //! same guest/authed session IDs. Owned orchestration (prepare/finalize,
 //! leases, key validation, regenerate capture) uses only those explicit
-//! dependencies; the only remaining ambient read on this path is the
-//! explicit `CHATBOT_TEST_OPENAI_CHUNKS` / `provider.test_chunks`
-//! compatibility hook in `resolve_test_chunks`.
+//! dependencies.
 //!
 //! These tests never touch the process-global stores or config: providers
 //! are explicit, stores are opened from tempdirs, and verifiers use explicit
@@ -45,7 +43,6 @@ fn test_provider() -> ProviderConfig {
         request_timeout: None,
         rate_limit_retries: None,
         rate_limit_max_wait_secs: None,
-        test_chunks: None,
         search: false,
         xai_search: true,
         xai_zdr: false,

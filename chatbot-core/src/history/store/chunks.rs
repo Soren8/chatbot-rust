@@ -1179,3 +1179,152 @@ fn seal_extracted(
     ));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER: &str = "alice";
+
+    fn key() -> EncryptionKey {
+        EncryptionKey::from_header_value("Y2h1bmstd2luZG93LXRlc3Qta2V5LW1hdGVyaWFsLTA=").unwrap()
+    }
+
+    fn pairs(count: usize) -> Vec<(String, String)> {
+        (0..count).map(|i| (format!("user {i}"), format!("assistant {i}"))).collect()
+    }
+
+    /// A whole-blob (format 1) set holding `history`, with its own memory and prompt.
+    fn whole_set(store: &RedbHistoryStore, history: &[(String, String)], key: &EncryptionKey) -> SetId {
+        let set_id = SetId::new();
+        store.create_set(USER, set_id, "Window chat", "be brief", false, key).unwrap();
+        let mut snap = store.load_snapshot(USER, set_id, key).unwrap();
+        snap.memory = "likes tea".into();
+        snap.history = history.to_vec();
+        store.commit_snapshot(USER, snap.version, snap, key).unwrap();
+        assert!(!store.load_meta(USER, set_id).unwrap().blob_format.is_chunked());
+        set_id
+    }
+
+    fn chunked_set(store: &RedbHistoryStore, history: &[(String, String)], key: &EncryptionKey) -> SetId {
+        let set_id = whole_set(store, history, key);
+        assert!(store.migrate_set_to_chunks(USER, set_id, key).unwrap());
+        set_id
+    }
+
+    #[test]
+    fn migration_keeps_pair_order_content_header_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let history = pairs(5);
+        let set_id = whole_set(&store, &history, &key);
+        let before = store.load_snapshot(USER, set_id, &key).unwrap();
+
+        assert!(store.migrate_set_to_chunks(USER, set_id, &key).unwrap());
+        let meta = store.load_meta(USER, set_id).unwrap();
+        assert!(meta.blob_format.is_chunked());
+        assert_eq!(meta.version, before.version, "migration is not a content change");
+        assert_eq!(meta.pair_count, Some(5));
+
+        let after = store.load_logical(USER, set_id, &key).unwrap().into_snapshot();
+        assert_eq!(after.history, history);
+        assert_eq!(after.pair_ids.len(), 5);
+        assert_eq!(after.display_name, "Window chat");
+        assert_eq!(after.memory, "likes tea");
+        assert_eq!(after.system_prompt, "be brief");
+        assert_eq!(after.is_default, before.is_default);
+        assert_eq!(after.privacy_level, before.privacy_level);
+
+        assert!(!store.migrate_set_to_chunks(USER, set_id, &key).unwrap(), "second migration is a no-op");
+        let again = store.load_logical(USER, set_id, &key).unwrap().into_snapshot();
+        assert_eq!(again.history, history);
+        assert_eq!(again.pair_ids, after.pair_ids);
+    }
+
+    #[test]
+    fn migrated_set_accepts_appends_after_the_last_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let set_id = chunked_set(&store, &pairs(2), &key);
+        let snap = store.load_snapshot(USER, set_id, &key).unwrap();
+        let next = crate::history::ops::append_pair(&snap, "user 2", "assistant 2").unwrap();
+        store.commit_snapshot(USER, snap.version, next, &key).unwrap();
+        assert_eq!(store.load_logical(USER, set_id, &key).unwrap().into_snapshot().history, pairs(3));
+    }
+
+    #[test]
+    fn empty_history_migrates_and_pages_to_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let set_id = chunked_set(&store, &[], &key);
+        let page = store.load_page(USER, set_id, &key, Some(10), None, true).unwrap();
+        assert!(page.history.is_empty());
+        assert_eq!((page.history_start, page.history_total, page.has_more), (0, 0, false));
+        assert_eq!(page.memory, "likes tea");
+        assert!(matches!(store.load_pair(USER, set_id, 0, &key), Err(StoreError::InvalidInput)));
+    }
+
+    /// Chunked windows must page exactly like the whole-blob format: same
+    /// pairs, start, total and `has_more` at every boundary.
+    #[test]
+    fn chunked_pages_match_whole_blob_pages_at_window_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let total = 7;
+        let history = pairs(total);
+        let whole = whole_set(&store, &history, &key);
+        let chunked = chunked_set(&store, &history, &key);
+
+        let limits = [None, Some(0), Some(1), Some(3), Some(total - 1), Some(total), Some(total + 1)];
+        let befores = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(total - 1), Some(total), Some(total + 1), Some(usize::MAX)];
+        for limit in limits {
+            for before in befores {
+                for thumbnails in [false, true] {
+                    let expected = store.load_page(USER, whole, &key, limit, before, thumbnails).unwrap();
+                    let page = store.load_page(USER, chunked, &key, limit, before, thumbnails).unwrap();
+                    let case = format!("limit={limit:?} before={before:?}");
+                    assert_eq!(page.history, expected.history, "{case}");
+                    assert_eq!(page.history_start, expected.history_start, "{case}");
+                    assert_eq!(page.history_total, total, "{case}");
+                    assert_eq!(page.has_more, expected.has_more, "{case}");
+                    assert_eq!(page.memory, "likes tea", "{case}");
+                }
+            }
+        }
+
+        let tail = store.load_page(USER, chunked, &key, Some(3), None, true).unwrap();
+        assert_eq!(tail.history, history[4..].to_vec());
+        assert_eq!((tail.history_start, tail.has_more), (4, true));
+        let one_window = store.load_page(USER, chunked, &key, Some(3), Some(3), true).unwrap();
+        assert_eq!(one_window.history, history[..3].to_vec());
+        assert!(!one_window.has_more, "a window ending at the first pair has nothing older");
+        let partial = store.load_page(USER, chunked, &key, Some(3), Some(1), true).unwrap();
+        assert_eq!(partial.history, history[..1].to_vec());
+        assert!(!partial.has_more);
+        let past_start = store.load_page(USER, chunked, &key, Some(3), Some(0), true).unwrap();
+        assert!(past_start.history.is_empty());
+        assert_eq!((past_start.history_start, past_start.has_more), (0, false));
+    }
+
+    #[test]
+    fn single_pair_reads_hit_every_index_and_reject_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let history = pairs(4);
+        let set_id = chunked_set(&store, &history, &key);
+        for (index, pair) in history.iter().enumerate() {
+            assert_eq!(&store.load_pair(USER, set_id, index, &key).unwrap().1, pair);
+        }
+        for index in [history.len(), history.len() + 1, usize::MAX] {
+            assert!(
+                matches!(store.load_pair(USER, set_id, index, &key), Err(StoreError::InvalidInput)),
+                "index {index}"
+            );
+        }
+    }
+}

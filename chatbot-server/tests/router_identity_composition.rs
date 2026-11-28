@@ -6,20 +6,13 @@
 
 use std::{
     env,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use chatbot_core::session_identity::HttpSessionStore;
 use chatbot_server::identity::RequestIdentity;
 
 mod common;
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn setup_with_timeout(session_timeout: u64) -> common::TestWorkspace {
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -31,7 +24,7 @@ fn setup_with_timeout(session_timeout: u64) -> common::TestWorkspace {
 #[tokio::test]
 async fn owned_purge_leaves_global_http_uninitialized() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
 
     {
         let _workspace = setup_with_timeout(3600);

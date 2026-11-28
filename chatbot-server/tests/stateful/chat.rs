@@ -1,0 +1,358 @@
+use std::{
+    env,
+    fs::File,
+    io::Write,
+};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, Response, StatusCode},
+};
+use bcrypt::{hash, DEFAULT_COST};
+use chatbot_core::{
+    enc_key::EncryptionKey,
+    user_store::UserStore,
+};
+use chatbot_server::resolve_static_root;
+use serde_json::json;
+use tower::ServiceExt;
+
+use crate::common;
+
+fn update_session_cookie<B>(cookie_slot: &mut Option<String>, response: &Response<B>) {
+    if let Some(raw) = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+    {
+        *cookie_slot = Some(common::extract_cookie(raw));
+    }
+}
+
+#[tokio::test]
+async fn chat_endpoint_returns_stubbed_stream() {
+    let _guard = common::test_lock();
+    // Capture this thread's logs so we can assert no internal server errors
+    // are logged during the test.
+    let (log_capture, _log_guard) = common::capture_logs();
+
+    env::set_var("SECRET_KEY", "integration_test_secret");
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
+    mock.set_chunks(&["Hello from test ", "<think>plan</think>", "final chunk"]);
+
+    let static_root = resolve_static_root();
+    let (app, _services) = common::workspace_router(static_root);
+
+    let home_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("GET / response");
+
+    assert_eq!(home_response.status(), StatusCode::OK);
+
+    let set_cookie = home_response
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("session cookie present")
+        .to_owned();
+
+    let body_bytes = to_bytes(home_response.into_body(), 256 * 1024)
+        .await
+        .expect("read home body");
+    let body_text = std::str::from_utf8(&body_bytes).expect("home utf8");
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(body_text)
+        .expect("csrf token in page");
+
+    let payload = json!({
+        "message": "Hello",
+        "system_prompt": "Test system",
+        "set_name": "default",
+        "model_name": "default",
+    });
+
+    let chat_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/chat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-CSRF-Token", csrf_token)
+                .header(header::COOKIE, common::extract_cookie(&set_cookie))
+                .body(Body::from(
+                    serde_json::to_vec(&payload).expect("payload bytes"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /chat response");
+
+    assert_eq!(chat_response.status(), StatusCode::OK);
+    let content_type = chat_response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("text/plain"),
+        "expected text/plain content-type, got {content_type}"
+    );
+    assert!(chat_response
+        .headers()
+        .get(header::TRANSFER_ENCODING)
+        .is_none());
+
+    let body_bytes = to_bytes(chat_response.into_body(), 512 * 1024)
+        .await
+        .expect("read chat body");
+    let body_text = std::str::from_utf8(&body_bytes).expect("chat utf8");
+
+    // Fail fast if the response indicates a bridge/server error so the
+    // integration test surfaces real backend failures instead of silently
+    // passing on a stubbed happy-path. Check a broad set of error
+    // indicators (tracebacks, exception names, HTTP 500 markers, and
+    // bridge-specific error chunks).
+    let error_indicators = [
+        "Error: bridge error",
+        "Failed to load resource",
+        "500 (Internal Server Error)",
+        "Internal Server Error",
+        "[Error]",
+        "bridge error",
+        "Traceback (most recent call last):",
+        "Traceback",
+        "PyErr",
+        "NameError",
+        "TypeError",
+        "ValueError",
+        "RuntimeError",
+        "Exception:",
+    ];
+
+    for indicator in error_indicators {
+        assert!(
+            !body_text.contains(indicator),
+            "chat returned error indicator '{}': {}",
+            indicator,
+            body_text
+        );
+    }
+
+    // Also ensure no internal server errors were recorded in the log buffer
+    // we installed earlier. This catches cases where the server responded
+    // with HTTP 500 to an XHR/fetch (seen only in browser console) and
+    // where the response body itself doesn't include the error text.
+    let logs = log_capture.contents();
+    let log_error_indicators = [
+        "Internal Server Error",
+        "ERROR",
+        "bridge error",
+        "Traceback",
+    ];
+    for ind in &log_error_indicators {
+        assert!(
+            !logs.contains(ind),
+            "server logs contained error indicator '{}': {}",
+            ind,
+            logs
+        );
+    }
+
+    // Also check the test instrumentation counter for any recorded 500s.
+    // The server increments this counter whenever a 500 is built so tests
+    // can detect server-side errors that may not surface in the response
+    // body directly.
+    let error_count = chatbot_server::test_instrumentation::take_error_count();
+    assert_eq!(
+        error_count, 0,
+        "server emitted {} HTTP 5xx responses",
+        error_count
+    );
+
+    // Validate expected streamed chunks are present
+    assert!(body_text.contains("Hello from test "));
+    assert!(body_text.contains("<think>plan</think>"));
+    assert!(body_text.contains("final chunk"));
+}
+
+#[tokio::test]
+async fn chat_stream_persists_history_for_logged_in_user() {
+    common::init_tracing();
+    let _guard = common::test_lock();
+
+    env::set_var("SECRET_KEY", "integration_test_secret");
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
+
+    const USERNAME: &str = "persisted_user";
+    const PASSWORD: &str = "S3cur3Pass!";
+
+    let hashed = hash(PASSWORD, DEFAULT_COST).expect("hash password");
+    let users_json = workspace.path().join("users.json");
+    let payload = json!({
+        USERNAME: {
+            "password": hashed,
+            "tier": "free"
+        }
+    });
+    let mut file = File::create(&users_json).expect("create users.json");
+    file.write_all(serde_json::to_string_pretty(&payload).unwrap().as_bytes())
+        .expect("write users.json");
+
+    let static_root = resolve_static_root();
+    let (app, services) = common::workspace_router(static_root);
+
+    let mut session_cookie: Option<String> = None;
+
+    let login_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("GET /login response");
+
+    assert_eq!(login_get.status(), StatusCode::OK);
+    update_session_cookie(&mut session_cookie, &login_get);
+    let login_body = to_bytes(login_get.into_body(), 64 * 1024)
+        .await
+        .expect("read login body");
+    let login_html = std::str::from_utf8(&login_body).expect("login utf8");
+    let login_csrf = common::extract_csrf_token(login_html).expect("login csrf token");
+
+    let login_cookie = session_cookie
+        .clone()
+        .expect("session cookie after GET /login");
+
+    let form_body = format!(
+        "username={}&password={}&csrf_token={}",
+        urlencoding::encode(USERNAME),
+        urlencoding::encode(PASSWORD),
+        urlencoding::encode(&login_csrf),
+    );
+
+    let login_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &login_cookie)
+                .body(Body::from(form_body))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /login response");
+
+    let login_status = login_post.status();
+    assert!(
+        login_status == StatusCode::SEE_OTHER || login_status == StatusCode::FOUND,
+        "expected redirect after login, got {login_status}"
+    );
+    update_session_cookie(&mut session_cookie, &login_post);
+    let _ = to_bytes(login_post.into_body(), 32 * 1024)
+        .await
+        .expect("drain login POST body");
+
+    let cookie_for_home = session_cookie.clone().unwrap_or(login_cookie);
+
+    let home_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::COOKIE, &cookie_for_home)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("GET / response");
+
+    assert_eq!(home_response.status(), StatusCode::OK);
+    update_session_cookie(&mut session_cookie, &home_response);
+    let home_cookie = session_cookie.clone().unwrap_or(cookie_for_home);
+
+    let home_body = to_bytes(home_response.into_body(), 256 * 1024)
+        .await
+        .expect("read home body");
+    let home_text = std::str::from_utf8(&home_body).expect("home utf8");
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_text)
+        .expect("csrf token in page");
+
+    mock.set_chunks(&["streamed chunk"]);
+
+    let payload = json!({
+        "message": "Hello from rust",
+        "system_prompt": "Custom prompt",
+        "set_name": "default",
+        "model_name": "default",
+    });
+
+    let enc_key = common::derive_encryption_key_header(USERNAME, PASSWORD);
+
+    let chat_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/chat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-CSRF-Token", &csrf_token)
+                .header("X-Enc-Key", &enc_key)
+                .header(header::COOKIE, &home_cookie)
+                .body(Body::from(
+                    serde_json::to_vec(&payload).expect("payload bytes"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /chat response");
+
+    assert_eq!(chat_response.status(), StatusCode::OK);
+    let _ = to_bytes(chat_response.into_body(), 512 * 1024)
+        .await
+        .expect("drain chat body");
+
+    let store = UserStore::new().expect("open user store");
+    let key_bytes = store
+        .derive_encryption_key(USERNAME, PASSWORD)
+        .expect("derive encryption key");
+    let key = EncryptionKey::from_header_value(std::str::from_utf8(&key_bytes).unwrap())
+        .expect("enc key");
+
+    let history = services.chat().history().expect("history service");
+    let snap = history
+        .find_by_display_name(USERNAME, "default", &key)
+        .expect("find default")
+        .expect("default set exists");
+
+    assert_eq!(
+        snap.history.len(),
+        1,
+        "first chat persists single history entry"
+    );
+    assert_eq!(snap.history[0].0, "Hello from rust");
+    assert!(
+        snap.history[0].1.contains("streamed chunk"),
+        "assistant response should include streamed chunk"
+    );
+    assert_eq!(
+        snap.system_prompt, "Custom prompt",
+        "system prompt update should be stored on disk"
+    );
+}

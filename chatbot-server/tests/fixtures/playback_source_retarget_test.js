@@ -1,14 +1,8 @@
 'use strict';
-// Regression: retargeting a finished (historical) source to a replacement
-// sequence must atomically restart it — bound sequence, cleared text,
-// unfinished — with a single notify, on the REAL owned desktop + native
-// queues with the real voice-text splitter, conversation tracker, and
-// voice-lifecycle owner. Leaf I/O (clip fetch, token POST, bridge) is
-// stubbed; no queue/parse/projection code is copied.
-//
-// The previous two-step retarget left finished=true (a fresh autoplay queue
-// on the empty source completed before chunks arrived) and notified with
-// the stale text first (a fresh queue enqueued the old answer).
+// Retargeting a finished (historical) source to a replacement sequence
+// restarts it atomically, so a fresh autoplay queue on the REAL desktop and
+// native queues neither completes before chunks arrive nor speaks the old
+// answer. Leaf I/O (clip fetch, token POST, bridge) is stubbed.
 const assert = require('node:assert/strict');
 
 const ttsPlaybackPath = process.argv[2];

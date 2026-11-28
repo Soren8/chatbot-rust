@@ -40,7 +40,7 @@ Password login derives a key in web crypto/native plugin or on the server, valid
 
 The runtime Rust image embeds templates and browser assets. The separately built FastAPI GPU process owns model globals and raw-YAML settings. Native APKs pull web content but use separately specified origin resources for Auto/telemetry; Compose, Helm and native build configuration therefore participate in module boundaries.
 
-Cargo owns core/server tests; server integration tests also run JS/Android source policies and Node/Java behavioral entry points. Shared support owns temporary cwd/env roots. HTTP voice stubs use local listeners and their own worker runtime. Android Gradle owns JUnit/instrumentation tests; the Rust `TtsDownloadQueueTest.java` wrapper is a separate executable path, not the full Gradle/device suite. Off-device Opus comparison uses another executor. Keep these verification scopes distinct.
+Cargo owns core/server tests; server integration tests also run web-asset source policies and Node behavioral entry points. Shared support owns temporary cwd/env roots. HTTP voice stubs use local listeners and their own worker runtime. Android Gradle owns JUnit/instrumentation tests, including Android source pins and javac-compiled harnesses under `android/app/src/test` (`testctl --suite android-unit`); they are not the device suite. Off-device Opus comparison uses another executor. Keep these verification scopes distinct.
 
 ## Boundaries worth retaining
 

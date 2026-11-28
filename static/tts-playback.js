@@ -1097,12 +1097,73 @@
     pump();
   }
 
+  // Desktop playback owner: one clip pipeline plus the active queue handle.
+  // Queues and clips register their disposers with the voice lifecycle, so a
+  // direct lifecycle stop also clears them. stop/stopAll dispose the active
+  // queue and settle the session's clip before the lifecycle bumps the session.
+  function createDesktopPlaybackController(deps) {
+    var voiceLifecycle = deps.voiceLifecycle;
+    var activeQueue = null;
+
+    function withSessionDeps(base) {
+      var merged = {};
+      Object.keys(base).forEach(function (key) { merged[key] = base[key]; });
+      merged.setTimeout = deps.setTimeout;
+      merged.clearTimeout = deps.clearTimeout;
+      merged.registerClipCanceller = function (entry) { voiceLifecycle.registerDesktopClipCanceller(entry); };
+      merged.unregisterClipCanceller = function (entry) { voiceLifecycle.unregisterDesktopClipCanceller(entry); };
+      return merged;
+    }
+
+    var clip = createDesktopClipPipeline(withSessionDeps(deps.clip));
+
+    function complete(button) {
+      activeQueue = null;
+      voiceLifecycle.completeDesktopPlayback(button);
+    }
+
+    function queueDeps(base) {
+      var merged = withSessionDeps(base);
+      merged.onComplete = complete;
+      return merged;
+    }
+
+    function cancelActive() {
+      var sessionId = voiceLifecycle.currentDesktopSession();
+      var handle = activeQueue;
+      activeQueue = null;
+      if (handle) handle.cancel();
+      clip.cancelSession(sessionId);
+    }
+
+    return {
+      clip: clip,
+      stop: function () {
+        cancelActive();
+        voiceLifecycle.stopDesktopPlayback();
+      },
+      stopAll: function (opts) {
+        cancelActive();
+        voiceLifecycle.stopAllPlayback(opts);
+      },
+      playFixedSentenceList: function (base, sessionId, button, sentences) {
+        activeQueue = playFixedSentenceList(queueDeps(base), sessionId, button, sentences) || null;
+        return activeQueue;
+      },
+      playMessageBodyTts: function (base, sessionId, button) {
+        activeQueue = playMessageBodyTts(queueDeps(base), sessionId, button) || null;
+        return activeQueue;
+      }
+    };
+  }
+
   return {
     MAX_TTS_SENTENCE_RETRIES: MAX_TTS_SENTENCE_RETRIES,
     MAX_NATIVE_TTS_LOOKAHEAD: MAX_NATIVE_TTS_LOOKAHEAD,
     MAX_TTS_CLIP_ATTEMPTS: MAX_TTS_CLIP_ATTEMPTS,
     TTS_CLIP_RETRY_BACKOFF_MS: TTS_CLIP_RETRY_BACKOFF_MS,
     createDesktopClipPipeline: createDesktopClipPipeline,
+    createDesktopPlaybackController: createDesktopPlaybackController,
     playFixedSentenceList: playFixedSentenceList,
     playMessageBodyTts: playMessageBodyTts,
     playNativeVoiceModeTts: playNativeVoiceModeTts

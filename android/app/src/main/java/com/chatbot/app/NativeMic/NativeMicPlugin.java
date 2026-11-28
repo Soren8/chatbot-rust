@@ -42,7 +42,6 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
-import java.util.concurrent.atomic.AtomicLong;
 
 @CapacitorPlugin(
     name = "NativeMic",
@@ -64,15 +63,12 @@ public class NativeMicPlugin extends Plugin {
     private static final int CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO;
     private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
 
-    private volatile AudioRecord audioRecord = null;
-    private volatile boolean isRecording = false;
-    private Thread recordingThread = null;
+    /** Recorder, worker and generation; drops PCM queued before notification Stop or a restart. */
+    private final MicCaptureOwner capture = new MicCaptureOwner();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private AudioManager audioManager = null;
     private AudioFocusCompat.Focus audioFocusRequest = null;
     private boolean hasAudioFocus = false;
-    /** Drops PCM callbacks queued before notification Stop or a recorder restart. */
-    private final AtomicLong recordingGeneration = new AtomicLong(0);
     private final VoiceAudioRoute.Backend voiceAudioBackend = new AudioManagerBackend();
     private final VoiceSessionKeepAwake.Backend keepAwakeBackend = new ActivityKeepAwakeBackend();
     private final VoiceModeForegroundSession.Backend foregroundBackend = new ForegroundServiceBackend();
@@ -161,14 +157,14 @@ public class NativeMicPlugin extends Plugin {
     @PluginMethod
     public void isRecording(PluginCall call) {
         JSObject result = new JSObject();
-        result.put("recording", isRecording);
+        result.put("recording", capture.isRecording());
         call.resolve(result);
     }
 
     @PluginMethod
     public void start(PluginCall call) {
-        Log.d(TAG, "start called, isRecording=" + isRecording);
-        FileLogger.log(TAG, "start called, isRecording=" + isRecording);
+        Log.d(TAG, "start called, isRecording=" + capture.isRecording());
+        FileLogger.log(TAG, "start called, isRecording=" + capture.isRecording());
         if (!hasMicPermission()) {
             FileLogger.log(TAG, "start: prompting RECORD_AUDIO");
             requestPermissionForAlias(MIC_ALIAS, call, "startAfterPermission");
@@ -177,12 +173,34 @@ public class NativeMicPlugin extends Plugin {
         startRecording(call);
     }
 
+    /** Platform recorder behind {@link MicCaptureOwner}; release also drops its audio effects. */
+    private final class RecorderHandle implements MicCaptureOwner.Recorder {
+        final AudioRecord record;
+
+        RecorderHandle(AudioRecord record) {
+            this.record = record;
+        }
+
+        @Override
+        public boolean isInitialized() {
+            return record.getState() == AudioRecord.STATE_INITIALIZED;
+        }
+
+        @Override
+        public void stop() {
+            record.stop();
+        }
+
+        @Override
+        public void release() {
+            releaseAudioEffects();
+            record.release();
+        }
+    }
+
     private void startRecording(PluginCall call) {
-        if (isRecording) {
-            // Capacitor reload leaves the plugin recording after JS is gone.
-            // Take ownership of a fresh session instead of rejecting.
-            FileLogger.log(TAG, "start: already recording, restarting capture");
-            stopRecording();
+        if (capture.stopIfRecording()) {
+            FileLogger.log(TAG, "start: already recording, restarted capture");
         }
 
         if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.RECORD_AUDIO)
@@ -215,13 +233,14 @@ public class NativeMicPlugin extends Plugin {
                     .build())
                 .setBufferSizeInBytes(bufferSize * 4)
                 .build();
-            audioRecord = recording;
+            final RecorderHandle handle = new RecorderHandle(recording);
+            capture.adopt(handle);
 
-            if (recording.getState() != AudioRecord.STATE_INITIALIZED) {
+            if (!handle.isInitialized()) {
                 ClientLogReporter.report("VOICE-ERROR", "voice: AudioRecord failed to initialize");
                 call.reject("AudioRecord failed to initialize");
                 recording.release();
-                audioRecord = null;
+                capture.clearRecorder();
                 return;
             }
 
@@ -234,18 +253,17 @@ public class NativeMicPlugin extends Plugin {
                     + " routeActive=" + sessionCoordinator.isRouteActive());
             enableAudioEffects(recording.getAudioSessionId());
 
-            long generation = recordingGeneration.incrementAndGet();
+            long generation = capture.nextGeneration();
             recording.startRecording();
-            isRecording = true;
 
             final int readSamples = NativeMicCapture.readSamples(bufferSize);
             final SileroVadStream captureVadStream = vadStream;
-            recordingThread = new Thread(() -> {
+            Thread recordingThread = new Thread(() -> {
                 try {
                     int readError = NativeMicCapture.run(
                             (buffer, offset, length) -> recording.read(buffer, offset, length),
                             readSamples,
-                            () -> isRecording && audioRecord == recording,
+                            () -> capture.owns(handle),
                             pcm -> {
                                 SileroVadStream.Evidence evidence;
                                 try {
@@ -278,6 +296,7 @@ public class NativeMicPlugin extends Plugin {
                     }
                 }
             });
+            capture.markRecording(recordingThread::join);
             recordingThread.start();
             // The capture thread now owns the session and closes it after leaving its read loop.
             vadStream = null;
@@ -389,12 +408,7 @@ public class NativeMicPlugin extends Plugin {
                 change -> {
                     Log.i(TAG, "Audio focus change: " + change);
                     FileLogger.log(TAG, "AudioFocusChangeListener: " + change);
-                    if (change == AudioManager.AUDIOFOCUS_LOSS
-                            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                        hasAudioFocus = false;
-                    } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
-                        hasAudioFocus = true;
-                    }
+                    hasAudioFocus = MicFocusPolicy.focusHeldAfter(change, hasAudioFocus);
                     if (!sessionCoordinator.isTtsSessionActive()) {
                         onAudioModeOrFocusChanged();
                     }
@@ -509,24 +523,48 @@ public class NativeMicPlugin extends Plugin {
                 return false;
             }
             try {
-                for (AudioDeviceInfo device : audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-                    if (VoiceAudioRoute.isBluetoothOutputType(device.getType())) {
+                return BluetoothAudioPresence.detect(new BluetoothAudioPresence.Devices<AudioDeviceInfo>() {
+                    @Override
+                    public Iterable<AudioDeviceInfo> outputs() {
+                        return java.util.Arrays.asList(audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS));
+                    }
+
+                    @Override
+                    public int type(AudioDeviceInfo device) {
+                        return device.getType();
+                    }
+
+                    @Override
+                    public AudioDeviceInfo communicationDevice() {
+                        return supportsCommunicationDevice() ? audioManager.getCommunicationDevice() : null;
+                    }
+
+                    @Override
+                    public boolean scoOn() {
+                        return audioManager.isBluetoothScoOn();
+                    }
+
+                    @Override
+                    public boolean a2dpOn() {
+                        return audioManager.isBluetoothA2dpOn();
+                    }
+                }, new BluetoothAudioPresence.Found<AudioDeviceInfo>() {
+                    @Override
+                    public void output(AudioDeviceInfo device) {
                         FileLogger.log(TAG, "bluetooth output type=" + device.getType()
                                 + " id=" + device.getId());
-                        return true;
                     }
-                }
-                if (supportsCommunicationDevice()) {
-                    AudioDeviceInfo comm = audioManager.getCommunicationDevice();
-                    if (comm != null && VoiceAudioRoute.isBluetoothOutputType(comm.getType())) {
-                        FileLogger.log(TAG, "bluetooth communication device type=" + comm.getType());
-                        return true;
+
+                    @Override
+                    public void communicationDevice(AudioDeviceInfo device) {
+                        FileLogger.log(TAG, "bluetooth communication device type=" + device.getType());
                     }
-                }
-                if (audioManager.isBluetoothScoOn() || audioManager.isBluetoothA2dpOn()) {
-                    FileLogger.log(TAG, "bluetooth sco/a2dp flag on");
-                    return true;
-                }
+
+                    @Override
+                    public void flag() {
+                        FileLogger.log(TAG, "bluetooth sco/a2dp flag on");
+                    }
+                });
             } catch (Exception e) {
                 FileLogger.log(TAG, "hasBluetoothAudio check failed: " + e.getMessage(), e);
             }
@@ -574,7 +612,7 @@ public class NativeMicPlugin extends Plugin {
 
     private void onAudioModeOrFocusChanged() {
         boolean inCall = audioManager != null
-                && audioManager.getMode() == AudioManager.MODE_IN_CALL;
+                && MicFocusPolicy.inPhoneCall(audioManager.getMode());
         if (inCall) {
             pauseForPhoneCall();
             return;
@@ -584,23 +622,17 @@ public class NativeMicPlugin extends Plugin {
     }
 
     void reclaimAudioFocus() {
-        if (sessionCoordinator.isPausedForPhoneCall() || !sessionCoordinator.isRouteActive()) {
-            return;
-        }
-        if (hasAudioFocus) {
-            return;
-        }
-        if (sessionCoordinator.isTtsSessionActive()) {
+        if (!MicFocusPolicy.shouldReclaimFocus(sessionCoordinator.isPausedForPhoneCall(),
+                sessionCoordinator.isRouteActive(), hasAudioFocus,
+                sessionCoordinator.isTtsSessionActive())) {
             return;
         }
         requestAudioFocus();
     }
 
     private void pauseForPhoneCall() {
-        if (sessionCoordinator.isPausedForPhoneCall()) {
-            return;
-        }
-        if (!sessionCoordinator.isRouteActive() && !isRecording) {
+        if (!MicFocusPolicy.shouldPauseForCall(sessionCoordinator.isPausedForPhoneCall(),
+                sessionCoordinator.isRouteActive(), capture.isRecording())) {
             return;
         }
         FileLogger.log(TAG, "pauseForPhoneCall");
@@ -773,38 +805,7 @@ public class NativeMicPlugin extends Plugin {
     }
 
     private void stopRecording() {
-        recordingGeneration.incrementAndGet();
-        isRecording = false;
-        AudioRecord recording = audioRecord;
-        if (recording != null) {
-            try {
-                if (recording.getState() == AudioRecord.STATE_INITIALIZED) {
-                    // Interrupt a blocking read before waiting for the worker.
-                    recording.stop();
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        Thread worker = recordingThread;
-        if (worker != null) {
-            try {
-                worker.join(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            if (recordingThread == worker) {
-                recordingThread = null;
-            }
-        }
-        if (recording != null && audioRecord == recording) {
-            try {
-                releaseAudioEffects();
-                recording.release();
-            } catch (Exception e) {
-                // ignore
-            }
-            audioRecord = null;
-        }
+        capture.stop();
     }
 
     private void releaseAudioEffects() {
@@ -823,10 +824,9 @@ public class NativeMicPlugin extends Plugin {
     /** A failed read leaves the recorder unusable: release it rather than hold a deaf mic. */
     private void onCaptureReadError(int readError, long generation) {
         mainHandler.post(() -> {
-            if (generation == recordingGeneration.get()) {
+            if (capture.stopIfCurrent(generation)) {
                 FileLogger.log(TAG, "AudioRecord.read failed error=" + readError);
                 ClientLogReporter.report("VOICE-ERROR", "voice: mic read failed error=" + readError);
-                stopRecording();
             }
         });
     }
@@ -834,7 +834,7 @@ public class NativeMicPlugin extends Plugin {
     private void notifyAudioData(byte[] pcmData, long generation,
             SileroVadStream.Evidence evidence) {
         mainHandler.post(() -> {
-            if (!isRecording || generation != recordingGeneration.get()) {
+            if (!capture.accepts(generation)) {
                 return;
             }
             JSObject ret = new JSObject();
@@ -852,7 +852,7 @@ public class NativeMicPlugin extends Plugin {
 
     private void onVadInferenceError(long generation) {
         mainHandler.post(() -> {
-            if (!isRecording || generation != recordingGeneration.get()) {
+            if (!capture.accepts(generation)) {
                 return;
             }
             JSObject error = new JSObject();
@@ -905,7 +905,7 @@ public class NativeMicPlugin extends Plugin {
 
         @Override
         public boolean isCapturing() {
-            return isRecording;
+            return capture.isRecording();
         }
     }
 

@@ -312,20 +312,32 @@ async function checkNative(name, raws, expected, holdFirst) {
       ['Hello world.', 'Hello world. Still going.'],
       ['Hello world.', 'Still going.'], false],
   ];
+  const queue = process.argv[7];
+  const check = { desktop: checkDesktop, native: checkNative }[queue];
+  assert(check, 'usage: ... <desktop|native>');
   const failures = [];
   for (const [name, raws, expected, holdFirst] of cases) {
-    for (const check of [checkDesktop, checkNative]) {
-      try {
-        await check(name, raws, expected, holdFirst);
-      } catch (error) {
-        failures.push(name + ' [' + check.name + ']: ' + (error && error.message ? error.message : String(error)));
-      }
+    try {
+      await check(name, raws, expected, holdFirst);
+    } catch (error) {
+      failures.push(name + ': ' + (error && error.message ? error.message : String(error)));
+    }
+  }
+  if (queue === 'desktop') {
+    // A re-split that merges new words into an already-spoken sentence
+    // speaks the merged sentence rather than dropping the new words.
+    try {
+      await checkDesktop('overlapping re-split keeps new words',
+        ['Hi there. Ne', 'Hi there.Next part here.'],
+        ['Hi there.', 'Hi there.Next part here.'], false);
+    } catch (error) {
+      failures.push('overlapping re-split: ' + (error && error.message ? error.message : String(error)));
     }
   }
   if (failures.length) {
-    console.error('tts sentence boundaries FAILED:\n' + failures.join('\n'));
+    console.error('tts sentence boundaries (' + queue + ') FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
     return;
   }
-  console.error('tts sentence boundaries: all scenarios speak once, in order, on both real queues');
+  console.log('tts sentence boundaries: every case speaks once, in order, on the ' + queue + ' queue');
 })().catch(error => { console.error(error); process.exitCode = 1; });

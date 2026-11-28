@@ -12,7 +12,7 @@
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use axum::{
@@ -31,23 +31,11 @@ use chatbot_server::{
     build_router_with_services, identity::RequestIdentity, resolve_static_root,
     services::AppServices,
 };
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn disable_rate_limits() {
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "0");
@@ -58,19 +46,9 @@ fn disable_rate_limits() {
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
-    env::remove_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY");
-    env::remove_var("CHATBOT_TEST_BRAVE_RESULTS");
-    env::remove_var("CHATBOT_TEST_OPENAI_CHUNK_DELAY_MS");
     env::remove_var("XAI_API_KEY");
 }
 
-fn set_chunks(chunks: &[&str]) {
-    let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
-    env::set_var(
-        "CHATBOT_TEST_OPENAI_CHUNKS",
-        serde_json::to_string(&owned).expect("chunk json"),
-    );
-}
 
 fn session_pair(response: &axum::http::Response<Body>) -> String {
     response
@@ -81,13 +59,6 @@ fn session_pair(response: &axum::http::Response<Body>) -> String {
         .map(common::extract_cookie)
         .find(|pair| pair.starts_with("session="))
         .expect("session cookie present")
-}
-
-fn csrf_from_home(html: &str) -> String {
-    let re = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).expect("csrf regex");
-    re.captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("home csrf token present")
 }
 
 struct OwnedSetup {
@@ -225,7 +196,7 @@ async fn login_owned(app: &Router, username: &str, password: &str) -> (String, S
     let home_body = axum::body::to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
     (cookie, csrf)
 }
 
@@ -352,9 +323,10 @@ async fn post_regenerate(
 #[tokio::test]
 async fn owned_routers_isolate_chat_history_for_same_username() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     disable_rate_limits();
     clear_generation_env();
 
@@ -395,7 +367,7 @@ async fn owned_routers_isolate_chat_history_for_same_username() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Cross-key rejected without touching the other owner's history.
-    set_chunks(&["should not matter"]);
+    mock.set_chunks(&["should not matter"]);
     let (status, _) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -410,7 +382,7 @@ async fn owned_routers_isolate_chat_history_for_same_username() {
         "router A must reject router B's key"
     );
 
-    set_chunks(&["answer from A"]);
+    mock.set_chunks(&["answer from A"]);
     let (status, body) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -435,7 +407,7 @@ async fn owned_routers_isolate_chat_history_for_same_username() {
     let history_b = loaded_b["history"].as_array().expect("history array");
     assert_eq!(history_b.len(), 0, "router B must not see router A's chat");
 
-    set_chunks(&["answer from B"]);
+    mock.set_chunks(&["answer from B"]);
     let (status, body) = post_chat(
         &setup_b.app,
         &cookie_b,
@@ -475,9 +447,10 @@ async fn owned_routers_isolate_chat_history_for_same_username() {
 #[tokio::test]
 async fn owned_routers_isolate_memory_reset_and_regenerate() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let workspace = mock.workspace();
     disable_rate_limits();
     clear_generation_env();
 
@@ -504,7 +477,7 @@ async fn owned_routers_isolate_memory_reset_and_regenerate() {
     let (cookie_a, csrf_a) = login_owned(&setup_a.app, USERNAME, PASSWORD).await;
     let (cookie_b, csrf_b) = login_owned(&setup_b.app, USERNAME, PASSWORD).await;
 
-    set_chunks(&["memory answer A"]);
+    mock.set_chunks(&["memory answer A"]);
     let (status, _) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -515,7 +488,7 @@ async fn owned_routers_isolate_memory_reset_and_regenerate() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    set_chunks(&["memory answer B"]);
+    mock.set_chunks(&["memory answer B"]);
     let (status, _) = post_chat(
         &setup_b.app,
         &cookie_b,
@@ -551,7 +524,7 @@ async fn owned_routers_isolate_memory_reset_and_regenerate() {
     );
 
     // Regenerate on A replaces only A's pair.
-    set_chunks(&["regenerated A"]);
+    mock.set_chunks(&["regenerated A"]);
     let (status, body) = post_regenerate(
         &setup_a.app,
         &cookie_a,
@@ -614,9 +587,10 @@ async fn owned_routers_isolate_memory_reset_and_regenerate() {
 #[tokio::test]
 async fn scoped_saved_error_turn_persists_only_correct_owner() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     disable_rate_limits();
     clear_generation_env();
 
@@ -645,7 +619,7 @@ async fn scoped_saved_error_turn_persists_only_correct_owner() {
 
     // A prior success creates the session entry so the saved error turn has a
     // store row to persist into (finalize never creates rows).
-    set_chunks(&["first answer"]);
+    mock.set_chunks(&["first answer"]);
     let (status, _) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -656,7 +630,7 @@ async fn scoped_saved_error_turn_persists_only_correct_owner() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    set_chunks(&["unused"]);
+    mock.set_chunks(&["unused"]);
     let (status, body) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -695,7 +669,7 @@ async fn scoped_saved_error_turn_persists_only_correct_owner() {
     );
 
     // The lock was never held for the pre-prepare failure: a follow-up works.
-    set_chunks(&["follow-up answer"]);
+    mock.set_chunks(&["follow-up answer"]);
     let (status, body) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -718,9 +692,10 @@ async fn scoped_saved_error_turn_persists_only_correct_owner() {
 #[tokio::test]
 async fn owned_chat_cancel_before_first_poll_releases_without_persisting() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
+    let mock = common::MockUpstream::start();
+    let _workspace = mock.workspace();
     disable_rate_limits();
     clear_generation_env();
 
@@ -735,7 +710,7 @@ async fn owned_chat_cancel_before_first_poll_releases_without_persisting() {
     enroll_owned_root(&setup_a.account_root, USERNAME, &key_a, SECRET_A);
     let (cookie_a, csrf_a) = login_owned(&setup_a.app, USERNAME, PASSWORD).await;
 
-    set_chunks(&["never read"]);
+    mock.set_chunks(&["never read"]);
     let response = setup_a
         .app
         .clone()
@@ -770,7 +745,7 @@ async fn owned_chat_cancel_before_first_poll_releases_without_persisting() {
         "pre-poll cancel must persist nothing on the owned service"
     );
 
-    set_chunks(&["follow-up answer"]);
+    mock.set_chunks(&["follow-up answer"]);
     let (status, body) = post_chat(
         &setup_a.app,
         &cookie_a,
@@ -793,7 +768,7 @@ async fn owned_chat_cancel_before_first_poll_releases_without_persisting() {
 #[tokio::test]
 async fn owned_services_purge_leaves_global_chat_uninitialized() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
 
     {
         env::set_var("SECRET_KEY", "integration_test_secret");
@@ -895,7 +870,7 @@ async fn get_deep_health(app: &Router) -> (StatusCode, Value) {
 #[tokio::test]
 async fn owned_deep_health_uses_scoped_history_with_stub_voice() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
 
     let (addr, shutdown, handle) = spawn_health_stub().await;

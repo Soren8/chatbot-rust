@@ -189,6 +189,17 @@ function freshIdentity(version, setId) {
   assert.equal(created, 0, 'idle interrupt must not create a controller');
 }
 
+// Generating reflects request activity, not whether a controller object exists.
+{
+  const t = C.createChatRequestTracker(() => null);
+  const s = t.begin();
+  assert.equal(t.isGenerating(), true, 'an active request without a controller still generates');
+  assert.equal(t.signal(), null);
+  t.finish(s);
+  assert.equal(t.isGenerating(), false);
+  assert.equal(C.createHistoryWindow().getPageSize(), 40, 'history pages default to 40 turns');
+}
+
 // Abort-throw parity: begin/quiet swallow like the original try/catch;
 // user stop and voice interrupt let it throw with nothing yet cleared.
 {
@@ -211,6 +222,51 @@ function freshIdentity(version, setId) {
   assert.throws(() => t3.interruptForVoiceTurn(), /abort boom/);
   assert.equal(t3.seq(), s3, 'thrown voice-interrupt abort must not bump the sequence');
   assert.equal(t3.isGenerating(), true, 'thrown voice-interrupt abort leaves the controller owned');
+}
+
+// Set context: live selection identity, version sync into the single store,
+// and bindings fenced by request sequence, set and generation.
+{
+  const app = { lastSetId: 'set-A', setVersion: 5 };
+  const option = { name: 'A', text: 'A', value: 'set-A' };
+  const synced = [];
+  const tracker = C.createChatRequestTracker(() => ({ signal: {}, abort() {} }));
+  const win = C.createHistoryWindow();
+  const ctx = C.createSetContext({
+    getAppData: () => app,
+    ensureAppData: () => app,
+    selectorValue: () => option.value,
+    selectedOption: () => option,
+    syncSelectedOptionVersion: (v) => synced.push(v),
+    currentGen: () => win.snapshot().setGen,
+    isLiveGen: (gen) => win.isLiveGen(gen),
+    isLiveSeq: (seq) => tracker.isLive(seq),
+  });
+  assert.deepEqual(ctx.activeSetPayload({ message: 'm' }),
+    { message: 'm', set_name: 'A', set_id: 'set-A', expected_version: 5 }, 'payload carries the live identity');
+  ctx.noteSetVersionFromRead({ set_id: 'set-A', version: 4 });
+  assert.equal(app.setVersion, 5, 'reads never rewind');
+  ctx.noteSetVersionFromResponse({ set_id: 'set-A', current_version: 3 });
+  assert.equal(app.setVersion, 3, 'mutation responses are authoritative');
+  assert.deepEqual(synced, [3], 'the selected option follows the store');
+
+  const seq = tracker.begin();
+  const chat = ctx.captureChatBinding(seq);
+  assert.equal(ctx.isLiveConversation(chat), true);
+  tracker.begin();
+  assert.equal(ctx.isLiveConversation(chat), false, 'a replacement request retires the binding');
+  assert.equal(ctx.shouldApplyChatResponse(chat, { set_id: 'set-A' }), false);
+
+  const target = ctx.captureTargetBinding({ setId: 'set-A' });
+  const voice = ctx.captureVoiceBinding();
+  assert.equal(ctx.isLiveTargetBinding(target), true);
+  assert.equal(ctx.shouldApplyTargetResponse(target, { set_id: 'set-B' }), false, 'another set never applies');
+  win.beginSetLoad();
+  assert.equal(ctx.isLiveTargetBinding(target), false, 'a set load retires the target binding');
+  assert.equal(ctx.isLiveTargetBinding(voice), false, 'a set load retires the voice binding');
+  app.lastSetId = '';
+  option.value = 'set-B';
+  assert.equal(ctx.currentSetId(), 'set-B', 'without a stored id the selector names the set');
 }
 
 console.error('conversation-state: version/retry/fencing/ghost/pagination/abort contract holds');

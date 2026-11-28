@@ -283,6 +283,66 @@ function harness(opts) {
     stopNativePlayback: () => { throw new Error('native gone'); },
   });
   assert.throws(() => badNative.stopAllPlayback(), /native gone/);
+
+  function ownerWith(overrides) {
+    return L.createVoiceLifecycle(Object.assign({
+      now: () => 1000,
+      createAudio: () => null,
+      createAbortController: () => new AbortController(),
+      revokeUrl: () => {},
+      resetPlayButton: () => {},
+      clearMessageUi: () => {},
+      syncSendButton: () => {},
+      isVoiceModeActive: () => false,
+      stopNativePlayback: () => {},
+    }, overrides));
+  }
+  assert.throws(() => ownerWith({ syncSendButton: () => { throw new Error('sync gone'); } }).stopDesktopPlayback(), /sync gone/);
+  assert.throws(() => ownerWith({ resetPlayButton: () => { throw new Error('reset gone'); } }).completeDesktopPlayback({}), /reset gone/);
+  assert.throws(() => ownerWith({ clearMessageUi: () => { throw new Error('clear gone'); } }).stopDesktopPlayback(), /clear gone/);
+  assert.throws(() => ownerWith({ isVoiceModeActive: () => { throw new Error('mode gone'); } }).beginDesktopPlayback({}), /mode gone/);
+}
+
+// Completion ends liveness for the session even though the id is unchanged.
+{
+  const h = harness({ voiceMode: false });
+  h.owner.stopDesktopPlayback();
+  const sess = h.owner.beginDesktopPlayback({ id: 'c' });
+  h.owner.completeDesktopPlayback({ id: 'c' });
+  assert.equal(h.owner.currentDesktopSession(), sess, 'completion does not bump the session');
+  assert.equal(h.owner.isLiveDesktop(sess), false, 'a completed session is no longer live');
+}
+
+// Registered desktop clip/queue disposers run on every desktop stop path;
+// session-scoped cancellation only reaches that session's entries.
+{
+  const h = harness({ voiceMode: true });
+  const cancelled = [];
+  const entry = (name, sessionId) => ({ sessionId, cancel() { cancelled.push(name); } });
+  h.owner.stopDesktopPlayback();
+  const sess = h.owner.beginDesktopPlayback({ id: 'a' });
+  const mine = entry('mine', sess);
+  const other = entry('other', sess + 100);
+  const gone = entry('gone', sess);
+  h.owner.registerDesktopClipCanceller(mine);
+  h.owner.registerDesktopClipCanceller(other);
+  h.owner.registerDesktopClipCanceller(gone);
+  h.owner.unregisterDesktopClipCanceller(gone);
+  h.owner.cancelDesktopClips(sess);
+  assert.deepEqual(cancelled, ['mine'], 'session-scoped cancel reaches only that session');
+  cancelled.length = 0;
+  h.owner.stopDesktopPlayback();
+  assert.deepEqual(cancelled.sort(), ['mine', 'other'], 'desktop stop cancels every registered entry');
+
+  const all = harness({ voiceMode: true });
+  const allCancelled = [];
+  all.owner.stopDesktopPlayback();
+  const allSess = all.owner.beginDesktopPlayback({ id: 'b' });
+  const clip = { sessionId: allSess, cancel() { allCancelled.push('clip'); all.owner.unregisterDesktopClipCanceller(clip); } };
+  all.owner.registerDesktopClipCanceller(clip);
+  all.owner.stopAllPlayback();
+  assert.deepEqual(allCancelled, ['clip'], 'stop-all cancels registered desktop clips');
+  assert.equal(all.owner.isLiveDesktop(allSess), false, 'stop-all ends the desktop session');
 }
 
 console.error('voice-lifecycle: stale guards, cooldown, barge gates and owner isolation hold');

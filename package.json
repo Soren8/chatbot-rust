@@ -1,4 +1,7 @@
 {
+  "scripts": {
+    "test:browser": "npm --prefix tests/browser test --"
+  },
   "dependencies": {
     "@capacitor/android": "^8.6.0",
     "@capacitor/cli": "^8.6.0",

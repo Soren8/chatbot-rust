@@ -72,9 +72,15 @@ impl HttpSessionStore {
     /// Explicit owned construction from the resolved `session_timeout` value.
     /// Applies the HTTP minimum-60s floor (chat's raw timeout stays separate).
     pub fn new(session_timeout_secs: u64) -> Self {
+        Self::with_timeout(Duration::from_secs(std::cmp::max(60, session_timeout_secs)))
+    }
+
+    /// Owned store without the 60 s floor, so tests can observe expiry quickly.
+    #[doc(hidden)]
+    pub fn with_timeout(timeout: Duration) -> Self {
         HttpSessionStore {
             sessions: Mutex::new(HashMap::new()),
-            timeout: Duration::from_secs(std::cmp::max(60, session_timeout_secs)),
+            timeout,
         }
     }
 
