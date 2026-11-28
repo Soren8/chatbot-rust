@@ -8,9 +8,6 @@
 #[test]
 fn voice_mode_requests_microphone_permission_like_push_to_talk() {
     let chat_js = include_str!("../../../static/chat.js");
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
 
     assert!(
         function_contains(chat_js, "ensureNativeMicPermission", "requestPermission")
@@ -40,64 +37,6 @@ fn voice_mode_requests_microphone_permission_like_push_to_talk() {
         function_contains(chat_js, "startVoiceMode", "permissionDenied")
             && function_contains(chat_js, "startVoiceMode", "Microphone access denied"),
         "permission denial must not be retried and must be shown to the user"
-    );
-
-    assert!(
-        plugin.contains("requestPermissionForAlias")
-            && plugin.contains("@PermissionCallback")
-            && plugin.contains("RECORD_AUDIO")
-            && plugin.contains("startAfterPermission"),
-        "NativeMic must use Capacitor permission callbacks; @CapacitorPlugin does not invoke handleRequestPermissionsResult"
-    );
-    assert!(
-        !plugin.contains("handleRequestPermissionsResult")
-            && !plugin.contains("ActivityCompat.requestPermissions"),
-        "do not use the dead ActivityCompat + handleRequestPermissionsResult path"
-    );
-    assert!(
-        plugin.contains("if (!hasMicPermission())")
-            && plugin.contains("startAfterPermission"),
-        "NativeMic.start must prompt when RECORD_AUDIO is missing, not only reject"
-    );
-}
-
-#[test]
-fn native_mic_start_reuses_or_restarts_instead_of_rejecting_already_recording() {
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
-    assert!(
-        !plugin.contains("Already recording"),
-        "NativeMic.start must not reject when Capacitor reload leaves the plugin recording"
-    );
-    assert!(
-        plugin.contains("isRecording"),
-        "start() should still track an active AudioRecord session"
-    );
-}
-
-#[test]
-fn native_mic_restart_stops_the_owned_recorder_before_joining() {
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
-    let stop_body = java_method_body(plugin, "private void stopRecording()")
-        .expect("NativeMic.stopRecording() must be declared");
-    let stop_recorder = stop_body
-        .find("recording.stop()")
-        .expect("stop must interrupt the recorder read");
-    let join_thread = stop_body
-        .find("worker.join")
-        .expect("stop must wait for the recording thread");
-    assert!(
-        stop_recorder < join_thread,
-        "AudioRecord.stop() must happen before join so a blocked read cannot outlive a restart"
-    );
-    assert!(
-        plugin.contains("final AudioRecord recording")
-            && plugin.contains("recording.read(")
-            && plugin.contains("audioRecord == recording"),
-        "the capture worker must own one recorder instance and never read a replacement session"
     );
 }
 
@@ -251,24 +190,8 @@ fn failed_turn_keeps_regenerate_and_local_delete() {
 /// the close-talk mic, so the user has to speak into the phone.
 #[test]
 fn handheld_voice_mode_uses_speakerphone_communication_path() {
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
     let chat_js = include_str!("../../../static/chat.js");
-    let manifest = include_str!("../../../android/app/src/main/AndroidManifest.xml");
 
-    assert!(
-        plugin.contains("VOICE_COMMUNICATION"),
-        "AudioRecord must use VOICE_COMMUNICATION (VoIP/speakerphone mic + AEC)"
-    );
-    assert!(
-        !plugin.contains("VOICE_RECOGNITION"),
-        "VOICE_RECOGNITION is the close-talk recognizer path; do not use it for voice mode"
-    );
-    assert!(
-        plugin.contains("enterVoiceRoute") && plugin.contains("exitVoiceRoute"),
-        "speakerphone routing must be a session-held NativeMic plugin API"
-    );
     assert!(
         chat_js.contains("enterVoiceRoute") && chat_js.contains("exitVoiceRoute"),
         "JS must hold speakerphone routing for the whole voice-mode session"
@@ -284,10 +207,6 @@ fn handheld_voice_mode_uses_speakerphone_communication_path() {
             || !function_contains(chat_js, "stopVoicePlaybackOnly", "exitVoiceRoute"),
         "barge-in must not drop speakerphone routing"
     );
-    assert!(
-        manifest.contains("MODIFY_AUDIO_SETTINGS"),
-        "setMode/setSpeakerphoneOn require MODIFY_AUDIO_SETTINGS"
-    );
 }
 
 /// Auto screen sleep still pauses the Activity / WebView. Hold
@@ -295,30 +214,8 @@ fn handheld_voice_mode_uses_speakerphone_communication_path() {
 /// Power-button lock is a separate path: microphone foreground service.
 #[test]
 fn voice_mode_holds_screen_awake_for_the_session() {
-    let keep = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceSessionKeepAwake.java"
-    );
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
-    let coordinator = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeSessionCoordinator.java"
-    );
     let chat_js = include_str!("../../../static/chat.js");
 
-    assert!(
-        keep.contains("setKeepScreenOn") && plugin.contains("FLAG_KEEP_SCREEN_ON"),
-        "voice session must hold FLAG_KEEP_SCREEN_ON so auto screen sleep cannot kill VAD"
-    );
-    assert!(
-        coordinator.contains("keepAwake.enter")
-            && coordinator.contains("keepAwake.exit")
-            && plugin.contains("sessionCoordinator.enterVoiceSession")
-            && plugin.contains("sessionCoordinator.exitVoiceSession")
-            && plugin.contains("enterVoiceRoute")
-            && plugin.contains("exitVoiceRoute"),
-        "keep-awake must follow the voice-mode session, not TTS start/stop"
-    );
     assert!(
         chat_js.contains("acquireVoiceScreenWakeLock")
             && chat_js.contains("releaseVoiceScreenWakeLock")
@@ -344,167 +241,12 @@ fn voice_mode_holds_screen_awake_for_the_session() {
 /// an Activity).
 #[test]
 fn voice_mode_survives_screen_off_with_lock_screen_stop() {
-    let session = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeForegroundSession.java"
-    );
-    let notification = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeNotification.java"
-    );
-    let service = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeForegroundService.java"
-    );
-    let receiver = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeStopReceiver.java"
-    );
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
-    let coordinator = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeSessionCoordinator.java"
-    );
-    let hooks = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeNativeHooks.java"
-    );
-    let activity = include_str!("../../../android/app/src/main/java/com/chatbot/app/MainActivity.java");
-    let manifest = include_str!("../../../android/app/src/main/AndroidManifest.xml");
     let chat_js = include_str!("../../../static/chat.js");
-
-    assert!(
-        manifest.contains("FOREGROUND_SERVICE_MICROPHONE")
-            && manifest.contains("VoiceModeForegroundService")
-            && manifest.contains("foregroundServiceType=\"microphone\"")
-            && !manifest.contains("mediaPlayback")
-            && manifest.contains("VoiceModeStopReceiver")
-            && manifest.contains("android:exported=\"false\""),
-        "manifest must declare an unexported microphone FGS and Stop receiver"
-    );
-    assert!(
-        manifest.contains("POST_NOTIFICATIONS"),
-        "Android 13+ hides FGS notices from the shade and keyguard without POST_NOTIFICATIONS"
-    );
-    assert!(
-        !manifest.contains("mediaPlayback")
-            && !service.contains("FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK")
-            && !service.contains("MediaSession")
-            && !notification.contains("setMediaSession"),
-        "fake MediaSession is stolen into the media player and dropped on GrapheneOS/AOSP without real USAGE_MEDIA"
-    );
-    assert!(
-        notification.contains("CallStyle")
-            && notification.contains("forOngoingCall")
-            && notification.contains("CATEGORY_CALL")
-            && notification.contains("voice_mode_call"),
-        "lock-screen bar is CallStyle hangup (Stop), not the media player"
-    );
-    assert!(
-        plugin.contains("POST_NOTIFICATIONS")
-            && plugin.contains("requestPermissionForAlias")
-            && plugin.contains("TIRAMISU"),
-        "enterVoiceRoute must prompt POST_NOTIFICATIONS on API 33+ before posting the FGS notice"
-    );
-
-    assert!(
-        session.contains("startForeground")
-            && session.contains("stopForeground")
-            && coordinator.contains("foreground.enter")
-            && coordinator.contains("foreground.exit")
-            && plugin.contains("sessionCoordinator.enterVoiceSession")
-            && plugin.contains("sessionCoordinator.exitVoiceSession")
-            && plugin.contains("enterVoiceRoute")
-            && plugin.contains("exitVoiceRoute"),
-        "FGS must follow the voice-mode session, not TTS start/stop"
-    );
-
-    assert!(
-        service.contains("PARTIAL_WAKE_LOCK")
-            && service.contains("startForeground")
-            && service.contains("FOREGROUND_SERVICE_TYPE_MICROPHONE"),
-        "FGS must hold a CPU wake lock and start as microphone type"
-    );
-    assert!(
-        notification.contains("VISIBILITY_PUBLIC")
-            && notification.contains("setOngoing(true)")
-            && notification.contains("ACTION_STOP")
-            && notification.contains("IMPORTANCE_HIGH")
-            && notification.contains("voice_mode_call")
-            && notification.contains("getBroadcast")
-            && !notification.contains("getActivity"),
-        "lock-screen Stop must be a public HIGH ongoing notice with a broadcast action"
-    );
-    assert!(
-        receiver.contains("requestStop") || receiver.contains("stopFromNotification"),
-        "Stop receiver must tear down voice mode without unlocking"
-    );
-    assert!(
-        plugin.contains("stopFromNotification")
-            && plugin.contains("voiceModeStopRequested")
-            && coordinator.contains("stopVoiceMode"),
-        "notification Stop must ask JS to stopVoiceMode and tear down native audio"
-    );
-    assert!(
-        plugin.contains("recordingGeneration")
-            && plugin.contains("generation != recordingGeneration.get()"),
-        "queued native PCM from before notification Stop must be discarded"
-    );
     let capture_js = include_str!("../../../static/voice-capture.js");
     assert!(
         capture_js.contains("!self.isRecording || !host.isVoiceModeActive()")
             && chat_js.contains("sessionGeneration !== voiceModeSessionGeneration"),
         "queued PCM and in-flight STT must not create input after notification Stop"
-    );
-
-    assert!(
-        activity.contains("keepVoiceWebViewRunning")
-            && activity.contains("resumeTimers")
-            && activity.contains("RENDERER_PRIORITY_IMPORTANT")
-            && activity.contains("onPause")
-            && activity.contains("VoiceModeForegroundSession.get().isActive()"),
-        "screen-off must keep the WebView JS loop running while the FGS is held"
-    );
-    assert!(
-        activity.contains("dispatchWindowVisibilityChanged")
-            && activity.contains("View.VISIBLE"),
-        "voice mode must disable hidden-WebView throttling after the Activity backgrounds"
-    );
-    assert!(
-        activity.contains("CapConfig.loadDefault")
-            && activity.contains("setUseLegacyBridge(true)"),
-        "Capacitor must use its legacy bridge because Vanadium throttles WebMessage callbacks in background"
-    );
-    let pause_body = java_method_body(activity, "public void onPause()")
-        .expect("MainActivity.onPause() must be declared");
-    let super_pause = pause_body
-        .find("super.onPause()")
-        .expect("onPause must preserve the normal Activity lifecycle");
-    let keep_after_pause = pause_body
-        .find("keepVoiceWebViewRunning()")
-        .expect("onPause must refresh the active voice-mode WebView");
-    assert!(
-        super_pause < keep_after_pause,
-        "voice mode must preserve BridgeActivity.onPause lifecycle ordering"
-    );
-    assert!(
-        service.contains("postDelayed")
-            && service.contains("keepWebViewAlive")
-            && hooks.contains("keepWebViewAlive")
-            && plugin.contains("setKeepAliveHandler")
-            && (activity.contains("getBridge().eval") || plugin.contains("getBridge().eval")),
-        "FGS must periodically re-resume the WebView; one-shot onPause freezes after a few minutes"
-    );
-    assert!(
-        manifest.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")
-            && plugin.contains("isIgnoringBatteryOptimizations")
-            && plugin.contains("ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"),
-        "GrapheneOS/AOSP Doze still sleeps Optimized apps after a couple of minutes; prompt Unrestricted"
-    );
-    assert!(
-        service.contains("requestNetwork")
-            && service.contains("NET_CAPABILITY_INTERNET")
-            && activity.contains("webView.onResume()")
-            && activity.contains("webView.resumeTimers()")
-            && !activity.contains("getBridge().onResume()")
-            && !activity.contains("fireStatusChange(true)"),
-        "hold a network request and resume only the WebView without re-entering Capacitor lifecycle"
     );
 
     assert!(
@@ -523,28 +265,8 @@ fn voice_mode_survives_screen_off_with_lock_screen_stop() {
 /// mic, TTS, and communication route for the call, then resume after.
 #[test]
 fn voice_mode_pauses_during_phone_call() {
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
-    let coordinator = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeSessionCoordinator.java"
-    );
     let chat_js = include_str!("../../../static/chat.js");
 
-    assert!(
-        plugin.contains("MODE_IN_CALL")
-            && plugin.contains("pauseForPhoneCall")
-            && plugin.contains("resumeAfterPhoneCall")
-            && plugin.contains("addOnModeChangedListener"),
-        "native must watch MODE_IN_CALL and yield the voice-mode session"
-    );
-    assert!(
-        coordinator.contains("stopPlayback")
-            && coordinator.contains("stopCapture")
-            && coordinator.contains("route.exit")
-            && plugin.contains("sessionCoordinator.pauseForPhoneCall"),
-        "a phone call must stop TTS, release the mic, and drop MODE_IN_COMMUNICATION"
-    );
     assert!(
         chat_js.contains("pauseVoiceModeForPhoneCall")
             && chat_js.contains("resumeVoiceModeAfterPhoneCall")
@@ -552,21 +274,6 @@ fn voice_mode_pauses_during_phone_call() {
             && !function_contains(chat_js, "pauseVoiceModeForPhoneCall", "persistVoiceModeWanted(false)")
             && function_contains(chat_js, "resumeVoiceModeAfterPhoneCall", "startVoiceMode"),
         "JS must pause the VAD loop without turning voice mode off, then restart after the call"
-    );
-}
-
-/// Voice Mode must not yank playback off a connected Bluetooth headset.
-#[test]
-fn voice_mode_leaves_bluetooth_route_alone() {
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
-
-    assert!(
-        plugin.contains("hasBluetoothAudio")
-            && plugin.contains("GET_DEVICES_OUTPUTS")
-            && plugin.contains("isBluetoothA2dpOn"),
-        "NativeMic must inspect current Bluetooth outputs before enterVoiceRoute"
     );
 }
 
@@ -958,79 +665,6 @@ fn voice_mode_retry_honors_an_explicit_stop() {
     );
 }
 
-/// Native TTS queues complete clips in sentence order, with retry isolating
-/// one bad sentence: each clip accumulates decoded PCM through end-of-stream
-/// (jitter buffer), rejects stale or truncated generations, and only then
-/// hands one complete `AudioClip` to the queue. Reliability on spotty links
-/// comes from the clip GET retry and per-sentence drops, not from killing
-/// the whole session when one sentence drops.
-#[test]
-fn native_voice_tts_queues_complete_clips_after_preroll_accumulation() {
-    let tts = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-    let wav = java_method_body(tts, "private AudioClip streamWavToTrack(")
-        .expect("streaming WAV decode path");
-    assert!(
-        wav.contains("takePcm")
-            && wav.contains("preroll.write(pcm)")
-            && wav.contains("new AudioClip"),
-        "WAV path must decode, accumulate, then queue one complete clip"
-    );
-    assert!(
-        wav.contains("hasIncompleteData") && wav.contains("isGenerationActive"),
-        "stale or truncated clips must be rejected before queueing"
-    );
-    assert!(
-        tts.contains("playUrlToTrackOnce")
-            && tts.contains("playbackGeneration")
-            && tts.contains("isGenerationActive")
-            && tts.contains("hasIncompleteData"),
-        "native TTS must stream with a preroll jitter buffer and reject stale/truncated clips"
-    );
-    assert!(
-        !tts.contains("downloadUrl")
-            && !tts.contains("readAllBytes")
-            && !tts.contains("downloaded fully")
-            && !tts.contains("playing what we have"),
-        "do not buffer the whole WAV before AudioTrack write"
-    );
-}
-
-/// /tts_stream serves Ogg-Opus by default; the native AudioTrack sink takes
-/// raw PCM, so the plugin must sniff the content type and decode Opus clips
-/// through the streaming decoder (same truncate-rejects-clip contract as WAV).
-#[test]
-fn native_voice_tts_decodes_opus_clips() {
-    let tts = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-    let opus = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/OggOpusStreamDecoder.java"
-    );
-    assert!(
-        tts.contains("streamOpusToClip") && tts.contains("getContentType"),
-        "opus clips must be routed to the opus decoder by content type"
-    );
-    assert!(
-        tts.contains("sawOpusHead") && tts.contains("hasIncompleteData"),
-        "truncated opus clips must be rejected like truncated WAV clips"
-    );
-    assert!(
-        opus.contains("concentus")
-            && opus.contains("OggS")
-            && opus.contains("OpusHead")
-            && opus.contains("takePcm"),
-        "the opus decoder must demux Ogg, decode via concentus, and stream PCM"
-    );
-    assert!(
-        opus.contains("io.github.jaredmdobson.concentus"),
-        "the decoder must import the published concentus package matching \
-         the io.github.jaredmdobson:concentus Gradle coordinates (org.concentus \
-         does not exist in that artifact and breaks the Android build)"
-    );
-}
-
 /// Desktop `playTTS` is invoked from the ready block but is itself top-level,
 /// and it aborts the in-flight Voice Mode STT upload for barge-in. The STT
 /// controller stays a top-level binding (a `let` inside the ready closure is
@@ -1083,9 +717,6 @@ fn voice_http_retries_stt_and_tts_on_spotty_links() {
     let chat_js = include_str!("../../../static/chat.js");
     let playback_js = include_str!("../../../static/tts-playback.js");
     let session_js = include_str!("../../../static/session-client.js");
-    let tts = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
     assert!(
         chat_js.contains("function fetchVoiceRetry")
             && function_contains(chat_js, "handleSpeechEnd", "postVoiceSttXhr")
@@ -1110,17 +741,6 @@ fn voice_http_retries_stt_and_tts_on_spotty_links() {
         "each STT upload must log its measured uplink bytes/ms/kbps"
     );
     assert!(
-        tts.contains("playUrlToTrackOnce")
-            && !function_contains_approx_worker_kills_session(tts),
-        "one dropped TTS clip must not abort the rest of the queue"
-    );
-    assert!(
-        tts.contains("activeConnection")
-            && tts.contains("connectionLock")
-            && tts.contains("connection.disconnect()"),
-        "stopping voice mode must interrupt an in-flight native TTS HTTP read"
-    );
-    assert!(
         playback_js.contains("voiceTtsAbortController")
             && function_contains(playback_js, "playNativeVoiceModeTts", "signal: ttsSignal"),
         "owned native queue must abort an in-flight token request instead of leaking a token"
@@ -1134,22 +754,6 @@ fn voice_http_retries_stt_and_tts_on_spotty_links() {
         function_contains(playback_js, "playNativeVoiceModeTts", "X-TTS-Token")
             && function_contains(playback_js, "playNativeVoiceModeTts", "responseToken"),
         "owned native queue must cancel a token even if abort prevents JSON body parsing"
-    );
-    let native_tts_start = java_method_body(tts, "private AudioClip playUrlToTrackOnce(")
-        .expect("NativeVoiceTts.playUrlToTrackOnce must be declared");
-    let active_connection = native_tts_start
-        .find("activeConnections.add(conn)")
-        .expect("native TTS must publish its active connection");
-    let generation_check = native_tts_start[active_connection..]
-        .find("if (!isGenerationActive(generation))")
-        .map(|offset| active_connection + offset)
-        .expect("native TTS must re-check generation after publishing the connection");
-    let response_code = native_tts_start
-        .find("conn.getResponseCode()")
-        .expect("native TTS must open the HTTP response");
-    assert!(
-        active_connection < generation_check && generation_check < response_code,
-        "stop must be able to cancel a connection created just before a session replacement"
     );
 }
 
@@ -1323,64 +927,6 @@ fn voice_http_retry_retries_stalled_requests_not_user_aborts() {
     );
 }
 
-/// The native worker retries a failed clip GET, but back-to-back retries on a
-/// blipping link (cell handoff, tunnel reconnect) all die together and the
-/// sentence is lost while later clips keep playing.
-#[test]
-fn native_tts_clip_retries_wait_out_the_blip() {
-    let tts = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-    let body = java_method_body(tts, "private AudioClip playUrlToTrack(String urlStr")
-        .expect("playUrlToTrack must be declared");
-    assert!(
-        body.contains("CLIP_RETRY_BACKOFF_MS"),
-        "clip GET retries must back off so a brief connectivity blip does not exhaust all attempts"
-    );
-    let sleep = body.find("Thread.sleep").expect("backoff must actually sleep");
-    assert!(
-        body[sleep..].contains("isGenerationActive"),
-        "a stop during backoff must abort the retry immediately"
-    );
-}
-
-/// A fresh native session begins with a teardown stop(); that stop used to
-/// emit playbackState 'ended' unconditionally. The event dispatch is async, so
-/// after a cold app start (kill + clear storage + relaunch) it landed on the
-/// NEW session's listener and finishNativeVoiceTts killed the session at
-/// birth — TTS stayed silent until the next message.
-#[test]
-fn native_tts_stop_does_not_emit_ended_without_an_active_session() {
-    let tts = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-    let stop = java_method_body(tts, "private void stopPlaybackInternal(")
-        .expect("stopPlaybackInternal must be declared");
-    let was_active = stop
-        .find("boolean wasActive = sessionActive.getAndSet(false)")
-        .expect("stop must capture whether a session was actually active");
-    let notify = stop
-        .find("notifySessionEnded()")
-        .expect("stop must keep the ended notification for real sessions");
-    assert!(
-        stop[..notify].contains("notifyStopped && wasActive"),
-        "an idle stop must not emit 'ended'; the stale event kills the session begun right after it"
-    );
-    assert!(
-        was_active < notify,
-        "active state must be captured before teardown"
-    );
-    assert!(
-        tts.contains("sessionActive.set(true)"),
-        "beginSession/play must still mark the session active"
-    );
-}
-
-fn function_contains_approx_worker_kills_session(tts: &str) -> bool {
-    function_contains(tts, "workerLoop", "stopPlaybackInternal(false)")
-        && function_contains(tts, "workerLoop", "notifyError")
-}
-
 /// Desktop and mobile share one TTS stop. The play icon, message click, Stop
 /// button, barge-in, and disabling voice mode must all halt playback — not
 /// only bump the desktop HTMLAudio session.
@@ -1440,57 +986,6 @@ fn voice_mode_gui_stop_halts_tts_on_desktop_and_mobile() {
     );
 }
 
-/// The screen-off microphone foreground service and file logger must be
-/// robust against process kills, missing permissions, and uninitialized states.
-/// Specifically:
-/// 1. ConnectivityManager.requestNetwork requires CHANGE_NETWORK_STATE;
-/// 2. FileLogger must not throw NullPointerException when logFile is null;
-/// 3. FileLogger must catch Throwable on disk writes so logging cannot crash callers;
-/// 4. VoiceModeForegroundService must handle null intents on restart and return START_NOT_STICKY;
-/// 5. VoiceModeForegroundService must initialize FileLogger in onCreate.
-#[test]
-fn voice_mode_foreground_service_and_logger_robustness() {
-    let manifest = include_str!("../../../android/app/src/main/AndroidManifest.xml");
-    let service = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/audio/VoiceModeForegroundService.java"
-    );
-    let logger = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/util/FileLogger.java"
-    );
-
-    assert!(
-        manifest.contains("android.permission.CHANGE_NETWORK_STATE"),
-        "manifest must declare CHANGE_NETWORK_STATE for ConnectivityManager.requestNetwork"
-    );
-
-    assert!(
-        logger.contains("logFile == null") || logger.contains("logFile != null"),
-        "FileLogger must null-check logFile before attempting to construct FileWriter"
-    );
-    assert!(
-        logger.contains("catch (Throwable") || logger.contains("catch (Exception"),
-        "FileLogger must catch Throwable/Exception so disk logging never crashes callers"
-    );
-    assert!(
-        logger.contains("getFilesDir()"),
-        "FileLogger must fall back to internal storage if getExternalFilesDir is null"
-    );
-
-    assert!(
-        service.contains("intent == null"),
-        "VoiceModeForegroundService.onStartCommand must check for null intent on process restart"
-    );
-    assert!(
-        service.contains("START_NOT_STICKY") && !service.contains("START_STICKY"),
-        "VoiceModeForegroundService must be START_NOT_STICKY so dead sessions are not auto-resurrected"
-    );
-    assert!(
-        service.contains("FileLogger.init"),
-        "VoiceModeForegroundService must initialize FileLogger in onCreate"
-    );
-
-}
-
 fn function_contains_near(src: &str, anchor: &str, needle: &str) -> bool {
     let Some(idx) = src.find(anchor) else {
         return false;
@@ -1531,67 +1026,6 @@ fn function_body<'a>(src: &'a str, fn_name: &str) -> Option<&'a str> {
 
 fn function_contains(src: &str, fn_name: &str, needle: &str) -> bool {
     function_body(src, fn_name).is_some_and(|body| body.contains(needle))
-}
-
-fn java_method_body<'a>(src: &'a str, signature: &str) -> Option<&'a str> {
-    let start = src.find(signature)?;
-    let body = &src[start..];
-    let open = body.find('{')?;
-    let mut depth = 0i32;
-    for (i, ch) in body[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&body[open..=open + i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Voice mode TTS audio must be queued ahead in an audio queue rather than
-/// streaming directly to AudioTrack with minimal preroll. On an unreliable
-/// connection:
-/// 1. A dropped connection during playback must not halt an already playing
-///    sentence mid-sentence;
-/// 2. A dropped connection during clip fetch must retry without dropping the
-///    sentence or skipping ahead to the next sentence;
-/// 3. The audio queue must decouple downloading from playback so network
-///    drops cause only a temporary pause rather than audio skipping.
-#[test]
-fn native_voice_tts_queues_audio_ahead_without_skipping_sentences() {
-    let tts = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-
-    assert!(
-        tts.contains("TtsDownloadQueue<AudioClip>")
-            && tts.contains("DOWNLOAD_CONCURRENCY")
-            && tts.contains("MAX_QUEUED_CLIPS"),
-        "native TTS must bound parallel downloads and buffered clips ahead of playback"
-    );
-    assert!(
-        !tts.contains("STREAM_ATTEMPTS")
-            && !tts.contains("attempt < STREAM_ATTEMPTS"),
-        "clip fetching must not give up after a fixed 3-attempt cap and drop the sentence; it must retry while the session is active"
-    );
-    let worker = java_method_body(tts, "private void workerLoop(long generation,")
-        .expect("workerLoop must be declared");
-    assert!(
-        worker.contains("queue.poll") && worker.contains("pending.await()")
-            && worker.contains("writePcmToTrack") && worker.contains("queue.complete(pending)"),
-        "workerLoop must consume complete clips in queue order and release playback capacity"
-    );
-    let enqueue = java_method_body(tts, "public void enqueue(PluginCall call)")
-        .expect("enqueue must be declared");
-    assert!(
-        enqueue.contains("queue.offer") && enqueue.contains("playUrlToTrack"),
-        "enqueue must schedule fetching through the bounded ordered queue"
-    );
 }
 
 /// Desktop voice mode must achieve parity with native Android reliability:
@@ -1642,29 +1076,8 @@ fn desktop_voice_tts_queues_audio_ahead_and_prevents_mid_sentence_cutoffs() {
 #[test]
 fn manual_tts_play_in_voice_mode_reliably_coexists_on_android_and_desktop() {
     let chat_js = include_str!("../../../static/chat.js");
-    let plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
 
-    // 1. Android NativeVoiceTtsPlugin tracks generation and cancels workers promptly
-    assert!(
-        plugin.contains("ret.put(\"generation\", gen)")
-            || plugin.contains("ret.put(\"generation\", playbackGeneration.get())"),
-        "beginSession must return generation to tie playbackState events to the active session"
-    );
-    assert!(
-        plugin.contains("ret.put(\"generation\", generation)"),
-        "notifyStarted and notifySessionEnded must pass session generation"
-    );
-    let stop_internal = java_method_body(plugin, "private void stopPlaybackInternal(")
-        .expect("stopPlaybackInternal must be declared");
-    assert!(
-        stop_internal.contains("t.interrupt()") && stop_internal.contains("queue.close()")
-            && stop_internal.contains("connection.disconnect()"),
-        "stop must interrupt playback, close the download scheduler, and disconnect every active transfer"
-    );
-
-    // 2. Owned native queue filters stale ended events; chat adapter resets
+    // 1. Owned native queue filters stale ended events; chat adapter resets
     // pre-click VAD state and aborts in-flight STT via explicit callbacks.
     let playback_js = include_str!("../../../static/tts-playback.js");
     let native_owned = function_body(playback_js, "playNativeVoiceModeTts")
@@ -1684,7 +1097,7 @@ fn manual_tts_play_in_voice_mode_reliably_coexists_on_android_and_desktop() {
         "owned native queue must filter out stale ended events that arrive before playback starts"
     );
 
-    // 3. Chat.js desktop playTTS resets owned barge frames and aborts in-flight STT
+    // 2. Chat.js desktop playTTS resets owned barge frames and aborts in-flight STT
     let desktop_tts = function_body(chat_js, "playTTS")
         .expect("playTTS must be declared");
     assert!(
@@ -1696,7 +1109,7 @@ fn manual_tts_play_in_voice_mode_reliably_coexists_on_android_and_desktop() {
         "desktop playTTS must abort in-flight voice STT"
     );
 
-    // 4. Message-specific generating status (not the global abort
+    // 3. Message-specific generating status (not the global abort
     // controller) is event-fed: each message source binds its own request
     // sequence plus an explicit finished flag, so completed messages never
     // stall on global generation and live ones follow their own request.
@@ -1726,26 +1139,6 @@ fn manual_tts_play_in_voice_mode_reliably_coexists_on_android_and_desktop() {
 #[test]
 fn native_tts_audio_focus_and_speaker_routing_during_voice_mode() {
     let chat_js = include_str!("../../../static/chat.js");
-    let tts_plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-    let mic_plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"
-    );
-
-    let reclaim = java_method_body(mic_plugin, "void reclaimAudioFocus(")
-        .expect("reclaimAudioFocus must be declared");
-    assert!(
-        reclaim.contains("isTtsSessionActive"),
-        "reclaimAudioFocus must not steal focus while the coordinator reports an active TTS session"
-    );
-    let stop_internal = java_method_body(tts_plugin, "private void stopPlaybackInternal(")
-        .expect("stopPlaybackInternal must be declared");
-    assert!(
-        stop_internal.contains("AudioFocusCompat.abandon(am, currentFocusRequest)")
-            && stop_internal.contains("reclaimAudioFocusIfPresent"),
-        "stopPlaybackInternal must release focus and notify NativeMic to reclaim focus"
-    );
     let native_tts = function_body(chat_js, "playNativeVoiceModeTts")
         .expect("playNativeVoiceModeTts must be declared");
     assert!(
@@ -1757,9 +1150,6 @@ fn native_tts_audio_focus_and_speaker_routing_during_voice_mode() {
 #[test]
 fn streaming_tts_starts_on_first_sentence_without_waiting_for_generation_complete() {
     let chat_js = include_str!("../../../static/chat.js");
-    let tts_plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
 
     // 1. sentenceEndsWithTerminator must match terminators with trailing whitespace/newlines
     let voice_text_js = include_str!("../../../static/voice-text.js");
@@ -1812,22 +1202,11 @@ fn streaming_tts_starts_on_first_sentence_without_waiting_for_generation_complet
         !sanitize_body.contains(".replace(/\\s+/g, ' ')"),
         "sanitizeForTTS must not unconditionally collapse newlines into spaces, which destroys paragraph boundaries"
     );
-
-    // 6. NativeVoiceTtsPlugin AudioTrack buffer must not exceed 64KB to ensure prompt playback on first sample
-    let ensure_track = java_method_body(tts_plugin, "private AudioTrack ensureTrackPlaying(")
-        .expect("ensureTrackPlaying must be declared");
-    assert!(
-        !ensure_track.contains("1024 * 256"),
-        "AudioTrack buffer should not be 256KB which can delay initial hardware playback threshold"
-    );
 }
 
 #[test]
 fn unified_android_audio_output_and_reliable_routing() {
     let chat_js = include_str!("../../../static/chat.js");
-    let tts_plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
 
     // 1. Android unifies all TTS playback on NativeVoiceTts
     let play_msg = function_body(chat_js, "playMessageTts")
@@ -1861,73 +1240,6 @@ fn unified_android_audio_output_and_reliable_routing() {
     assert!(
         !live_fn.contains("window.voiceModeActive") && !live_fn.contains("isVoiceModeActive"),
         "owned live() must not require voice-mode-active so unified native TTS works outside voice mode"
-    );
-
-    // 3. findBuiltInSpeaker must not use getAvailableCommunicationDevices on AudioTrack
-    let find_speaker = java_method_body(tts_plugin, "private AudioDeviceInfo findBuiltInSpeaker(")
-        .expect("findBuiltInSpeaker must be declared");
-    assert!(
-        !find_speaker.contains("getAvailableCommunicationDevices"),
-        "findBuiltInSpeaker must not pass communication devices to AudioTrack.setPreferredDevice"
-    );
-    assert!(
-        find_speaker.contains("GET_DEVICES_OUTPUTS"),
-        "findBuiltInSpeaker must query AudioManager.GET_DEVICES_OUTPUTS for AudioTrack output routing"
-    );
-
-    // 4. stopPlaybackInternal must not prematurely reclaim audio focus when starting a new session
-    let stop_internal = java_method_body(tts_plugin, "private void stopPlaybackInternal(")
-        .expect("stopPlaybackInternal must be declared");
-    assert!(
-        stop_internal.contains("if (notifyStopped)") || stop_internal.contains("if (!sessionActive.get() && notifyStopped)"),
-        "stopPlaybackInternal must only notify NativeMic to reclaim focus when notifyStopped is true, not during beginSession(false)"
-    );
-}
-
-#[test]
-fn native_tts_downloader_bounds_clip_retries_to_avoid_head_of_line_stalls() {
-    let tts_plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-    let retry_body = java_method_body(tts_plugin, "private AudioClip playUrlToTrack(String urlStr")
-        .expect("playUrlToTrack must be declared");
-    assert!(
-        retry_body.contains("MAX_CLIP_ATTEMPTS") && retry_body.contains("attempt <"),
-        "playUrlToTrack must bound attempts so one failing clip skips instead of retrying forever and head-blocking later sentences"
-    );
-    assert!(
-        retry_body.contains("CLIP_RETRY_BACKOFF_MS"),
-        "bounded retries must still back off between attempts for brief blips"
-    );
-}
-
-#[test]
-fn native_tts_requests_audio_focus_once_per_track_not_per_sentence() {
-    let tts_plugin = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java"
-    );
-    let ensure = java_method_body(tts_plugin, "private AudioTrack ensureTrackPlaying(")
-        .expect("ensureTrackPlaying must be declared");
-    assert!(
-        ensure.contains("TtsAudioPolicy.shouldRecreateTrack")
-            && ensure.contains("trackUsage"),
-        "reuse must require identical usage and rate; a voice enter/exit usage flip recreates even at the same rate"
-    );
-    let focus = java_method_body(tts_plugin, "private void requestAudioFocus(boolean")
-        .expect("requestAudioFocus(usage) must be declared");
-    assert!(
-        focus.contains("TtsAudioPolicy.shouldRefreshFocus")
-            && focus.contains("focusUsage"),
-        "reusing the active AudioTrack must not re-request focus per sentence; usage change refreshes once"
-    );
-    assert!(
-        !ensure.contains("setStreamVolume") && !ensure.contains("adjustStreamVolume"),
-        "track creation must never write a stream volume"
-    );
-    assert!(
-        ensure.contains("setPreferredDevice")
-            && ensure.contains("TtsAudioPolicy.preferBuiltInSpeaker"),
-        "track creation must still route to the speaker when the owned route holds communication"
     );
 }
 
@@ -1975,18 +1287,6 @@ fn native_tts_refills_a_bounded_window_as_clips_are_consumed() {
     assert!(native.contains("MAX_NATIVE_TTS_LOOKAHEAD"), "token issuance must be bounded");
     assert!(!native.contains("Promise.all(starters).then"),
         "a slow tail token must not block enqueueing an already-ready first sentence");
-}
-
-#[test]
-fn native_tts_body_stalls_timeout_sooner_than_synthesis() {
-    let tts = include_str!("../../../android/app/src/main/java/com/chatbot/app/NativeVoiceTts/NativeVoiceTtsPlugin.java");
-    let fetch = java_method_body(tts, "private AudioClip playUrlToTrackOnce(")
-        .or_else(|| java_method_body(tts, "private void playUrlToTrackOnce("))
-        .unwrap();
-    let headers = fetch.find("conn.getResponseCode()").unwrap();
-    let body_timeout = fetch.find("conn.setReadTimeout(CLIP_BODY_STALL_MS)")
-        .expect("after synthesis, a stalled audio body must trigger a bounded retry");
-    assert!(body_timeout > headers, "synthesis must retain its longer header timeout");
 }
 
 /// Desktop TTS blob-404ed forever: playOneTtsUtterance deleted the

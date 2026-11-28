@@ -10,8 +10,8 @@ import java.util.Locale;
  * and credential slots are namespaced per origin so nothing transfers
  * between servers on a switch.
  *
- * <p>Pure Java (no Android imports) so the behavior runs under the cargo
- * {@code javac} fixture harness; see {@code ServerSettingBehaviorTest}.
+ * <p>Pure Java (no Android imports) so the behavior runs in plain JVM unit
+ * tests; see {@code ServerUrlSettingTest}.
  */
 public final class ServerUrlSetting {
     private ServerUrlSetting() {

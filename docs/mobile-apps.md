@@ -183,7 +183,7 @@ Handheld voice mode uses `VOICE_COMMUNICATION` + session-held speakerphone routi
 **Goal**: App appears on AA head unit as a voice-only interface.
 
 **Done:** native `CarAppService` / `VoiceSession` / `VoiceScreen`, Android Auto RMS voice path, REST chat/TTS, DHU/emulator testing path.
-**Failure bounds** (pure decisions in `car/CarVoicePolicy`, run under `javac` by `car_voice_failure_modes`): a negative `AudioRecord.read` stops capture and empty reads back off one frame with rate-limited logging; one turn runs at a time with at most one pending utterance (newer speech replaces it); the TTS drain waits only for audio still inside the `AudioTrack` buffer; expired `/tts_stream` tokens renew at most `MAX_TTS_OPENS` times with backoff; screen destroy stops capture and shuts down both executors.  
+**Failure bounds** (pure decisions in `car/CarVoicePolicy`, covered by the Android JVM unit test `CarVoiceFailureModesTest`): a negative `AudioRecord.read` stops capture and empty reads back off one frame with rate-limited logging; one turn runs at a time with at most one pending utterance (newer speech replaces it); the TTS drain waits only for audio still inside the `AudioTrack` buffer; expired `/tts_stream` tokens renew at most `MAX_TTS_OPENS` times with backoff; screen destroy stops capture and shuts down both executors.  
 **Not done for production:** `HostValidator` is still `ALLOW_ALL_HOSTS_VALIDATOR` (local/DHU only); real AA requires Play-trusted install + production host allowlist (see distribution section below).
 
 1. Implement `CarAppService` in Java:
@@ -458,7 +458,7 @@ Product flavors configure `server_url` string resource:
 | `android/.../NativeSecureKeyPlugin.java` | Modify — origin-scoped credential/key pref slots; pending-unlock origin guard; cache clear on server change |
 | `android/.../util/ClientLogReporter.java` | Modify — per-call origin resolution for report uploads |
 | `android/.../car/VoiceScreen.java` | Modify — per-turn (capture at turn start) origin for /stt /chat /tts |
-| `chatbot-server/tests/fixtures/ServerSettingBehaviorTest.java` | Create — javac behavior fixture for the selection policy (run by `distribution.rs`) |
+| `android/app/src/test/java/com/chatbot/app/util/ServerUrlSettingTest.java` | JUnit tests for the selection policy (Android unit suite) |
 | `static/voice-capture.js` | Modify — shared `SileroUtteranceGate` for native and desktop capture (`NativeMicUtteranceVAD`, `DesktopUtteranceVAD`); constructed by `static/chat.js` for voice-mode TTS and native bridge |
 | `static/deps/vad/` | Create — Silero VAD WASM assets |
 | `.gitignore` | Modify — exclude Capacitor build artifacts |

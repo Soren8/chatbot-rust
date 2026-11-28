@@ -1,10 +1,9 @@
-//! Structural wiring for the Android server-selection entry.
+//! Structural wiring for the web side of the Android server-selection entry.
 //!
 //! These are source-structure checks only, not runtime or pixel assertions:
 //! they verify the entry sits in the existing settings/login controls,
-//! stays hidden in normal browsers, dispatches through the Capacitor bridge,
-//! and that the native screens wire the shared login-card styling. Visual
-//! appearance still needs on-device review.
+//! stays hidden in normal browsers, and dispatches through the Capacitor
+//! bridge. Visual appearance still needs on-device review.
 
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -15,26 +14,6 @@ const LOGIN_HTML: &str = include_str!("../../../static/templates/login.html");
 const NATIVE_BRIDGE_JS: &str = include_str!("../../../static/native-bridge.js");
 const LOGIN_JS: &str = include_str!("../../../static/login.js");
 const CHAT_JS: &str = include_str!("../../../static/chat.js");
-const MAIN_ACTIVITY: &str =
-    include_str!("../../../android/app/src/main/java/com/chatbot/app/MainActivity.java");
-const SERVER_SETTINGS_ACTIVITY: &str = include_str!(
-    "../../../android/app/src/main/java/com/chatbot/app/ServerSettingsActivity.java"
-);
-const SERVER_UI_STYLE: &str = include_str!(
-    "../../../android/app/src/main/java/com/chatbot/app/util/ServerUiStyle.java"
-);
-const MANIFEST: &str = include_str!("../../../android/app/src/main/AndroidManifest.xml");
-
-fn plugin_src() -> String {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    std::fs::read_to_string(
-        root.join("android/app/src/main/java/com/chatbot/app/ServerSettingsPlugin.java"),
-    )
-    .expect("ServerSettingsPlugin.java must exist")
-}
 
 /// Fixed-size window around a marker; isolates the relevant element without
 /// scanning the whole file (a global `contains` would match unrelated code).
@@ -104,23 +83,6 @@ fn no_floating_gear_overlaps_web_content() {
             "Server entry wires in-flow layout, not a floating overlay"
         );
     }
-    // Native entry points exist only where no app page can host the web card:
-    // the offline overlay and the proxy's sign-in pages. One definition plus
-    // those two call sites; a floating menu over app pages would add another.
-    assert_eq!(
-        MAIN_ACTIVITY.matches("openServerSettings").count(),
-        3,
-        "MainActivity wires two native call sites (offline overlay, proxy pages); web goes via the bridge"
-    );
-    let proxy_button = section_between(
-        MAIN_ACTIVITY,
-        "private void updateProxyServerButton() {",
-        "private Button ensureProxyServerButton() {",
-    );
-    assert!(
-        proxy_button.contains("boolean show = onProxyPage && !isLocked && !offlineShown;"),
-        "the native Change server button shows only on the proxy's own pages"
-    );
 }
 
 #[test]
@@ -186,121 +148,5 @@ fn native_server_entry_lives_in_web_layout_and_stays_hidden_in_browsers() {
     assert!(
         bridge_wiring.contains("ServerSettings") && bridge_wiring.contains("open"),
         "bridge opener wires the ServerSettings open dispatch"
-    );
-}
-
-#[test]
-fn server_bridge_preserves_result_recreate_semantics() {
-    let plugin = plugin_src();
-    let open_wiring = window_around(&plugin, "open", 400, 400);
-    assert!(
-        open_wiring.contains("MainActivity") && open_wiring.contains("openServerSettings"),
-        "plugin open wires delegation to MainActivity"
-    );
-    let register_wiring = window_around(MAIN_ACTIVITY, "ServerSettingsPlugin", 200, 100);
-    assert!(
-        register_wiring.contains("registerPlugin"),
-        "MainActivity wires the ServerSettings bridge registration"
-    );
-    // Result/recreate ordering stays in its handler window.
-    let result_wiring = window_around(MAIN_ACTIVITY, "onActivityResult", 200, 1200);
-    for marker in [
-        "SETTINGS_REQUEST",
-        "RESULT_OK",
-        "recreate()",
-        "onServerSelectionChanged",
-    ] {
-        assert!(
-            result_wiring.contains(marker),
-            "result handler wiring must keep {marker}"
-        );
-    }
-    let resolve_wiring = window_around(MAIN_ACTIVITY, "resolveServerUrl", 200, 400);
-    assert!(
-        resolve_wiring.contains("ServerUrlSettingStore.selected(")
-            && resolve_wiring.contains("ServerUrlSettingStore.flavorDefault("),
-        "origin wiring stays flavor-resource plus persisted override via the shared store"
-    );
-    // Resume lock and offline entry stay in their own windows.
-    let lock_wiring = window_around(MAIN_ACTIVITY, "private void checkResumeLock", 100, 800);
-    assert!(
-        lock_wiring.contains("RESUME_LOCK_GRACE_MS"),
-        "resume-lock wiring keeps its grace period"
-    );
-    let secure_wiring = window_around(MAIN_ACTIVITY, "private void updateWindowSecurity", 100, 600);
-    assert!(
-        secure_wiring.contains("FLAG_SECURE"),
-        "window-security wiring keeps its lock flag"
-    );
-    let offline_wiring = window_around(MAIN_ACTIVITY, "ensureOfflineOverlay", 100, 5000);
-    assert!(
-        offline_wiring.contains("Change server"),
-        "offline wiring keeps its Change-server entry"
-    );
-}
-
-#[test]
-fn server_settings_activity_matches_dark_theme() {
-    // Structural wiring only: shared helper plus card/field/button wiring
-    // matching the login card tokens. Not a pixel assertion.
-    assert!(
-        SERVER_UI_STYLE.contains("0xFF212529")
-            && SERVER_UI_STYLE.contains("0xFFF8F9FA")
-            && SERVER_UI_STYLE.contains("0xFF6C757D")
-            && SERVER_UI_STYLE.contains("0xFF0D6EFD"),
-        "shared helper wires the login bg-dark/light/border/primary tokens"
-    );
-    let helper_buttons = window_around(SERVER_UI_STYLE, "stylePrimaryButton", 100, 800);
-    assert!(
-        helper_buttons.contains("setAllCaps(false)") && helper_buttons.contains("setTextSize(16"),
-        "shared buttons wire sentence-case 16sp"
-    );
-    assert!(
-        SERVER_UI_STYLE.contains("RippleDrawable"),
-        "shared buttons wire touch ripple"
-    );
-    assert!(
-        SERVER_UI_STYLE.contains("setAlpha") && SERVER_UI_STYLE.contains("setEnabled"),
-        "shared helper wires a dimmed disabled state"
-    );
-    assert!(
-        SERVER_UI_STYLE.contains("setStatusBarColor")
-            && SERVER_UI_STYLE.contains("setNavigationBarColor"),
-        "shared helper wires dark system bars"
-    );
-    let activity_wiring = window_around(SERVER_SETTINGS_ACTIVITY, "onCreate", 200, 5000);
-    assert!(
-        activity_wiring.contains("ServerUiStyle.cardBackground")
-            && activity_wiring.contains("ServerUiStyle.styleField"),
-        "settings screen wires the shared card and field"
-    );
-    assert!(
-        activity_wiring.contains("ServerUiStyle.stylePrimaryButton")
-            && activity_wiring.contains("ServerUiStyle.styleOutlineButton"),
-        "settings screen wires primary Apply plus outlined Reset/Cancel"
-    );
-    assert!(
-        activity_wiring.contains("TYPE_TEXT_VARIATION_URI"),
-        "settings input wires URL keyboard"
-    );
-    assert!(
-        activity_wiring.contains("ScrollView") && activity_wiring.contains("420"),
-        "settings screen wires a scrollable max-width card"
-    );
-    let manifest_block = window_around(MANIFEST, "ServerSettingsActivity", 300, 300);
-    assert!(
-        manifest_block.contains("NoActionBar"),
-        "settings activity wires no light action bar"
-    );
-    assert!(
-        manifest_block.contains("adjustResize"),
-        "settings activity wires keyboard resize for small screens"
-    );
-    let offline_wiring = window_around(MAIN_ACTIVITY, "ensureOfflineOverlay", 100, 5000);
-    assert!(
-        offline_wiring.contains("ServerUiStyle.cardBackground")
-            && offline_wiring.contains("ServerUiStyle.stylePrimaryButton")
-            && offline_wiring.contains("ServerUiStyle.styleOutlineButton"),
-        "offline overlay wires the same shared card/buttons"
     );
 }

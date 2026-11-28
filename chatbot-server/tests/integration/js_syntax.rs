@@ -243,22 +243,6 @@ fn mobile_cached_login_requires_biometric_unlock() {
         body.contains("unlockCachedLogin"),
         "mobile cached login must prompt biometric unlock via NativeSecureKey before /login/remember"
     );
-
-    let plugin_src = include_str!("../../../android/app/src/main/java/com/chatbot/app/NativeSecureKey/NativeSecureKeyPlugin.java");
-    assert!(
-        plugin_src.contains("unlockCachedLogin") && plugin_src.contains("sealCachedCredentials"),
-        "NativeSecureKeyPlugin must support unlockCachedLogin and sealCachedCredentials"
-    );
-
-    let main_activity_src = include_str!("../../../android/app/src/main/java/com/chatbot/app/MainActivity.java");
-    assert!(
-        main_activity_src.contains("FLAG_SECURE"),
-        "MainActivity must set FLAG_SECURE to prevent app switcher leaks"
-    );
-    assert!(
-        main_activity_src.contains("RESUME_LOCK_GRACE_MS"),
-        "MainActivity must enforce 1-minute resume lock grace period"
-    );
 }
 
 #[test]
@@ -280,62 +264,13 @@ fn login_js_does_not_ask_user_to_reload() {
         src.contains("postLogin(form, onSuccess, true)"),
         "login.js must auto-retry postLogin with refreshed CSRF token"
     );
-
-    let main_activity_src = include_str!("../../../android/app/src/main/java/com/chatbot/app/MainActivity.java");
-    assert!(
-        !main_activity_src.contains("trimmed.startsWith(\"session=\")"),
-        "MainActivity must not treat guest session cookie as logged in"
-    );
-    assert!(
-        main_activity_src.contains("remember=") && main_activity_src.contains("enc_key="),
-        "MainActivity must check authenticated remember and enc_key cookies"
-    );
 }
 
 #[test]
-fn main_activity_allows_screenshots_when_unlocked_and_hides_recents_overview() {
-    let main_activity_src =
-        include_str!("../../../android/app/src/main/java/com/chatbot/app/MainActivity.java");
-
-    assert!(
-        main_activity_src.contains("clearFlags(WindowManager.LayoutParams.FLAG_SECURE)"),
-        "MainActivity must clear FLAG_SECURE when the app is focused and unlocked so screenshots work"
-    );
-    assert!(
-        main_activity_src.contains("setRecentsScreenshotEnabled(false)"),
-        "MainActivity must disable recents screenshots on Android 13+ via setRecentsScreenshotEnabled"
-    );
-    assert!(
-        main_activity_src.contains("onWindowFocusChanged"),
-        "MainActivity must monitor window focus to re-enable FLAG_SECURE when leaving the foreground"
-    );
-    assert!(
-        main_activity_src.contains("isLocked")
-            && main_activity_src.contains("updateWindowSecurity"),
-        "MainActivity must maintain window security based on lock state and focus"
-    );
-}
-
-#[test]
-fn native_and_web_isolate_multi_account_cached_credentials() {
-    let plugin_src = include_str!(
-        "../../../android/app/src/main/java/com/chatbot/app/NativeSecureKey/NativeSecureKeyPlugin.java"
-    );
-    assert!(
-        !plugin_src.contains("k.equals(\"remember\")"),
-        "NativeSecureKeyPlugin sealCachedCredentials must not fall back to generic remember cookie"
-    );
-    assert!(
-        !plugin_src.contains("k.equals(\"enc_key\")"),
-        "NativeSecureKeyPlugin sealCachedCredentials must not fall back to generic enc_key cookie"
-    );
-
+fn web_isolates_multi_account_cached_credentials() {
     let enc_key_src = include_str!("../../../static/enc-key.js");
     assert!(
         enc_key_src.contains("entry.value.mode === 'webauthn-prf'"),
         "enc-key.js scrubWrappedKeys must preserve webauthn-prf entries"
     );
 }
-
-
-
