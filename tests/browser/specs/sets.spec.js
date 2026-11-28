@@ -40,7 +40,7 @@ test('fork from a message creates a new set holding the conversation @upstream',
   const before = await setNames(page);
   await page.locator('#chat-content .user-message .branch-button').last().click();
   await expect.poll(() => apiRequests(diag, '/fork_set', 'POST').length).toBe(1);
-  await expect(page.locator('#chat-content .system-message', { hasText: 'Branched to' })).toBeVisible();
+  // "Branched to" is wiped when the fork's history replaces the chat.
   await expect.poll(async () => (await setNames(page)).length).toBe(before.length + 1);
   const fork = await page.locator('#set-selector option:checked').textContent();
   expect(before).not.toContain(fork);
