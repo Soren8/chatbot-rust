@@ -3483,6 +3483,9 @@ $(document).ready(function() {
     }
 
     window.loadChatSets = loadSets;
+    // Top-level helpers (rename, delete, fork, regenerate, 409 recovery) call
+    // loadSets by name; only logged-in pages define it.
+    window.loadSets = loadSets;
 
     $('#set-selector').on('change', function() {
       const $opt = $(this).find('option:selected');
