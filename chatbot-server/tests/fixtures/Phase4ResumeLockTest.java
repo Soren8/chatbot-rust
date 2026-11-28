@@ -35,6 +35,7 @@ public class Phase4ResumeLockTest {
     String resolveServerUrl() { return "https://server.example"; }
     boolean hasWindowFocus() { return true; }
     void updateWindowSecurity(boolean focused) {}
+    void updateProxyServerButton() {}
 
     /* SHIPPED_METHODS */
 

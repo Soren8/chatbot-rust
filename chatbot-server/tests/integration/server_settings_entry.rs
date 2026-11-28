@@ -104,13 +104,22 @@ fn no_floating_gear_overlaps_web_content() {
             "Server entry wires in-flow layout, not a floating overlay"
         );
     }
-    // Entry points are the web card plus the offline overlay: one definition
-    // plus one MainActivity call site (offline); a floating menu would add a
-    // second call site.
+    // Native entry points exist only where no app page can host the web card:
+    // the offline overlay and the proxy's sign-in pages. One definition plus
+    // those two call sites; a floating menu over app pages would add another.
     assert_eq!(
         MAIN_ACTIVITY.matches("openServerSettings").count(),
-        2,
-        "MainActivity wires a single native call site (offline overlay); web goes via the bridge"
+        3,
+        "MainActivity wires two native call sites (offline overlay, proxy pages); web goes via the bridge"
+    );
+    let proxy_button = section_between(
+        MAIN_ACTIVITY,
+        "private void updateProxyServerButton() {",
+        "private Button ensureProxyServerButton() {",
+    );
+    assert!(
+        proxy_button.contains("boolean show = onProxyPage && !isLocked && !offlineShown;"),
+        "the native Change server button shows only on the proxy's own pages"
     );
 }
 
