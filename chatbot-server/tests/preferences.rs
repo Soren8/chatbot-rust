@@ -4,17 +4,11 @@ use axum::{
 };
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_server::{build_router, resolve_static_root};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 use std::{env, fs};
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
 
 #[tokio::test]
 async fn preferences_persistence() {
@@ -89,9 +83,7 @@ async fn preferences_persistence() {
     ).await.unwrap();
     let home_body = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
     let home_html = std::str::from_utf8(&home_body).unwrap();
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     let enc_key = common::derive_encryption_key_header(username, password);

@@ -1,0 +1,490 @@
+'use strict';
+// Voice-mode session and voice-turn behavior on the REAL owned unit
+// (static/voice-mode.js) with the real voice lifecycle, transition gate,
+// voice-text policy and chat request tracker. Native mic, wake lock, STT
+// transport, timers and DOM sinks are fakes at the leaf.
+// usage: node voice_mode_session_test.js <static dir> <session|turns>
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+const dir = path.resolve(process.argv[2] || '');
+const group = process.argv[3];
+assert(dir && (group === 'session' || group === 'turns'),
+  'usage: node voice_mode_session_test.js <static dir> <session|turns>');
+const VoiceMode = require(path.join(dir, 'voice-mode.js'));
+const lifecycleMod = require(path.join(dir, 'voice-lifecycle.js'));
+const voiceEvents = require(path.join(dir, 'voice-events.js'));
+const voiceText = require(path.join(dir, 'voice-text.js'));
+const conversationState = require(path.join(dir, 'conversation-state.js'));
+assert.equal(typeof VoiceMode.createVoiceMode, 'function', 'voice-mode.js must export createVoiceMode');
+
+async function flush() {
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function rig(opts) {
+  opts = opts || {};
+  const s = {
+    clock: 10000, active: false, hidden: !!opts.hidden, ui: [], appended: [], reports: [],
+    prefs: [], native: [], wakeLocks: [], bridges: [], timers: [], stopAlls: [], sttAbort: null,
+    sttCalls: [], sent: [], inputs: [], scrolls: [], regenerations: [], amends: [], finalized: 0,
+    activityStops: 0, quietAborts: 0, order: [],
+    appData: { loggedIn: true, voiceMode: !!opts.wanted },
+    lastUser: opts.lastUser === undefined ? { id: 'user-1' } : opts.lastUser,
+    ai: opts.ai === undefined ? { id: 'ai-1' } : opts.ai,
+  };
+  const lifecycle = lifecycleMod.createVoiceLifecycle({
+    now: () => s.clock, createAudio: () => null, isVoiceModeActive: () => s.active,
+  });
+  const chatRequests = conversationState.createChatRequestTracker();
+  const nativeMic = opts.native === false ? null : {
+    requestPermission: async () => {
+      s.native.push('permission');
+      return { granted: opts.permission !== 'denied' };
+    },
+    enterVoiceRoute: async () => {
+      s.native.push('enterRoute');
+      return opts.focusDenied ? { focusDenied: true } : { active: true };
+    },
+    exitVoiceRoute: async () => { s.native.push('exitRoute'); },
+  };
+  const startFailures = (opts.startFailures || []).slice();
+  const deps = {
+    voicePathReady: () => true,
+    useNativeMic: () => opts.native !== false,
+    nativeMic: () => nativeMic,
+    getRecoverNativeVoice: () => (opts.recover ? async () => { s.native.push('recover'); } : null),
+    createNativeBridge(registry, onError) {
+      const bridge = {
+        registry, onError, started: false, stops: 0, capture: false, completed: false,
+        completedBinding: null, utteranceStartedAt: 0,
+        async start() {
+          s.native.push('bridgeStart');
+          const failure = startFailures.shift();
+          if (failure) throw new Error(failure);
+          bridge.started = true;
+        },
+        async stop() { bridge.stops++; },
+        async reinitialize() {},
+        hasSpeechCapture: () => bridge.capture,
+        takeSpeechPcm16() { bridge.capture = false; return new Int16Array(4000); },
+        hasCompletedSpeechCapture: () => bridge.completed,
+      };
+      s.bridges.push(bridge);
+      return bridge;
+    },
+    getUserMedia: async () => { throw new Error('desktop capture is not used in this rig'); },
+    createDesktopVAD: async () => { throw new Error('desktop capture is not used in this rig'); },
+    isActive: () => s.active,
+    setActive(on) { s.active = on; },
+    getAppData: () => s.appData,
+    withCsrfAsync: async headers => Object.assign({ 'X-CSRF-Token': 't' }, headers),
+    withCsrf: headers => Object.assign({ 'X-CSRF-Token': 't' }, headers),
+    request: async (url, init) => { s.prefs.push({ url, init, body: JSON.parse(init.body) }); return { ok: true }; },
+    getWakeLock: () => (opts.noWakeLock ? null : {
+      request: async type => {
+        const lock = { type, released: false, listeners: {},
+          release() { lock.released = true; },
+          addEventListener(name, fn) { lock.listeners[name] = fn; } };
+        s.wakeLocks.push(lock);
+        return lock;
+      },
+    }),
+    isDocumentHidden: () => s.hidden,
+    setVoiceUi(active) { s.ui.push(active); },
+    appendMessage(text, cls) { s.appended.push({ text, cls }); },
+    reportVoice(kind, msg) { s.reports.push(kind + ':' + msg); },
+    reportVoiceThrottled(key, windowMs, kind, msg) { s.reports.push(kind + ':' + msg); },
+    log() {},
+    stopAllTtsPlayback(stopOpts) { s.stopAlls.push(stopOpts || null); s.order.push('stopAll'); lifecycle.stopAllPlayback(stopOpts); },
+    voiceLifecycle: lifecycle,
+    transitionGate: voiceEvents.createTransitionGate(),
+    syncSendButtonState() {},
+    getSttAbort: () => s.sttAbort,
+    setSttAbort(controller) { s.sttAbort = controller; },
+    createAbortController: () => new AbortController(),
+    setTimeout(fn, ms) { s.timers.push({ fn, ms, cancelled: false }); return s.timers.length; },
+    clearTimeout(id) { if (s.timers[id - 1]) s.timers[id - 1].cancelled = true; },
+    now: () => s.clock,
+    nativeAudio: {
+      SPEECH_MIN_PCM_BYTES: 4000, NATIVE_MIC_SAMPLE_RATE: 16000,
+      encodeAudioForStt: async pcm => ({ blob: { size: pcm.length * 2 }, filename: 'recording.wav' }),
+    },
+    postVoiceSttXhr(url, buildOptions) {
+      const call = deferred();
+      call.url = url;
+      call.options = buildOptions();
+      s.sttCalls.push(call);
+      return call.promise;
+    },
+    createFormData() {
+      const fields = [];
+      return { fields, append(name, value, filename) { fields.push([name, value, filename]); } };
+    },
+    appendVoiceSetId(form, binding) { form.append('set_id', binding.setId); },
+    isLiveVoiceBinding: binding => !!binding && binding.live !== false,
+    voiceText,
+    chatRequests,
+    isSendButtonGenerating: () => false,
+    lastUserMessage: () => s.lastUser,
+    nextAiMessage: () => s.ai,
+    applyVoiceAmend(user, extra) { s.amends.push(extra); s.order.push('amend'); return 'first part ' + extra; },
+    liveUserPairIndex: () => 3,
+    appendAiPlaceholder() {},
+    performRegeneration(ai, text, pairIndex) { s.regenerations.push({ ai, text, pairIndex }); },
+    setUserInput(text) { s.inputs.push(text); },
+    sendMessage(sendOpts) { s.sent.push(sendOpts || null); s.order.push('send'); },
+    scrollToBottom() { s.scrolls.push(true); s.order.push('scroll'); },
+    abortChatRequestQuietly() { s.quietAborts++; chatRequests.abortQuietly(); },
+    finalizeInterruptedReply() { s.finalized++; },
+    stopActivity() { s.activityStops++; },
+  };
+  const voiceMode = VoiceMode.createVoiceMode(deps);
+  function runTimers(filter) {
+    const pending = s.timers.filter(t => !t.cancelled && !t.ran && (!filter || filter(t)));
+    pending.forEach(t => { t.ran = true; t.fn(); });
+    return pending.length;
+  }
+  return { voiceMode, s, lifecycle, chatRequests, runTimers };
+}
+
+async function startedRig(opts) {
+  const r = rig(Object.assign({ wanted: true }, opts));
+  await r.voiceMode.start();
+  await flush();
+  assert.equal(r.s.active, true, 'rig session must start');
+  return r;
+}
+
+const binding = { setId: 'set-A' };
+
+const sessionCases = [
+  ['one voice-mode tap prompts for the microphone and starts after the grant', async () => {
+    const r = rig();
+    await r.voiceMode.start();
+    await flush();
+    assert.deepEqual(r.s.native, ['permission', 'enterRoute', 'bridgeStart']);
+    assert.equal(r.s.active, true);
+    assert.deepEqual(r.s.ui, [true]);
+    assert.deepEqual(r.s.prefs.map(p => [p.url, p.body]), [['/update_preferences', { voice_mode: true }]]);
+    assert.equal(r.s.bridges[0].registry.isCurrent(r.s.bridges[0]), true, 'started bridge owns the recorder');
+    assert.deepEqual(r.s.appended, []);
+  }],
+  ['microphone denial is shown and never retried', async () => {
+    const r = rig({ permission: 'denied' });
+    await r.voiceMode.start();
+    await flush();
+    assert.deepEqual(r.s.native, ['permission', 'exitRoute'], 'denied permission never starts capture');
+    assert.equal(r.s.active, false);
+    assert.deepEqual(r.s.timers, [], 'denial schedules no retry');
+    assert.deepEqual(r.s.appended, [{ text: 'Microphone access denied: Microphone permission denied', cls: 'error-message' }]);
+    assert.equal(r.s.appData.voiceMode, false, 'denial turns the preference off');
+    assert.deepEqual(r.s.prefs.map(p => p.body.voice_mode), [true, false]);
+  }],
+  ['denied audio focus aborts voice mode without retrying', async () => {
+    const r = rig({ focusDenied: true });
+    await r.voiceMode.start();
+    await flush();
+    assert.deepEqual(r.s.bridges, [], 'no capture without audio focus');
+    assert.deepEqual(r.s.timers, [], 'focus denial schedules no retry');
+    assert.equal(r.s.active, false);
+    assert.deepEqual(r.s.appended.map(m => m.text), ['Voice mode failed: Audio focus denied']);
+    assert(r.s.native.includes('exitRoute'), 'route is released');
+  }],
+  ['a transient start failure retries with backoff after native cleanup', async () => {
+    const r = rig({ startFailures: ['mic busy'], recover: true });
+    await r.voiceMode.start();
+    await flush();
+    assert.equal(r.s.active, false);
+    assert.deepEqual(r.s.appended, [], 'a retried failure is not shown');
+    assert.deepEqual(r.s.timers.map(t => t.ms), [400]);
+    assert.equal(r.runTimers(), 1);
+    await flush();
+    assert.equal(r.s.bridges.length, 2, 'retry starts a fresh bridge');
+    assert.equal(r.s.active, true, 'retry restores voice mode without a second tap');
+    assert(r.s.native.indexOf('recover') > r.s.native.indexOf('bridgeStart'), 'retry clears leftover native capture first');
+  }],
+  ['an explicit stop cancels a pending start retry', async () => {
+    const r = rig({ startFailures: ['mic busy'] });
+    await r.voiceMode.start();
+    await flush();
+    assert.equal(r.s.timers.length, 1);
+    r.voiceMode.stop();
+    r.runTimers();
+    await flush();
+    assert.equal(r.s.bridges.length, 1, 'retry after stop must not start capture');
+    assert.equal(r.s.active, false);
+  }],
+  ['turning the preference off cancels a pending start retry', async () => {
+    const r = rig({ startFailures: ['mic busy'] });
+    await r.voiceMode.start();
+    await flush();
+    r.s.appData.voiceMode = false;
+    r.runTimers();
+    await flush();
+    assert.equal(r.s.bridges.length, 1, 'retry must not restore voice mode the user turned off');
+  }],
+  ['speakerphone route and screen wake lock are held for the session; barge-in keeps both', async () => {
+    const r = await startedRig();
+    assert.deepEqual(r.s.wakeLocks.map(l => l.type), ['screen']);
+    r.lifecycle.beginNativePlayback({}, () => {});
+    r.voiceMode.handleBargeIn();
+    assert.deepEqual(r.s.stopAlls, [{ preserveListen: true }], 'barge-in stops TTS only');
+    assert.equal(r.lifecycle.isTtsActive(), false);
+    assert(!r.s.native.includes('exitRoute'), 'barge-in keeps the speakerphone route');
+    assert.equal(r.s.wakeLocks[0].released, false, 'barge-in keeps the screen awake');
+    assert.equal(r.s.active, true);
+    assert.equal(r.s.bridges[0].stops, 0, 'barge-in keeps capture running');
+  }],
+  ['stop releases route, wake lock, capture, STT upload and TTS', async () => {
+    const r = await startedRig();
+    const stt = r.s.sttAbort;
+    r.lifecycle.beginNativePlayback({}, () => {});
+    r.voiceMode.stop();
+    await flush();
+    assert.equal(r.s.active, false);
+    assert(r.s.native.includes('exitRoute'));
+    assert.equal(r.s.wakeLocks[0].released, true);
+    assert.equal(r.s.bridges[0].stops, 1);
+    assert.equal(stt.signal.aborted, true, 'in-flight STT is aborted');
+    assert.deepEqual(r.s.stopAlls, [null], 'stop halts TTS with the shared full stop');
+    assert.equal(r.lifecycle.isTtsActive(), false);
+    assert.deepEqual(r.s.ui, [true, false]);
+    assert.equal(r.s.appData.voiceMode, false);
+    assert.deepEqual(r.s.prefs.map(p => p.body.voice_mode), [true, false]);
+  }],
+  ['lock-screen stop applies once per transition and invalidates a waiting start', async () => {
+    const r = await startedRig();
+    r.voiceMode.stop(7);
+    r.voiceMode.stop(7);
+    assert.equal(r.s.reports.filter(m => m === 'VOICE:voice session stopped').length, 1, 'duplicate delivery applies once');
+
+    const waiting = rig({ wanted: true });
+    const nativeStart = waiting.voiceMode.start();
+    waiting.voiceMode.stop(1);
+    await nativeStart;
+    await flush();
+    assert.equal(waiting.s.active, false, 'a start waiting on permission never activates after stop');
+    assert(waiting.s.bridges.every(b => b.stops === 1 && !b.registry.isCurrent(b)),
+      'a superseded start releases its capture');
+    assert(!waiting.s.ui.includes(true), 'voice mode never shows active');
+  }],
+  ['wake lock waits for a visible page and is reacquired on return', async () => {
+    const r = rig({ hidden: true });
+    await r.voiceMode.start();
+    await flush();
+    assert.equal(r.s.wakeLocks.length, 0, 'hidden page requests no wake lock');
+    r.s.hidden = false;
+    r.voiceMode.onVisibilityChange(false);
+    await flush();
+    assert.equal(r.s.wakeLocks.length, 1, 'visible page reacquires the screen lock');
+  }],
+  ['voice mode resumes after a reload when the account wants it, after native cleanup', async () => {
+    const r = rig({ wanted: true, recover: true });
+    r.voiceMode.recoverAndMaybeResume();
+    await flush();
+    assert.deepEqual(r.s.native, ['recover', 'permission', 'enterRoute', 'bridgeStart']);
+    assert.equal(r.s.active, true);
+
+    const off = rig({ wanted: false, recover: true });
+    off.voiceMode.recoverAndMaybeResume();
+    await flush();
+    assert.deepEqual(off.s.native, ['recover'], 'no resume when the account turned voice mode off');
+  }],
+  ['page replacement releases native capture, route and playback', async () => {
+    const calls = [];
+    const mic = {
+      stop: async () => { calls.push('micStop'); },
+      exitVoiceRoute: async () => { calls.push('exitRoute'); throw new Error('already released'); },
+    };
+    const tts = { stop: async () => { calls.push('ttsStop'); } };
+    await VoiceMode.releaseNativeVoice(mic, tts);
+    assert.deepEqual(calls.sort(), ['exitRoute', 'micStop', 'ttsStop']);
+  }],
+  ['a phone call pauses capture and TTS without turning voice mode off; the call end resumes', async () => {
+    const r = await startedRig({ recover: true });
+    const stt = r.s.sttAbort;
+    r.voiceMode.pauseForPhoneCall(5);
+    r.voiceMode.pauseForPhoneCall(5);
+    assert.equal(r.s.bridges[0].stops, 1, 'pause stops capture once');
+    assert.deepEqual(r.s.stopAlls, [null], 'pause halts TTS once');
+    assert.equal(stt.signal.aborted, true);
+    assert.equal(r.s.appData.voiceMode, true, 'pause keeps voice mode wanted');
+    assert.deepEqual(r.s.prefs.map(p => p.body.voice_mode), [true], 'pause does not persist off');
+    r.voiceMode.resumeAfterPhoneCall(6);
+    await flush();
+    assert.equal(r.s.bridges.length, 2, 'call end restarts capture');
+    assert.equal(r.s.bridges[1].started, true);
+    assert.equal(r.s.active, true);
+    r.voiceMode.pauseForPhoneCall(5);
+    assert.equal(r.s.bridges[1].stops, 0, 'a reordered stale pause never stops the resumed session');
+  }],
+  ['push-to-talk permission helper fails closed on deny', async () => {
+    await VoiceMode.ensureNativeMicPermission({ requestPermission: async () => ({ granted: true }) });
+    await assert.rejects(VoiceMode.ensureNativeMicPermission({ requestPermission: async () => ({ granted: false }) }),
+      /Microphone permission denied/);
+    await VoiceMode.ensureNativeMicPermission(null);
+  }],
+];
+
+async function speak(r, text, opts) {
+  opts = opts || {};
+  const bridge = r.s.bridges[r.s.bridges.length - 1];
+  bridge.capture = true;
+  const pending = r.voiceMode.handleSpeechEnd(undefined, opts.binding || binding);
+  await flush();
+  const call = r.s.sttCalls[r.s.sttCalls.length - 1];
+  return { pending, call, respond: async (body) => {
+    call.resolve(Object.assign({ status: 200, responseText: JSON.stringify({ text }) }, body || {}));
+    await pending;
+    await flush();
+  } };
+}
+
+const turnsCases = [
+  ['STT uploads the captured utterance with the conversation and logs the measured uplink', async () => {
+    const r = await startedRig();
+    const turn = await speak(r, 'hello there');
+    assert.equal(turn.call.url, '/stt');
+    assert.deepEqual(turn.call.options.body.fields.map(f => f[0]), ['set_id', 'audio']);
+    assert.equal(turn.call.options.body.fields[0][1], 'set-A');
+    assert.equal(turn.call.options.signal, r.s.sttAbort.signal, 'upload is abortable by voice-mode stop');
+    await turn.respond({ net: { bytes: 4000, upMs: 100 } });
+    assert(r.s.reports.includes('VOICE:STT net: bytes=4000 upMs=100 upKbps=320.0'), r.s.reports.join('\n'));
+    assert.deepEqual(r.s.inputs, ['hello there']);
+    assert.equal(r.s.sent.length, 1);
+  }],
+  ['an STT upload failure is shown in the chat', async () => {
+    const r = await startedRig();
+    const turn = await speak(r, '');
+    turn.call.reject(new Error('request failed (502)'));
+    await turn.pending;
+    assert.deepEqual(r.s.appended, [{ text: 'Voice input failed (request failed (502)). Try again.', cls: 'error-message' }]);
+  }],
+  ['a user stop during the upload stays silent and drops the response', async () => {
+    const r = await startedRig();
+    const aborted = await speak(r, '');
+    r.voiceMode.stop();
+    const abortError = new Error('aborted');
+    abortError.name = 'AbortError';
+    aborted.call.reject(abortError);
+    await aborted.pending;
+    assert.deepEqual(r.s.appended, [], 'user stop is not a failure');
+
+    const late = await startedRig();
+    const turn = await speak(late, 'too late');
+    late.voiceMode.stop();
+    await turn.respond();
+    assert.deepEqual(late.s.sent, [], 'a response after stop must not send');
+    assert(late.s.reports.includes('VOICE:STT response discarded: session ended mid-upload'));
+  }],
+  ['a turn after the amend window interrupts the reply and sends a new message', async () => {
+    const r = await startedRig();
+    r.chatRequests.begin();
+    r.voiceMode.submitUtterance('new topic', { lastSpeechEndedAt: 10000, utteranceStartedAt: 12001 }, binding);
+    assert.equal(r.s.finalized, 1, 'the interrupted reply is finalized');
+    assert.equal(r.chatRequests.isGenerating(), false, 'the in-flight /chat is aborted');
+    assert.deepEqual(r.s.stopAlls, [null], 'the reply TTS is stopped');
+    assert.deepEqual(r.s.inputs, ['new topic']);
+    assert.deepEqual(r.s.order.slice(-2), ['send', 'scroll'], 'the new turn is pinned into view after send');
+  }],
+  ['a quick follow-up within the window amends the live turn and regenerates its pair', async () => {
+    const r = await startedRig();
+    r.chatRequests.begin();
+    r.voiceMode.submitUtterance('and blue', { lastSpeechEndedAt: 10000, utteranceStartedAt: 11999 }, binding);
+    assert.deepEqual(r.s.sent, [], 'a follow-up does not open a new /chat');
+    assert.equal(r.s.finalized, 0);
+    assert.equal(r.s.quietAborts, 1, 'the replaced /chat is aborted quietly');
+    assert.deepEqual(r.s.stopAlls, [{ preserveListen: true }]);
+    assert.deepEqual(r.s.timers.filter(t => !t.cancelled).map(t => t.ms), [350]);
+    r.runTimers();
+    assert.deepEqual(r.s.amends, ['and blue']);
+    assert.deepEqual(r.s.order.slice(-2), ['amend', 'scroll'], 'the amended text is pinned into view');
+    assert.deepEqual(r.s.regenerations, [{ ai: { id: 'ai-1' }, text: 'first part and blue', pairIndex: 3 }]);
+    assert.deepEqual(r.s.sent, [], 'the live pair regenerates instead of sending');
+  }],
+  ['a turn with no reply in flight sends without interrupting anything', async () => {
+    const r = await startedRig();
+    r.voiceMode.submitUtterance('hi', { lastSpeechEndedAt: 10000, utteranceStartedAt: 10500 }, binding);
+    assert.equal(r.s.finalized, 0);
+    assert.deepEqual(r.s.stopAlls, []);
+    assert.deepEqual(r.s.inputs, ['hi']);
+    assert.equal(r.s.sent.length, 1);
+  }],
+  ['barge-in after the window stops the reply immediately; inside it only TTS stops', async () => {
+    const late = await startedRig();
+    const first = await speak(late, '');
+    await first.respond();
+    late.chatRequests.begin();
+    late.voiceMode.noteUtteranceStartedAt(late.s.clock + 2001);
+    late.voiceMode.handleBargeIn();
+    assert.equal(late.s.finalized, 1, 'speech after the window ends the reply without waiting for STT');
+    assert.equal(late.s.activityStops, 1);
+    assert.deepEqual(late.s.stopAlls, [{ preserveListen: true }]);
+
+    const quick = await startedRig();
+    const again = await speak(quick, '');
+    await again.respond();
+    quick.chatRequests.begin();
+    quick.voiceMode.noteUtteranceStartedAt(quick.s.clock + 1999);
+    quick.voiceMode.handleBargeIn();
+    assert.equal(quick.s.finalized, 0, 'a quick add-on keeps the reply for amending');
+    assert.equal(quick.chatRequests.isGenerating(), true);
+    assert.deepEqual(quick.s.stopAlls, [{ preserveListen: true }]);
+  }],
+  ['an utterance completed during STT is uploaded next; an unfinished one is not', async () => {
+    const r = await startedRig();
+    const turn = await speak(r, 'first');
+    const bridge = r.s.bridges[0];
+    bridge.capture = true;
+    await r.voiceMode.handleSpeechEnd(undefined, binding);
+    assert.equal(r.s.sttCalls.length, 1, 'no overlapping upload');
+    bridge.completed = true;
+    bridge.completedBinding = binding;
+    await turn.respond();
+    assert.equal(r.runTimers(t => t.ms === 0), 1, 'the completed follow-up is scheduled');
+    await flush();
+    assert.equal(r.s.sttCalls.length, 2, 'the follow-up utterance reaches STT');
+
+    const unfinished = await startedRig();
+    const t2 = await speak(unfinished, 'first');
+    unfinished.s.bridges[0].capture = true;
+    unfinished.s.bridges[0].completed = false;
+    await t2.respond();
+    assert.equal(unfinished.runTimers(t => t.ms === 0), 0, 'speech still in progress is not uploaded');
+  }],
+];
+
+let current = 'setup';
+process.on('exit', () => {
+  if (current !== null) {
+    console.error('never settled: ' + current);
+    process.exitCode = 1;
+  }
+});
+
+(async () => {
+  const cases = group === 'session' ? sessionCases : turnsCases;
+  const failures = [];
+  for (const [name, fn] of cases) {
+    current = name;
+    try {
+      await fn();
+    } catch (error) {
+      failures.push(name + ': ' + (error && error.stack ? error.stack : String(error)));
+    }
+  }
+  current = null;
+  if (failures.length) {
+    console.error('voice mode ' + group + ' FAILED:\n' + failures.join('\n'));
+    process.exitCode = 1;
+    return;
+  }
+  console.error('voice mode ' + group + ': ' + cases.length + ' cases passed');
+})().catch(error => { console.error(error); process.exitCode = 1; });

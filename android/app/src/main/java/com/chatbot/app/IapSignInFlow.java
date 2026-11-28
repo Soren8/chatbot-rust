@@ -6,6 +6,7 @@ import android.webkit.CookieManager;
 
 import com.chatbot.app.util.FileLogger;
 import com.chatbot.app.util.IapSignIn;
+import com.chatbot.app.util.PendingSignIn;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
@@ -26,7 +27,6 @@ final class IapSignInFlow {
     private static final String TAG = "IapSignIn";
     private static final String PREFS_NAME = "chatbot_iap_signin";
     private static final String PREF_PENDING_SINCE = "pending_since";
-    static final long PENDING_TTL_MS = 10 * 60 * 1000;
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 15_000;
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(
@@ -94,7 +94,7 @@ final class IapSignInFlow {
                 FileLogger.log(TAG, "start request failed: " + e.getClass().getSimpleName());
             }
             if (providerUrl != null) {
-                prefs(app).edit().putLong(PREF_PENDING_SINCE, System.currentTimeMillis()).commit();
+                pending(app).mark();
             } else {
                 FileLogger.log(TAG, "start request returned no provider redirect");
             }
@@ -118,15 +118,31 @@ final class IapSignInFlow {
 
     /** Clears the marker and reports whether a fresh sign-in was pending. */
     static boolean consumePending(Context context) {
-        SharedPreferences prefs = prefs(context);
-        long since = prefs.getLong(PREF_PENDING_SINCE, 0);
-        prefs.edit().remove(PREF_PENDING_SINCE).apply();
-        long age = System.currentTimeMillis() - since;
-        return since > 0 && age >= 0 && age <= PENDING_TTL_MS;
+        return pending(context).consume();
     }
 
     static void clearPending(Context context) {
-        prefs(context).edit().remove(PREF_PENDING_SINCE).apply();
+        pending(context).clear();
+    }
+
+    private static PendingSignIn pending(Context context) {
+        final SharedPreferences prefs = prefs(context);
+        return new PendingSignIn(new PendingSignIn.Store() {
+            @Override
+            public long since() {
+                return prefs.getLong(PREF_PENDING_SINCE, 0);
+            }
+
+            @Override
+            public void save(long since) {
+                prefs.edit().putLong(PREF_PENDING_SINCE, since).commit();
+            }
+
+            @Override
+            public void clear() {
+                prefs.edit().remove(PREF_PENDING_SINCE).apply();
+            }
+        }, System::currentTimeMillis);
     }
 
     private static SharedPreferences prefs(Context context) {

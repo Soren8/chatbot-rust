@@ -5,15 +5,10 @@ use bytes::Bytes;
 use bcrypt::{hash, DEFAULT_COST};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use std::{convert::Infallible, env, net::SocketAddr, sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex, OnceLock}};
+use std::{convert::Infallible, env, net::SocketAddr, sync::{atomic::{AtomicUsize, Ordering}, Arc}};
 use tokio::{net::TcpListener, sync::{mpsc, oneshot}};
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 async fn login(app: &axum::Router, username: &str, password: &str) -> (String, String, String) {
     let page = app.clone().oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
@@ -28,7 +23,7 @@ async fn login(app: &axum::Router, username: &str, password: &str) -> (String, S
     let cookie = home.headers().get(header::SET_COOKIE).and_then(|v|v.to_str().ok()).map(common::extract_cookie).unwrap_or(cookie);
     let body=to_bytes(home.into_body(),256*1024).await.unwrap();
     let html=std::str::from_utf8(&body).unwrap();
-    let csrf=regex::Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).unwrap().captures(html).unwrap()[1].to_owned();
+    let csrf=chatbot_test_support::extract_meta_csrf_token(html).unwrap();
     (cookie,csrf,common::derive_encryption_key_header(username,password))
 }
 
@@ -146,7 +141,7 @@ async fn cancelled_content_operation_releases_its_permit() {
 
 #[tokio::test]
 async fn set_privacy_requires_csrf_updates_version_and_rejects_stale_cas() {
-    let _guard=test_mutex().lock().unwrap_or_else(|error| error.into_inner());
+    let _guard=chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY","integration_test_secret");
     let workspace=common::TestWorkspace::with_config(r#"
 llms:
@@ -238,7 +233,7 @@ llms:
 
 #[tokio::test]
 async fn active_upstream_blocks_privacy_update_and_denial_and_drop_release_the_permit() {
-    let _guard=test_mutex().lock().unwrap_or_else(|error| error.into_inner());
+    let _guard=chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY","privacy_barrier_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let (address,mut arrivals,hits,shutdown,server)=start_barrier_openai().await;
@@ -311,7 +306,7 @@ llms:
 
 #[tokio::test]
 async fn private_chat_can_use_private_brave_without_promoting_native_xai_search() {
-    let _guard=test_mutex().lock().unwrap_or_else(|error| error.into_inner());
+    let _guard=chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY","private_brave_search_secret");
     let previous_xai=env::var("XAI_API_KEY").ok();
     env::set_var("XAI_API_KEY","test-xai-key");
@@ -373,7 +368,7 @@ llms:
 
 #[tokio::test]
 async fn standard_chat_allows_standard_and_private_models_but_not_non_private() {
-    let _guard=test_mutex().lock().unwrap_or_else(|error| error.into_inner());
+    let _guard=chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY","standard_model_policy_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let (address,model_hits,_,shutdown,server)=start_xai_search_mock().await;
@@ -439,7 +434,7 @@ llms:
 
 #[tokio::test]
 async fn set_privacy_accepts_standard_and_rejects_stale_version() {
-    let _guard=test_mutex().lock().unwrap_or_else(|error| error.into_inner());
+    let _guard=chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY","standard_cas_policy_secret");
     let workspace=common::TestWorkspace::with_config(r#"
 llms:
@@ -479,7 +474,7 @@ llms:
 
 #[tokio::test]
 async fn standard_chat_can_search_with_standard_brave_but_private_chat_cannot_use_standard_destinations() {
-    let _guard=test_mutex().lock().unwrap_or_else(|error| error.into_inner());
+    let _guard=chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY","standard_brave_policy_secret");
     env::set_var("BRAVE_API_KEY","test-brave-key");
     env::set_var("CHATBOT_TEST_OPENAI_TOOL_CALL_QUERY","standard search query");

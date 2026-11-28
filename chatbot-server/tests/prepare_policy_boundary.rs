@@ -9,7 +9,6 @@ use std::{
     collections::HashMap,
     env,
     net::SocketAddr,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -20,16 +19,10 @@ use axum::{
     Router,
 };
 use chatbot_server::{generation_deps::GenerationDeps, resolve_static_root};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
 
 const BUSY_BODY: &str =
     "A response is currently being generated. Please wait and try again.";
@@ -53,41 +46,6 @@ llms:
     context_size: 4096
     privacy_level: "private"
 "#;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-async fn guest_session(app: &axum::Router) -> (String, String) {
-    let home = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-    assert_eq!(home.status(), StatusCode::OK);
-    let cookie = home
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(common::extract_cookie)
-        .expect("session cookie");
-    let body = to_bytes(home.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let html = std::str::from_utf8(&body).expect("home utf8");
-    let csrf = CSRF_META_RE
-        .captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token meta");
-    (cookie, csrf)
-}
 
 async fn post_chat(app: &axum::Router, cookie: &str, csrf: &str, payload: &Value) -> Response {
     app.clone()
@@ -340,9 +298,7 @@ async fn login_user(
     let home_body = to_bytes(home.into_body(), 256 * 1024)
         .await
         .expect("home body");
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).expect("home utf8"))
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).expect("home utf8"))
         .expect("csrf token meta");
 
     let enc_key = common::derive_encryption_key_header(username, password);
@@ -352,12 +308,12 @@ async fn login_user(
 #[tokio::test]
 async fn chat_busy_returns_exact429() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let session_id = hold_generation_lock(&services, &cookie);
 
@@ -386,12 +342,12 @@ async fn chat_busy_returns_exact429() {
 #[tokio::test]
 async fn regenerate_busy_returns_exact429() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let session_id = hold_generation_lock(&services, &cookie);
 
@@ -425,12 +381,12 @@ async fn regenerate_busy_returns_exact429() {
 #[tokio::test]
 async fn chat_guest_premium_returns_exact403() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_chat(
@@ -448,12 +404,12 @@ async fn chat_guest_premium_returns_exact403() {
 #[tokio::test]
 async fn regenerate_guest_premium_returns_exact403() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_regenerate(
@@ -471,7 +427,7 @@ async fn regenerate_guest_premium_returns_exact403() {
 #[tokio::test]
 async fn chat_free_user_premium_returns_exact403() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
@@ -501,7 +457,7 @@ async fn legacy_premium_rejections_do_not_persist_inline_prompts() {
     };
 
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
@@ -543,7 +499,7 @@ async fn accepted_header_free_chat_persists_inline_prompt_for_generation() {
     };
 
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
@@ -625,7 +581,7 @@ async fn accepted_header_free_chat_persists_inline_prompt_for_generation() {
 #[tokio::test]
 async fn chat_premium_user_allowed() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     write_user(&workspace, "premium-user", "Pr3m1umP4ss!", "premium");
@@ -662,7 +618,7 @@ async fn chat_premium_user_allowed() {
 #[tokio::test]
 async fn regenerate_premium_user_allowed() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     write_user(&workspace, "premium-regen", "Pr3m1umR3g3n!", "premium");
@@ -714,12 +670,12 @@ async fn regenerate_premium_user_allowed() {
 #[tokio::test]
 async fn chat_failed_policy_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, _, text) = read_raw(
         post_chat(
@@ -751,12 +707,12 @@ async fn chat_failed_policy_releases_lock() {
 #[tokio::test]
 async fn regenerate_failed_policy_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::remove_var("CHATBOT_TEST_OPENAI_CHUNKS");
     let _workspace = common::TestWorkspace::with_config(POLICY_CONFIG);
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, _, text) = read_raw(
         post_regenerate(

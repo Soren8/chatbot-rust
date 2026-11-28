@@ -12,10 +12,7 @@ use std::{
     env,
     fs,
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -27,15 +24,6 @@ use axum::{
 use chatbot_server::resolve_static_root;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
@@ -230,14 +218,7 @@ async fn login_user(app: &Router, username: &str, password: &str) -> AuthCtx {
         .await
         .unwrap();
     let csrf = common::extract_csrf_token(std::str::from_utf8(&home_body).unwrap())
-        .or_else(|| {
-            regex::Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#)
-                .ok()
-                .and_then(|re| {
-                    re.captures(std::str::from_utf8(&home_body).unwrap())
-                        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
-                })
-        })
+        .or_else(|| chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).unwrap()))
         .expect("csrf meta");
     let enc_key = common::derive_encryption_key_header(username, password);
     AuthCtx {
@@ -311,7 +292,7 @@ async fn load_history(app: &Router, auth: &AuthCtx) -> Vec<Value> {
 #[tokio::test]
 async fn chat_preprepare_error_skips_save_and_keeps_lock_when_busy() {
     common::init_tracing();
-    let _guard = test_guard();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -392,7 +373,7 @@ async fn chat_preprepare_error_skips_save_and_keeps_lock_when_busy() {
 #[tokio::test]
 async fn regenerate_preprepare_error_skips_save_and_keeps_lock_when_busy() {
     common::init_tracing();
-    let _guard = test_guard();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -474,7 +455,7 @@ async fn regenerate_preprepare_error_skips_save_and_keeps_lock_when_busy() {
 #[tokio::test]
 async fn chat_upstream_500_renders_error_without_persisting_and_releases_lease() {
     common::init_tracing();
-    let _guard = test_guard();
+    let _guard = chatbot_test_support::test_lock();
 
     // Actual provider error after a successful prepare (no test-chunks fake):
     // the mock fails the first upstream call with HTTP 500, then answers.
@@ -559,7 +540,7 @@ async fn chat_upstream_500_renders_error_without_persisting_and_releases_lease()
 #[tokio::test]
 async fn regenerate_upstream_500_preserves_pair_and_releases_lease() {
     common::init_tracing();
-    let _guard = test_guard();
+    let _guard = chatbot_test_support::test_lock();
 
     // Hit 0 streams the seed pair, hit 1 fails the regenerate upstream call
     // with HTTP 500, later hits answer replacements. No test-chunks fake.

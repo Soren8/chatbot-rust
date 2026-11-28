@@ -5,7 +5,6 @@
 
 mod common;
 
-use std::sync::{Mutex, OnceLock};
 
 use axum::{
     body::{to_bytes, Body},
@@ -13,19 +12,8 @@ use axum::{
     Router,
 };
 use chatbot_server::{build_router, resolve_static_root};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn set_chunks(chunks: &[&str]) {
     let owned: Vec<String> = chunks.iter().map(|s| s.to_string()).collect();
@@ -36,8 +24,7 @@ async fn guest_session(app: &Router) -> (String, String) {
     let response = app.clone().oneshot(Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap()).await.expect("GET /");
     let set_cookie = response.headers().get(header::SET_COOKIE).and_then(|v| v.to_str().ok()).expect("session cookie").to_owned();
     let body = to_bytes(response.into_body(), 256 * 1024).await.expect("home body");
-    let csrf = CSRF_META_RE.captures(std::str::from_utf8(&body).expect("utf8"))
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned())).expect("csrf token");
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body).expect("utf8")).expect("csrf token");
     (common::extract_cookie(&set_cookie), csrf)
 }
 
@@ -71,7 +58,7 @@ async fn search_chat(results: String) -> (StatusCode, String) {
 
 #[tokio::test]
 async fn truncating_multibyte_search_result_does_not_panic() {
-    let _guard = test_mutex().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     let results = format!("{}{}", "a".repeat(7_999), "é".repeat(10));
     let (status, body) = search_chat(results).await;
     assert_eq!(status, StatusCode::OK);
@@ -81,7 +68,7 @@ async fn truncating_multibyte_search_result_does_not_panic() {
 
 #[tokio::test]
 async fn long_ascii_search_result_completes_chat() {
-    let _guard = test_mutex().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     let (status, body) = search_chat("a".repeat(8_010)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("<think>Search complete.</think>"));

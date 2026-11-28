@@ -2,10 +2,7 @@
 //! bootstrap, CSRF validation, login/logout rotation and noncreating
 //! rate-limit identity lookup.
 
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
+use std::env;
 
 use chatbot_core::session::{
     finalize_login, logout_user, prepare_home_context, rate_limit_identity, session_context,
@@ -13,11 +10,6 @@ use chatbot_core::session::{
 };
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn setup() -> common::TestWorkspace {
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -40,7 +32,7 @@ fn cookie_header(value: &str) -> String {
 #[test]
 fn bootstrap_mints_guest_identity_with_csrf_and_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let bootstrap = prepare_home_context(None).expect("bootstrap session");
@@ -80,7 +72,7 @@ fn bootstrap_mints_guest_identity_with_csrf_and_cookie() {
 #[test]
 fn bootstrap_and_context_reuse_presented_cookie_with_stable_identifier() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let first = prepare_home_context(None).expect("bootstrap session");
@@ -100,7 +92,7 @@ fn bootstrap_and_context_reuse_presented_cookie_with_stable_identifier() {
 #[test]
 fn csrf_token_validates_only_for_matching_session() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let bootstrap = prepare_home_context(None).expect("bootstrap session");
@@ -135,7 +127,7 @@ fn csrf_token_validates_only_for_matching_session() {
 #[test]
 fn login_rotates_cookie_and_binds_username() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let guest = prepare_home_context(None).expect("bootstrap session");
@@ -179,7 +171,7 @@ fn login_rotates_cookie_and_binds_username() {
 #[test]
 fn logout_rotates_logged_in_cookie_to_fresh_guest() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let guest = prepare_home_context(None).expect("bootstrap session");
@@ -216,7 +208,7 @@ fn logout_rotates_logged_in_cookie_to_fresh_guest() {
 #[test]
 fn rate_limit_identity_is_noncreating_and_maps_unknown_to_cookie_key() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     assert_eq!(rate_limit_identity(None), None);

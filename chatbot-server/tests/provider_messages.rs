@@ -16,10 +16,7 @@ use std::{
     env,
     io::Cursor,
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -30,21 +27,10 @@ use axum::{
 };
 use base64::Engine;
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use chatbot_server::resolve_static_root;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn clear_message_env() {
     env::remove_var("BRAVE_API_KEY");
@@ -114,36 +100,6 @@ async fn spawn_openai_mock(
     (addr, handle)
 }
 
-async fn guest_session(app: &Router) -> (String, String) {
-    let home_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-
-    let set_cookie = home_response
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .expect("session cookie")
-        .to_owned();
-    let body_bytes = to_bytes(home_response.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(body_text)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token");
-    (common::extract_cookie(&set_cookie), csrf_token)
-}
-
 async fn post_chat(app: &Router, cookie: &str, csrf: &str, payload: Value) -> (StatusCode, String) {
     let response = app
         .clone()
@@ -182,7 +138,7 @@ fn fresh_capture() -> (
 #[tokio::test]
 async fn user_text_request_uses_multimodal_text_part_and_envelope() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let (captured, hits) = fresh_capture();
     let (mock_addr, mock_handle) = spawn_openai_mock(captured.clone(), hits.clone(), "hi").await;
@@ -193,7 +149,7 @@ async fn user_text_request_uses_multimodal_text_part_and_envelope() {
     let _workspace = common::TestWorkspace::with_config(&openai_config(&base_url));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -251,7 +207,7 @@ async fn user_text_request_uses_multimodal_text_part_and_envelope() {
 #[tokio::test]
 async fn image_marker_request_uses_text_plus_image_url_parts() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let (captured, hits) = fresh_capture();
     let (mock_addr, mock_handle) =
@@ -263,7 +219,7 @@ async fn image_marker_request_uses_text_plus_image_url_parts() {
     let _workspace = common::TestWorkspace::with_config(&openai_config(&base_url));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
     let image_url = valid_png_data_url();
 
     let (status, body) = post_chat(
@@ -311,7 +267,7 @@ async fn image_marker_request_uses_text_plus_image_url_parts() {
 #[tokio::test]
 async fn system_prompt_request_uses_plain_string_system_message() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let (captured, hits) = fresh_capture();
     let (mock_addr, mock_handle) =
@@ -323,7 +279,7 @@ async fn system_prompt_request_uses_plain_string_system_message() {
     let _workspace = common::TestWorkspace::with_config(&openai_config(&base_url));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -366,7 +322,7 @@ async fn system_prompt_request_uses_plain_string_system_message() {
 #[tokio::test]
 async fn second_turn_assistant_history_uses_plain_string() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let (captured, hits) = fresh_capture();
     let (mock_addr, mock_handle) =
@@ -378,7 +334,7 @@ async fn second_turn_assistant_history_uses_plain_string() {
     let _workspace = common::TestWorkspace::with_config(&openai_config(&base_url));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (first_status, first_body) = post_chat(
         &app,

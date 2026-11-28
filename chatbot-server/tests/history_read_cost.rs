@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::{collections::HashMap, env, io::Cursor, net::SocketAddr, sync::{Arc, Mutex, OnceLock}};
+use std::{collections::HashMap, env, io::Cursor, net::SocketAddr, sync::Arc};
 
 use axum::{body::{to_bytes, Body}, http::{header, Method, Request, StatusCode}, routing::post, Router};
 use base64::Engine;
@@ -40,17 +40,11 @@ fn png_data_url() -> String {
     )
 }
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
-
 struct Session { cookie: String, csrf: String, key: String }
 
 fn home_csrf(html: &[u8]) -> String {
     let html = std::str::from_utf8(html).unwrap();
-    regex::Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#)
-        .unwrap().captures(html).unwrap()[1].to_owned()
+    chatbot_test_support::extract_meta_csrf_token(html).unwrap()
 }
 
 async fn login(app: &Router) -> Session {
@@ -139,7 +133,7 @@ stt:
 
 #[tokio::test(flavor = "current_thread")]
 async fn bound_tts_admission_decrypts_no_history_images() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     take_blob_opens();
     let response = app.clone().oneshot(json_request(&session, "/tts", json!({"text":"One sentence.","set_id":set_id}))).await.unwrap();
@@ -150,7 +144,7 @@ async fn bound_tts_admission_decrypts_no_history_images() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bound_stt_decrypts_no_history_images() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     let body = format!("--cost\r\ncontent-disposition: form-data; name=\"audio\"; filename=\"a.webm\"\r\ncontent-type: audio/webm\r\n\r\nfakeaudio\r\n--cost\r\ncontent-disposition: form-data; name=\"set_id\"\r\n\r\n{set_id}\r\n--cost--\r\n");
     take_blob_opens();
@@ -165,7 +159,7 @@ async fn bound_stt_decrypts_no_history_images() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn chat_privacy_binding_adds_no_history_materialization() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     take_blob_opens();
     let response = app.clone().oneshot(json_request(&session, "/chat", json!({"message":"next","set_id":set_id}))).await.unwrap();
@@ -177,7 +171,7 @@ async fn chat_privacy_binding_adds_no_history_materialization() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn chat_prompt_decrypts_only_the_full_resolution_image() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     take_blob_opens();
     let response = app.clone().oneshot(json_request(&session, "/chat", json!({"message":"next","set_id":set_id}))).await.unwrap();
@@ -190,7 +184,7 @@ async fn chat_prompt_decrypts_only_the_full_resolution_image() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn regenerate_prompt_decrypts_only_the_edited_pair_image() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     let last = IMAGES - 1;
     take_blob_opens();
@@ -206,7 +200,7 @@ async fn regenerate_prompt_decrypts_only_the_edited_pair_image() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn committing_a_turn_decrypts_no_unchanged_pairs() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     let response = app.clone().oneshot(json_request(&session, "/chat", json!({"message":"next","set_id":set_id}))).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -218,7 +212,7 @@ async fn committing_a_turn_decrypts_no_unchanged_pairs() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_history_page_decrypts_only_its_pairs() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     take_blob_opens();
     let response = app.clone().oneshot(json_request(&session, "/load_set", json!({"set_id":set_id,"limit":1,"thumbnails":true}))).await.unwrap();
@@ -231,7 +225,7 @@ async fn a_history_page_decrypts_only_its_pairs() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_history_pair_decrypts_only_that_pair() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     take_blob_opens();
     let response = app.clone().oneshot(json_request(&session, "/history_pair", json!({"set_id":set_id,"pair_index":0}))).await.unwrap();
@@ -251,7 +245,7 @@ async fn seed_sets(app: &Router, session: &Session) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bound_tts_admission_opens_one_set_policy_not_every_set() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     seed_sets(&app, &session).await;
     take_policy_opens();
@@ -263,7 +257,7 @@ async fn bound_tts_admission_opens_one_set_policy_not_every_set() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn name_only_set_listing_decrypts_no_history_images() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, _set_id) = fixture().await;
     seed_sets(&app, &session).await;
     take_blob_opens();
@@ -275,7 +269,7 @@ async fn name_only_set_listing_decrypts_no_history_images() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bound_stt_opens_one_set_policy_not_every_set() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     seed_sets(&app, &session).await;
     let body = format!("--cost\r\ncontent-disposition: form-data; name=\"audio\"; filename=\"a.webm\"\r\ncontent-type: audio/webm\r\n\r\nfakeaudio\r\n--cost\r\ncontent-disposition: form-data; name=\"set_id\"\r\n\r\n{set_id}\r\n--cost--\r\n");
@@ -291,7 +285,7 @@ async fn bound_stt_opens_one_set_policy_not_every_set() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn chat_binding_opens_one_set_policy_not_every_set() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     seed_sets(&app, &session).await;
     take_policy_opens();
@@ -304,7 +298,7 @@ async fn chat_binding_opens_one_set_policy_not_every_set() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn rename_set_by_id_decrypts_no_history_images() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     take_blob_opens();
     let response = app.clone().oneshot(json_request(&session, "/rename_set", json!({"set_id":set_id,"new_name":"renamed"}))).await.unwrap();
@@ -317,7 +311,7 @@ async fn rename_set_by_id_decrypts_no_history_images() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn delete_set_by_id_decrypts_no_history_images() {
-    let _guard = lock();
+    let _guard = chatbot_test_support::test_lock();
     let (_workspace, app, session, set_id) = fixture().await;
     take_blob_opens();
     let response = app.clone().oneshot(json_request(&session, "/delete_set", json!({"set_id":set_id}))).await.unwrap();

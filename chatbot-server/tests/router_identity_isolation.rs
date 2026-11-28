@@ -6,10 +6,7 @@
 //! cookies keep the established log-ingestion policy (SEC-002) and the
 //! non-creating rate-limit fallback on every router.
 
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
+use std::env;
 
 use axum::{
     body::{to_bytes, Body},
@@ -19,22 +16,10 @@ use chatbot_core::session_identity::HttpSessionStore;
 use chatbot_server::{
     build_router, build_router_with_identity, identity::RequestIdentity, resolve_static_root,
 };
-use regex::Regex;
 use std::sync::Arc;
 use tower::ServiceExt;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn setup() -> common::TestWorkspace {
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -62,13 +47,6 @@ fn session_pair(response: &axum::http::Response<Body>) -> String {
         .expect("session cookie present")
 }
 
-fn csrf_from_home(html: &str) -> String {
-    let re = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).expect("csrf regex");
-    re.captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("home csrf token present")
-}
-
 /// Guest bootstrap on `app` via the production home page.
 async fn home_session(app: &axum::Router) -> (String, String) {
     let response = app
@@ -82,7 +60,7 @@ async fn home_session(app: &axum::Router) -> (String, String) {
         .await
         .expect("read home");
     let html = std::str::from_utf8(&body).expect("utf8 home");
-    (cookie, csrf_from_home(html))
+    (cookie, common::csrf_from_home(html))
 }
 
 /// Empty-message `/chat`: 400 proves the CSRF check passed (validation runs
@@ -140,7 +118,7 @@ async fn post_client_logs(
 #[tokio::test]
 async fn default_router_matches_global_session_store() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     // Fixture bootstraps through the global API, exactly like existing tests.
@@ -181,7 +159,7 @@ async fn default_router_matches_global_session_store() {
 #[tokio::test]
 async fn isolated_routers_reject_each_others_csrf_and_cookies() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let app_a = isolated_router();
@@ -222,7 +200,7 @@ async fn isolated_routers_reject_each_others_csrf_and_cookies() {
 #[tokio::test]
 async fn isolated_routers_reject_each_others_login_cookies() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let username = "router_identity_user";
@@ -331,7 +309,7 @@ async fn isolated_routers_reject_each_others_login_cookies() {
     // The login-bound CSRF token validates on the owning router only. The
     // data key travels so the per-request encryption gate does not mask the
     // CSRF/validation signal with a 401.
-    let login_csrf = csrf_from_home(own_html);
+    let login_csrf = common::csrf_from_home(own_html);
     let enc_key = common::derive_encryption_key_header(username, password);
     assert_eq!(
         post_chat_empty(&app_a, &login_cookie, &login_csrf, Some(&enc_key)).await,
@@ -348,7 +326,7 @@ async fn isolated_routers_reject_each_others_login_cookies() {
 #[tokio::test]
 async fn isolated_routers_preserve_unknown_cookie_log_policy() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let app_a = isolated_router();
@@ -385,7 +363,7 @@ async fn isolated_routers_preserve_unknown_cookie_log_policy() {
 #[tokio::test]
 async fn isolated_router_keeps_rate_limit_unknown_cookie_fallback() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     // The executor disables rate limiting via the environment, which takes
     // precedence over YAML; follow the established env-var pattern and
     // restore it afterwards so later tests in this process keep defaults.
@@ -424,7 +402,7 @@ async fn isolated_router_keeps_rate_limit_unknown_cookie_fallback() {
 #[tokio::test]
 async fn injected_router_prefers_account_enc_key_for_owned_login() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     let username = "router_scoped_key_user";
@@ -492,7 +470,7 @@ async fn injected_router_prefers_account_enc_key_for_owned_login() {
         .expect("read home");
     let home_html = std::str::from_utf8(&home_body).expect("utf8");
     assert!(home_html.contains("data-logged-in=\"true\""));
-    let login_csrf = csrf_from_home(home_html);
+    let login_csrf = common::csrf_from_home(home_html);
 
     // Login registered the key verifier, so the derived key verifies.
     let key = common::derive_encryption_key_header(username, password);

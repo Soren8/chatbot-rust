@@ -1,18 +1,11 @@
 package com.chatbot.app;
 
-import static org.junit.Assert.assertTrue;
-
 import com.chatbot.app.car.DurableVoiceProtocol;
 import org.junit.Test;
 
 public final class CarDurableVoiceProtocolTest {
     @Test
     public void androidAutoDurableReplayCursorAndStop() throws Exception {
-        String screen = SourceFiles.read("android/app/src/main/java/com/chatbot/app/car/VoiceScreen.java");
-        assertTrue("native reconnect must keep the admitted identity",
-                screen.contains("CookieManager.getInstance().getCookie(turnUrl)"));
-        assertTrue("native mutations must include CSRF", screen.contains("X-CSRF-Token"));
-
         final java.util.List<String> keys = new java.util.ArrayList<>();
         String admitted = DurableVoiceProtocol.retryAdmission("stable-key", (key) -> {
             keys.add(key);

@@ -6,16 +6,10 @@ use axum::{
 };
 use chatbot_core::session;
 use chatbot_server::{build_router, resolve_static_root};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
 
 #[tokio::test]
 async fn reset_chat_clears_history() {
@@ -52,9 +46,7 @@ async fn reset_chat_clears_history() {
         .await
         .expect("read home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token in page");
 
     let cookie_value = common::extract_cookie(&set_cookie);

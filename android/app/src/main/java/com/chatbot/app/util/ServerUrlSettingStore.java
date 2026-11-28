@@ -5,16 +5,12 @@ import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.CookieManager;
-import android.webkit.ValueCallback;
 import android.util.Log;
 
-import com.chatbot.app.CredentialCookies;
 import com.chatbot.app.R;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Android glue for {@link ServerUrlSetting}: resolves the flavor default,
@@ -25,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ServerUrlSettingStore {
     private static final String TAG = "ServerSetting";
     public static final String PREFS_NAME = "chatbot_server_setting";
-    public static final String PREF_OVERRIDE = "server_url_override";
+    public static final String PREF_OVERRIDE = ServerUrlSelection.PREF_OVERRIDE;
     private static final String INVALID_MESSAGE =
             "Enter a valid https:// address (host[:port] only, no path, userinfo, query or fragment)";
     /** Fallback delay bounding the async purge; expiry reports failure. */
@@ -63,45 +59,49 @@ public final class ServerUrlSettingStore {
         return appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
+    private static ServerUrlSelection.Prefs selectionPrefs(final Context app) {
+        return new ServerUrlSelection.Prefs() {
+            @Override
+            public String getString(String key) {
+                return prefs(app).getString(key, null);
+            }
+
+            @Override
+            public boolean commitString(String key, String valueOrNull) {
+                SharedPreferences.Editor editor = prefs(app).edit();
+                if (valueOrNull == null) {
+                    editor.remove(key);
+                } else {
+                    editor.putString(key, valueOrNull);
+                }
+                return editor.commit();
+            }
+        };
+    }
+
+    private static Supplier<String> flavorResource(final Context context) {
+        return context == null ? null : () -> context.getString(R.string.server_url);
+    }
+
     /** Persistence handle over the given context's application prefs. */
     public static ServerUrlSetting.Store store(final Context context) {
         if (context == null) {
             return null;
         }
-        final Context app = context.getApplicationContext();
-        return new ServerUrlSetting.Store() {
-            @Override
-            public String saved() {
-                try {
-                    return prefs(app).getString(PREF_OVERRIDE, null);
-                } catch (RuntimeException e) {
-                    return null;
-                }
-            }
-
-            @Override
-            public void save(String value) {
-                if (!commitSave(app, value)) {
-                    Log.w(TAG, "failed to persist server url override");
-                }
-            }
-        };
+        return ServerUrlSelection.store(selectionPrefs(context.getApplicationContext()),
+                () -> Log.w(TAG, "failed to persist server url override"));
     }
 
     /** Flavor-default origin (resource) with resolver + fallback semantics. */
     public static String flavorDefault(Context context) {
-        if (context == null) {
-            return null;
-        }
-        try {
-            return ServerUrlResolver.resolveCanonical(context.getString(R.string.server_url));
-        } catch (RuntimeException ignored) {}
-        return ServerUrlResolver.FALLBACK_URL;
+        return ServerUrlSelection.flavorDefault(flavorResource(context));
     }
 
     /** Currently selected origin for any context (activity, car, plugin). */
     public static String selected(Context context) {
-        return ServerUrlSetting.selected(store(context), flavorDefault(context));
+        return ServerUrlSelection.selected(
+                context == null ? null : selectionPrefs(context.getApplicationContext()),
+                flavorResource(context));
     }
 
     /** Async purge delivery; always invoked on the main thread. */
@@ -203,99 +203,47 @@ public final class ServerUrlSettingStore {
 
     /** Synchronous persist reporting commit failure (tiny prefs file). */
     private static boolean commitSave(Context appContext, String value) {
-        SharedPreferences.Editor editor =
-                appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit();
-        if (value == null || value.isEmpty()) {
-            editor.remove(PREF_OVERRIDE);
-        } else {
-            editor.putString(PREF_OVERRIDE, value);
-        }
-        return editor.commit();
+        return ServerUrlSelection.saveOverride(selectionPrefs(appContext), value);
     }
 
     /**
-     * Switch-cookie names currently in the jar for one origin: the server
-     * session bearer plus the sealed-credential cookies, per
-     * {@link ServerUrlSetting#isServerSwitchCookie}. Unrelated cookies are
-     * never touched (no broad domain clear). CookieManager failures
-     * propagate so the caller reports them instead of succeeding empty.
-     */
-    private static List<String> switchCookieNames(String origin) {
-        List<String> names = new ArrayList<>();
-        String header = CookieManager.getInstance().getCookie(origin);
-        if (header == null || header.isEmpty()) {
-            return names;
-        }
-        for (String part : header.split(";")) {
-            String[] kv = part.trim().split("=", 2);
-            if (kv.length >= 1) {
-                String name = kv[0].trim();
-                if (!name.isEmpty()
-                        && ServerUrlSetting.isServerSwitchCookie(name)
-                        && !names.contains(name)) {
-                    names.add(name);
-                }
-            }
-        }
-        return names;
-    }
-
-    /**
-     * Fail-closed switch-cookie purge for one origin. Every expiry uses the
-     * callback {@code setCookie} variant and {@code done} reports false on
-     * any failure: scan exception, rejected expiry, or the bounding delay
-     * expiring first. Delivery is always posted to the main thread. Callers
-     * persist and reload only on {@code true}.
+     * Fail-closed switch-cookie purge for one origin (see
+     * {@link ServerUrlSelection#purgeSwitchCookies}) over the WebView cookie
+     * jar, delivered on the main thread. Callers persist and reload only on
+     * {@code true}.
      */
     public static void purgeSwitchCookiesAsync(String origin, final PurgeCallback done) {
         final Handler main = new Handler(Looper.getMainLooper());
-        final List<String> names;
-        try {
-            names = switchCookieNames(origin);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "switch cookie scan failed", e);
-            main.post(() -> done.onDone(false));
-            return;
-        }
-        if (names.isEmpty()) {
-            main.post(() -> done.onDone(true));
-            return;
-        }
-        final AtomicBoolean settled = new AtomicBoolean(false);
-        final AtomicBoolean failed = new AtomicBoolean(false);
-        final AtomicInteger pending = new AtomicInteger(names.size());
-        final Runnable[] finishBox = new Runnable[1];
-        finishBox[0] = () -> {
-            if (!settled.compareAndSet(false, true)) {
-                return;
+        ServerUrlSelection.purgeSwitchCookies(origin, new ServerUrlSelection.CookieJar() {
+            @Override
+            public String getCookie(String url) {
+                return CookieManager.getInstance().getCookie(url);
             }
-            CookieManager.getInstance().removeExpiredCookie();
-            CookieManager.getInstance().flush();
-            final boolean ok = !failed.get();
-            main.post(() -> done.onDone(ok));
-        };
-        ValueCallback<Boolean> one = value -> {
-            if (value == null || !value) {
-                failed.set(true);
+
+            @Override
+            public void setCookie(String url, String value, Consumer<Boolean> acknowledged) {
+                CookieManager.getInstance().setCookie(url, value, acknowledged::accept);
             }
-            if (pending.decrementAndGet() == 0) {
-                finishBox[0].run();
+
+            @Override
+            public void removeExpiredCookie() {
+                CookieManager.getInstance().removeExpiredCookie();
             }
-        };
-        for (String name : names) {
-            try {
-                CookieManager.getInstance().setCookie(
-                        origin, CredentialCookies.expiredCookieValue(name), one);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "switch cookie expiry failed", e);
-                one.onReceiveValue(false);
+
+            @Override
+            public void flush() {
+                CookieManager.getInstance().flush();
             }
-        }
-        // Bounding delay: unacknowledged expiries fail closed so the caller
-        // retries instead of reloading onto a dirty jar.
-        main.postDelayed(() -> {
-            failed.set(true);
-            finishBox[0].run();
-        }, PURGE_FALLBACK_MS);
+        }, new ServerUrlSelection.MainThread() {
+            @Override
+            public void post(Runnable action) {
+                main.post(action);
+            }
+
+            @Override
+            public void postDelayed(Runnable action, long delayMs) {
+                main.postDelayed(action, delayMs);
+            }
+        }, PURGE_FALLBACK_MS, (message, error) -> Log.w(TAG, message, error), done::onDone);
     }
 }

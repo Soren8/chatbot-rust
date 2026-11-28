@@ -1,16 +1,11 @@
 //! Given isolated account stores and fresh browser sessions, when invalid login and signup submissions are sent, then handlers preserve their current rejection statuses, messages, and authentication state.
 
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, Response, StatusCode},
 };
-use bcrypt::{hash, DEFAULT_COST};
-use chatbot_core::user_store::{CreateOutcome, UserStore};
+use chatbot_core::user_store::{UserStore};
 use chatbot_server::{build_router, resolve_static_root};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -19,27 +14,8 @@ mod common;
 
 const PASSWORD: &str = "Sup3rS3cret!";
 
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn setup_workspace() -> common::TestWorkspace {
-    env::set_var("SECRET_KEY", "integration_test_secret");
-    common::TestWorkspace::with_openai_provider()
-}
-
 fn build_app() -> axum::Router {
     build_router(resolve_static_root())
-}
-
-fn seed_user(username: &str, password: &str) {
-    let mut store = UserStore::new().expect("initialise user store");
-    let hashed = hash(password, DEFAULT_COST).expect("hash password");
-    match store.create_user(username, &hashed) {
-        Ok(CreateOutcome::Created) | Ok(CreateOutcome::AlreadyExists) => {}
-        Err(err) => panic!("failed to create test user: {err}"),
-    }
 }
 
 async fn get_csrf(app: &axum::Router, path: &str) -> (String, String) {
@@ -106,10 +82,10 @@ async fn assert_api_error(response: Response<Body>, status: StatusCode, message:
 #[tokio::test]
 async fn wrong_password_does_not_set_user_encryption_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "wrongpassuser";
-    seed_user(username, PASSWORD);
+    common::seed_user(username, PASSWORD);
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/login").await;
 
@@ -141,8 +117,8 @@ async fn wrong_password_does_not_set_user_encryption_cookie() {
 #[tokio::test]
 async fn unknown_username_has_same_credentials_error() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/login").await;
 
@@ -159,8 +135,8 @@ async fn unknown_username_has_same_credentials_error() {
 #[tokio::test]
 async fn empty_login_fields_are_rejected() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/login").await;
 
@@ -179,10 +155,10 @@ async fn empty_login_fields_are_rejected() {
 #[tokio::test]
 async fn invalid_login_csrf_redirects_without_authenticating() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "csrfuser";
-    seed_user(username, PASSWORD);
+    common::seed_user(username, PASSWORD);
     let app = build_app();
     let (cookie, _) = get_csrf(&app, "/login").await;
 
@@ -218,8 +194,8 @@ async fn invalid_login_csrf_redirects_without_authenticating() {
 #[tokio::test]
 async fn invalid_username_characters_are_rejected_by_login() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/login").await;
 
@@ -236,8 +212,8 @@ async fn invalid_username_characters_are_rejected_by_login() {
 #[tokio::test]
 async fn remember_without_cookie_is_expired() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/login").await;
 
@@ -259,8 +235,8 @@ async fn remember_without_cookie_is_expired() {
 #[tokio::test]
 async fn remember_with_bad_csrf_is_rejected() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, _) = get_csrf(&app, "/login").await;
 
@@ -277,8 +253,8 @@ async fn remember_with_bad_csrf_is_rejected() {
 #[tokio::test]
 async fn forget_without_username_is_rejected() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/login").await;
 
@@ -295,8 +271,8 @@ async fn forget_without_username_is_rejected() {
 #[tokio::test]
 async fn forget_with_bad_csrf_is_rejected() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, _) = get_csrf(&app, "/login").await;
 
@@ -313,8 +289,8 @@ async fn forget_with_bad_csrf_is_rejected() {
 #[tokio::test]
 async fn empty_signup_fields_are_rejected() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/signup").await;
 
@@ -333,8 +309,8 @@ async fn empty_signup_fields_are_rejected() {
 #[tokio::test]
 async fn bad_signup_csrf_redirects_without_creating_user() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, _) = get_csrf(&app, "/signup").await;
     let username = "signupcsrfuser";
@@ -356,8 +332,8 @@ async fn bad_signup_csrf_redirects_without_creating_user() {
 #[tokio::test]
 async fn invalid_username_characters_are_rejected_by_signup() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let (cookie, csrf) = get_csrf(&app, "/signup").await;
 
@@ -379,10 +355,10 @@ async fn invalid_username_characters_are_rejected_by_signup() {
 #[tokio::test]
 async fn duplicate_signup_preserves_original_password() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "duplicateuser";
-    seed_user(username, PASSWORD);
+    common::seed_user(username, PASSWORD);
     let app = build_app();
     let (signup_cookie, signup_csrf) = get_csrf(&app, "/signup").await;
 

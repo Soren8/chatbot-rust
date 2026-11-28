@@ -1,8 +1,6 @@
 use std::{
-    env,
     fs::File,
     io::BufReader,
-    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -17,16 +15,6 @@ use urlencoding::encode;
 
 mod common;
 
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn setup_workspace() -> common::TestWorkspace {
-    env::set_var("SECRET_KEY", "integration_test_secret");
-    common::TestWorkspace::with_openai_provider()
-}
-
 fn build_app() -> axum::Router {
     let static_root = resolve_static_root();
     build_router(static_root)
@@ -35,8 +23,8 @@ fn build_app() -> axum::Router {
 #[tokio::test]
 async fn signup_get_renders_form_with_security_headers() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
 
     let app = build_app();
 
@@ -102,8 +90,8 @@ async fn signup_get_renders_form_with_security_headers() {
 #[tokio::test]
 async fn signup_flow_creates_user_record() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let workspace = common::setup_workspace();
 
     let app = build_app();
 

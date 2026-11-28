@@ -3,20 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 #[test]
-fn web_generation_admission_has_no_legacy_transport() {
-    let page = include_str!("../../../static/chat.js");
-    let session = include_str!("../../../static/session-client.js");
-    for retired in ["fetchWithGenerateRetry", "GenerateConnectionError", "fetch('/chat'", "fetch('/regenerate'", "fetch(\"/chat\"", "fetch(\"/regenerate\""] {
-        assert!(!page.contains(retired), "page retains legacy transport: {retired}");
-        assert!(!session.contains(retired), "session retains legacy transport: {retired}");
-    }
-    assert!(page.contains("activitySync.generationResponse(kind, init)"));
-    let transport = include_str!("../../../static/activity-sync.js");
-    assert!(transport.contains("'X-Generation-Mode': 'durable'"));
-}
-
-#[test]
-fn generate_connection_recovery() {
+fn rejected_generation_admission_keeps_the_draft_and_shows_the_error() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let run = Command::new("node")
         .arg(root.join("chatbot-server/tests/fixtures/generate_connection_recovery_test.js"))
@@ -26,5 +13,10 @@ fn generate_connection_recovery() {
         .arg(root.join("static/stream-decoder.js"))
         .output()
         .expect("test image must provide the JS behavior-test runtime");
-    assert!(run.status.success(), "JS generation recovery: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
 }

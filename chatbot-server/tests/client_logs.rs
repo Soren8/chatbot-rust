@@ -13,8 +13,6 @@ use chatbot_server::{build_router_with_identity, identity::RequestIdentity};
 use std::{io::Write, sync::{Arc, Mutex}};
 use tower::ServiceExt;
 
-static WORKSPACE_LOCK: Mutex<()> = Mutex::new(());
-
 #[derive(Clone)]
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
@@ -137,7 +135,7 @@ async fn session_cookie_from_home(
 
 #[tokio::test]
 async fn client_logs_accept_live_session_cookie_without_csrf() {
-    let _lock = WORKSPACE_LOCK.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     common::init_tracing();
     let _workspace = TestWorkspace::with_config(&test_config());
     let app = build_router(resolve_static_root());
@@ -168,7 +166,7 @@ async fn client_logs_accept_live_session_cookie_without_csrf() {
 
 #[tokio::test]
 async fn client_logs_reject_unknown_sessions() {
-    let _lock = WORKSPACE_LOCK.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     common::init_tracing();
     let _workspace = TestWorkspace::with_config(&test_config());
     let app = build_router(resolve_static_root());
@@ -214,7 +212,7 @@ async fn client_logs_reject_unknown_sessions() {
 
 #[tokio::test]
 async fn client_logs_require_live_session_without_csrf_and_reject_bad_csrf() {
-    let _lock = WORKSPACE_LOCK.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = TestWorkspace::with_config(&test_config());
     let store = Arc::new(HttpSessionStore::new(3600));
     let app = build_router_with_identity(resolve_static_root(), RequestIdentity::with_store_and_csrf(store.clone(), true));
@@ -235,7 +233,7 @@ async fn client_logs_require_live_session_without_csrf_and_reject_bad_csrf() {
 
 #[tokio::test]
 async fn client_logs_reject_csrf_header_without_live_session_when_csrf_disabled() {
-    let _lock = WORKSPACE_LOCK.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = TestWorkspace::with_config(&format!("{}csrf: false\n", test_config()));
     let store = Arc::new(HttpSessionStore::new(3600));
     let app = build_router_with_identity(resolve_static_root(), RequestIdentity::with_store(store));
@@ -250,7 +248,7 @@ async fn client_logs_reject_csrf_header_without_live_session_when_csrf_disabled(
 
 #[tokio::test]
 async fn client_logs_do_not_emit_secrets_in_source_field() {
-    let _lock = WORKSPACE_LOCK.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = TestWorkspace::with_config(&test_config());
     let captured = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN)

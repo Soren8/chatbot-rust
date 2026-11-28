@@ -1,16 +1,14 @@
 use std::{
-    env, fs,
-    sync::{Mutex, OnceLock},
+    fs,
 };
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
-use bcrypt::{hash, DEFAULT_COST};
 use chatbot_core::{
     session,
-    user_store::{CreateOutcome, UserStore},
+    user_store::{UserStore},
 };
 use chatbot_server::{build_router, resolve_static_root};
 use tower::ServiceExt;
@@ -19,28 +17,9 @@ mod common;
 
 const REMEMBER_MAX_AGE: &str = "2592000";
 
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 fn build_app() -> axum::Router {
     let static_root = resolve_static_root();
     build_router(static_root)
-}
-
-fn setup_workspace() -> common::TestWorkspace {
-    env::set_var("SECRET_KEY", "integration_test_secret");
-    common::TestWorkspace::with_openai_provider()
-}
-
-fn seed_user(username: &str, password: &str) {
-    let mut store = UserStore::new().expect("initialise user store");
-    let hashed = hash(password, DEFAULT_COST).expect("hash password");
-    match store.create_user(username, &hashed) {
-        Ok(CreateOutcome::Created) | Ok(CreateOutcome::AlreadyExists) => {}
-        Err(err) => panic!("failed to create test user: {err}"),
-    }
 }
 
 fn set_cookie_values(response_headers: &axum::http::HeaderMap) -> Vec<String> {
@@ -229,9 +208,9 @@ async fn fresh_restore_session(
 #[tokio::test]
 async fn login_with_remember_checkbox_issues_durable_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
-    seed_user("rememberuser", "Sup3rS3cret!");
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
+    common::seed_user("rememberuser", "Sup3rS3cret!");
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -280,9 +259,9 @@ async fn login_with_remember_checkbox_issues_durable_cookie() {
 #[tokio::test]
 async fn login_without_checkbox_issues_no_remember_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
-    seed_user("noremember", "Sup3rS3cret!");
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
+    common::seed_user("noremember", "Sup3rS3cret!");
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -305,10 +284,10 @@ async fn login_without_checkbox_issues_no_remember_cookie() {
 #[tokio::test]
 async fn remember_login_restores_session_after_restart() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "restartuser";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -362,10 +341,10 @@ async fn remember_login_restores_session_after_restart() {
 #[tokio::test]
 async fn remember_login_requires_csrf() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "csrfuser";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -378,11 +357,11 @@ async fn remember_login_requires_csrf() {
 #[tokio::test]
 async fn remember_login_with_username_must_match_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "matchuser";
-    seed_user(username, "Sup3rS3cret!");
-    seed_user("otheruser", "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
+    common::seed_user("otheruser", "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -430,10 +409,10 @@ async fn remember_login_with_username_must_match_cookie() {
 #[tokio::test]
 async fn remember_previous_generation_rejected_without_revoking() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "graceuser";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, first_token) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -459,10 +438,10 @@ async fn remember_previous_generation_rejected_without_revoking() {
 #[tokio::test]
 async fn remember_two_generations_old_replay_rejected_without_revocation() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "replayuser";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, first_token) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -497,10 +476,10 @@ async fn remember_two_generations_old_replay_rejected_without_revocation() {
 #[tokio::test]
 async fn home_auto_restores_remembered_session_after_restart() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "homerestore";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -566,10 +545,10 @@ async fn home_auto_restores_remembered_session_after_restart() {
 #[tokio::test]
 async fn home_auto_restore_sets_per_account_remember_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "homeacct";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -603,10 +582,10 @@ async fn home_auto_restore_sets_per_account_remember_cookie() {
 #[tokio::test]
 async fn home_auto_restore_twice_does_not_self_revoke_per_account_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "twicerestore";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, first_remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -676,8 +655,8 @@ async fn home_auto_restore_twice_does_not_self_revoke_per_account_cookie() {
 #[tokio::test]
 async fn keyauth_route_is_gone() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let app = build_app();
     let response = app
         .oneshot(
@@ -700,11 +679,11 @@ async fn keyauth_route_is_gone() {
 #[tokio::test]
 async fn encryption_key_alone_does_not_mint_session() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "keyonlyuser";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
     register_verifier(username, password);
 
     let app = build_app();
@@ -724,11 +703,11 @@ async fn encryption_key_alone_does_not_mint_session() {
 #[tokio::test]
 async fn remember_login_sets_enc_key_cookie_when_key_matches() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "rememberenc";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
     register_verifier(username, password);
 
     let app = build_app();
@@ -750,10 +729,10 @@ async fn remember_login_sets_enc_key_cookie_when_key_matches() {
 #[tokio::test]
 async fn remember_login_without_key_does_not_set_enc_key() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "remembernokey";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -774,10 +753,10 @@ async fn remember_login_without_key_does_not_set_enc_key() {
 #[tokio::test]
 async fn login_without_remember_revokes_existing_token() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "optoutuser";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -833,10 +812,10 @@ async fn login_without_remember_revokes_existing_token() {
 #[tokio::test]
 async fn logout_keeps_remember_token() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "logoutremember";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (session_cookie, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -881,10 +860,10 @@ async fn logout_keeps_remember_token() {
 #[tokio::test]
 async fn per_account_cookie_survives_switching_accounts() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
-    seed_user("aliceacct", "Sup3rS3cret!");
-    seed_user("bobacct", "Sup3rS3cret!");
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
+    common::seed_user("aliceacct", "Sup3rS3cret!");
+    common::seed_user("bobacct", "Sup3rS3cret!");
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -924,10 +903,10 @@ async fn per_account_cookie_survives_switching_accounts() {
 #[tokio::test]
 async fn remembered_login_as_second_account_keeps_first_family() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
-    seed_user("aliceacct", "Sup3rS3cret!");
-    seed_user("bobacct", "Sup3rS3cret!");
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
+    common::seed_user("aliceacct", "Sup3rS3cret!");
+    common::seed_user("bobacct", "Sup3rS3cret!");
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -993,10 +972,10 @@ fn remember_family_count(workspace: &common::TestWorkspace) -> usize {
 #[tokio::test]
 async fn remember_login_refreshes_existing_family() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let workspace = common::setup_workspace();
     let username = "refreshfamily";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, remember) = login_with_remember(&app, username, "Sup3rS3cret!").await;
@@ -1024,10 +1003,10 @@ async fn remember_login_refreshes_existing_family() {
 #[tokio::test]
 async fn forget_revokes_only_matching_account() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
-    seed_user("aliceforget", "Sup3rS3cret!");
-    seed_user("bobforget", "Sup3rS3cret!");
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
+    common::seed_user("aliceforget", "Sup3rS3cret!");
+    common::seed_user("bobforget", "Sup3rS3cret!");
 
     let app = build_app();
     let (_session, alice_remember) = login_with_remember(&app, "aliceforget", "Sup3rS3cret!").await;
@@ -1109,11 +1088,11 @@ async fn forget_revokes_only_matching_account() {
 #[tokio::test]
 async fn login_with_remember_issues_per_account_enc_key_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "encacctuser";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -1152,11 +1131,11 @@ async fn login_with_remember_issues_per_account_enc_key_cookie() {
 #[tokio::test]
 async fn remember_login_promotes_account_enc_key_without_header() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "encpromote";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -1189,11 +1168,11 @@ async fn remember_login_promotes_account_enc_key_without_header() {
 #[tokio::test]
 async fn logout_keeps_account_enc_key_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "enclogout";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -1237,11 +1216,11 @@ async fn logout_keeps_account_enc_key_cookie() {
 #[tokio::test]
 async fn forget_clears_account_enc_key_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "encforget";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -1286,11 +1265,11 @@ async fn forget_clears_account_enc_key_cookie() {
 #[tokio::test]
 async fn home_auto_restore_promotes_account_enc_key_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "enchomerestore";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let app = build_app();
     let (csrf, cookies) = get_login_page(&app, None).await;
@@ -1322,13 +1301,13 @@ async fn home_auto_restore_promotes_account_enc_key_cookie() {
 #[tokio::test]
 async fn multi_account_modifying_one_does_not_clobber_other() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let alice = "alice_clobber";
     let bob = "bob_clobber";
     let password = "Sup3rS3cret!";
-    seed_user(alice, password);
-    seed_user(bob, password);
+    common::seed_user(alice, password);
+    common::seed_user(bob, password);
     register_verifier(alice, password);
     register_verifier(bob, password);
     let alice_key = derive_key_b64(alice, password);
@@ -1427,13 +1406,13 @@ async fn multi_account_modifying_one_does_not_clobber_other() {
 #[tokio::test]
 async fn multi_account_unremembered_login_does_not_inherit_remember_or_clobber_other() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let alice = "alice_unrem";
     let bob = "bob_unrem";
     let password = "Sup3rS3cret!";
-    seed_user(alice, password);
-    seed_user(bob, password);
+    common::seed_user(alice, password);
+    common::seed_user(bob, password);
     register_verifier(alice, password);
     register_verifier(bob, password);
     let alice_key = derive_key_b64(alice, password);
@@ -1501,13 +1480,13 @@ async fn multi_account_unremembered_login_does_not_inherit_remember_or_clobber_o
 #[tokio::test]
 async fn forget_expired_or_revoked_account_clears_cookies_without_affecting_other() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let alice = "alice_forget_safe";
     let bob = "bob_forget_safe";
     let password = "Sup3rS3cret!";
-    seed_user(alice, password);
-    seed_user(bob, password);
+    common::seed_user(alice, password);
+    common::seed_user(bob, password);
 
     let app = build_app();
 
@@ -1569,10 +1548,10 @@ async fn forget_expired_or_revoked_account_clears_cookies_without_affecting_othe
 #[tokio::test]
 async fn rotated_out_account_cookie_can_forget_its_family() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let workspace = common::setup_workspace();
     let username = "rotation_forget";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
     let app = build_app();
     let (_session, previous) = login_with_remember(&app, username, "Sup3rS3cret!").await;
     let (csrf, guest_with_token) = fresh_restore_session(&app, &previous).await;
@@ -1603,10 +1582,10 @@ async fn rotated_out_account_cookie_can_forget_its_family() {
 async fn forged_family_cookie_cannot_forget_victim_family() {
     use base64::Engine;
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let workspace = common::setup_workspace();
     let username = "forged_forget";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
     let app = build_app();
     let (_session, valid) = login_with_remember(&app, username, "Sup3rS3cret!").await;
     let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1634,10 +1613,10 @@ async fn forged_family_cookie_cannot_forget_victim_family() {
 async fn forged_family_cookie_on_home_cannot_delete_victim_family() {
     use base64::Engine;
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let workspace = common::setup_workspace();
     let username = "forged_home";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
     let app = build_app();
     let (_session, valid) = login_with_remember(&app, username, "Sup3rS3cret!").await;
     let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1664,10 +1643,10 @@ async fn forged_family_cookie_on_home_cannot_delete_victim_family() {
 #[tokio::test]
 async fn rotated_out_generic_cookie_alone_can_forget_its_family() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let workspace = common::setup_workspace();
     let username = "generic_rotation_forget";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
     let app = build_app();
     let (_session, previous) = login_with_remember(&app, username, "Sup3rS3cret!").await;
 
@@ -1702,10 +1681,10 @@ async fn rotated_out_generic_cookie_alone_can_forget_its_family() {
 async fn forged_generic_cookie_cannot_forget_victim_family() {
     use base64::Engine;
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let workspace = common::setup_workspace();
     let username = "forged_generic_forget";
-    seed_user(username, "Sup3rS3cret!");
+    common::seed_user(username, "Sup3rS3cret!");
     let app = build_app();
     let (_session, valid) = login_with_remember(&app, username, "Sup3rS3cret!").await;
     let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD

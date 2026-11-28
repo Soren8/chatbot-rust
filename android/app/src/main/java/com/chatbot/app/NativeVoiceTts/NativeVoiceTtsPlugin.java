@@ -12,10 +12,12 @@ import android.webkit.CookieManager;
 
 import com.chatbot.app.audio.OggOpusStreamDecoder;
 import com.chatbot.app.audio.AudioFocusCompat;
-import com.chatbot.app.audio.TtsAudioPolicy;
 import com.chatbot.app.audio.TtsDownloadQueue;
 import com.chatbot.app.audio.TtsBodyInputStream;
+import com.chatbot.app.audio.TtsClipFetcher;
 import com.chatbot.app.audio.TtsClipOutcome;
+import com.chatbot.app.audio.TtsPlaybackSession;
+import com.chatbot.app.audio.TtsTrackController;
 import com.chatbot.app.audio.VoiceAudioRoute;
 import com.chatbot.app.util.ClientLogReporter;
 import com.getcapacitor.JSObject;
@@ -34,7 +36,6 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -54,10 +55,6 @@ public class NativeVoiceTtsPlugin extends Plugin {
     private static final int DEFAULT_SAMPLE_RATE = 24000;
     private static final int QUEUE_POLL_MS = 100;
     private static final int MAX_WAV_BYTES = 8 * 1024 * 1024;
-    /** Backoff before each clip GET retry: a blipping link fails back-to-back attempts. */
-    private static final int CLIP_RETRY_BACKOFF_MS = 700;
-    /** Bound clip GET attempts (initial + retries) so one bad sentence skips instead of head-blocking the queue. Parity with JS MAX_TTS_SENTENCE_RETRIES. */
-    private static final int MAX_CLIP_ATTEMPTS = 4;
     private static final int MAX_QUEUED_CLIPS = 4;
     private static final int DOWNLOAD_CONCURRENCY = 2;
     private static final int CLIP_BODY_STALL_MS = 15000;
@@ -73,25 +70,34 @@ public class NativeVoiceTtsPlugin extends Plugin {
     }
 
     private volatile TtsDownloadQueue<AudioClip> audioQueue;
-    private final AtomicBoolean sessionActive = new AtomicBoolean(false);
     private final AtomicBoolean endOfQueueMarked = new AtomicBoolean(false);
-    private final AtomicBoolean stopRequested = new AtomicBoolean(false);
     private final AtomicBoolean playbackStartedNotified = new AtomicBoolean(false);
     private final AtomicLong bytesWritten = new AtomicLong(0);
     /** Invalidates a worker that outlives a stop/restart or a WebView reload. */
-    private final AtomicLong playbackGeneration = new AtomicLong(0);
+    private final TtsPlaybackSession session = new TtsPlaybackSession();
 
     private volatile Thread workerThread;
-    private volatile AudioTrack audioTrack;
     private final Set<HttpURLConnection> activeConnections = new HashSet<>();
     private final Object connectionLock = new Object();
-    private volatile int trackSampleRate = DEFAULT_SAMPLE_RATE;
-    /** Usage the live AudioTrack was built with; recreated on voice enter/exit. */
-    private volatile int trackUsage = AudioAttributes.USAGE_MEDIA;
-    /** Usage the held focus request was built with; -1 when none is held. */
-    private volatile int focusUsage = -1;
+    private final TtsTrackController<AudioTrack, AudioFocusCompat.Focus> tracks =
+            new TtsTrackController<>(new TrackPlatform(), DEFAULT_SAMPLE_RATE);
+    private final TtsClipFetcher.Diagnostics diagnostics = new TtsClipFetcher.Diagnostics() {
+        @Override
+        public void debug(String message) {
+            Log.d(TAG, message);
+        }
+
+        @Override
+        public void error(String message) {
+            Log.e(TAG, message);
+        }
+
+        @Override
+        public void report(String message) {
+            ClientLogReporter.report("VOICE-ERROR", message);
+        }
+    };
     private static volatile NativeVoiceTtsPlugin instance;
-    private AudioFocusCompat.Focus currentFocusRequest;
 
     @Override
     public void load() {
@@ -108,18 +114,16 @@ public class NativeVoiceTtsPlugin extends Plugin {
 
     public static boolean isSessionActive() {
         NativeVoiceTtsPlugin plugin = instance;
-        return plugin != null && plugin.sessionActive.get();
+        return plugin != null && plugin.session.isActive();
     }
 
     @PluginMethod
     public void beginSession(PluginCall call) {
         stopPlaybackInternal(false);
         endOfQueueMarked.set(false);
-        stopRequested.set(false);
         playbackStartedNotified.set(false);
         bytesWritten.set(0);
-        sessionActive.set(true);
-        long gen = playbackGeneration.incrementAndGet();
+        long gen = session.begin();
         startWorker(gen);
         JSObject ret = new JSObject();
         ret.put("generation", gen);
@@ -135,7 +139,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
             return;
         }
         TtsDownloadQueue<AudioClip> queue = audioQueue;
-        long generation = playbackGeneration.get();
+        long generation = session.generation();
         if (!isGenerationActive(generation) || queue == null) {
             call.reject("no active session; call beginSession first");
             return;
@@ -163,11 +167,9 @@ public class NativeVoiceTtsPlugin extends Plugin {
         }
         stopPlaybackInternal(false);
         endOfQueueMarked.set(false);
-        stopRequested.set(false);
         playbackStartedNotified.set(false);
         bytesWritten.set(0);
-        sessionActive.set(true);
-        long gen = playbackGeneration.incrementAndGet();
+        long gen = session.begin();
         startWorker(gen);
         audioQueue.offer(url.trim(), () -> playUrlToTrack(url.trim(), gen));
         endOfQueueMarked.set(true);
@@ -190,9 +192,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
     }
 
     private boolean isGenerationActive(long generation) {
-        return generation == playbackGeneration.get()
-                && sessionActive.get()
-                && !stopRequested.get();
+        return session.isCurrent(generation);
     }
 
     private void workerLoop(long generation, TtsDownloadQueue<AudioClip> queue) {
@@ -202,19 +202,10 @@ public class NativeVoiceTtsPlugin extends Plugin {
                 if (pending != null) {
                     String outcome = TtsClipOutcome.FAILED;
                     try {
-                        AudioClip clip = pending.await();
-                        if (clip != null && isGenerationActive(generation)) {
-                            if (writePcmToTrack(clip.sampleRate, clip.pcm, generation)) {
-                                outcome = TtsClipOutcome.PLAYED;
-                            }
-                        }
-                    } catch (ExecutionException e) {
-                        Throwable cause = e.getCause();
-                        outcome = TtsClipOutcome.forFailure(cause);
-                        Log.e(TAG, "clip download failed");
-                    } catch (IOException e) {
-                        outcome = TtsClipOutcome.FAILED;
-                        Log.e(TAG, "clip playback failed; stopping queue");
+                        outcome = TtsClipFetcher.consume(pending::await,
+                                () -> isGenerationActive(generation),
+                                clip -> writePcmToTrack(clip.sampleRate, clip.pcm, generation),
+                                diagnostics);
                     } finally {
                         queue.complete(pending);
                         if (isGenerationActive(generation)) {
@@ -251,37 +242,8 @@ public class NativeVoiceTtsPlugin extends Plugin {
     }
 
     private AudioClip playUrlToTrack(String urlStr, long generation) throws IOException {
-        IOException last = null;
-        for (int attempt = 0; attempt < MAX_CLIP_ATTEMPTS && isGenerationActive(generation); attempt++) {
-            if (!isGenerationActive(generation)) {
-                return null;
-            }
-            if (attempt > 0) {
-                // Wait out a brief connectivity blip (cell handoff, tunnel
-                // reconnect) instead of burning all attempts back-to-back.
-                try {
-                    Thread.sleep(Math.min((long) CLIP_RETRY_BACKOFF_MS * attempt, 3000L));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw last != null ? last : new IOException("playback interrupted");
-                }
-                if (!isGenerationActive(generation)) {
-                    return null;
-                }
-            }
-            try {
-                return playUrlToTrackOnce(urlStr, generation);
-            } catch (IOException e) {
-                if (e instanceof TtsClipOutcome.ExpiredToken) throw e;
-                last = e;
-                Log.e(TAG, "playUrlToTrack attempt " + attempt + " failed");
-            }
-        }
-        if (last != null) {
-            ClientLogReporter.report("VOICE-ERROR", "voice: tts clip failed after retries");
-            throw last;
-        }
-        return null;
+        return TtsClipFetcher.fetch(() -> playUrlToTrackOnce(urlStr, generation),
+                () -> isGenerationActive(generation), Thread::sleep, diagnostics);
     }
 
     private AudioClip playUrlToTrackOnce(String urlStr, long generation) throws IOException {
@@ -305,17 +267,8 @@ public class NativeVoiceTtsPlugin extends Plugin {
                 conn.setRequestProperty("Cookie", cookie);
             }
             int code = conn.getResponseCode();
-            Log.d(TAG, "GET code=" + code);
-            if (code == 404 || code == 401 || code == 403) {
-                Log.e(TAG, "GET non-retryable code=" + code);
-                ClientLogReporter.report("VOICE-ERROR", "voice: tts clip non-retryable code=" + code);
-                if (TtsClipOutcome.isExpiredHttpStatus(code)) {
-                    throw new TtsClipOutcome.ExpiredToken();
-                }
+            if (!TtsClipFetcher.readBody(code, diagnostics)) {
                 return null;
-            }
-            if (code < 200 || code >= 300) {
-                throw new IOException("HTTP " + code);
             }
             // Headers wait for synthesis; once audio exists, recover a stalled link sooner.
             conn.setReadTimeout(CLIP_BODY_STALL_MS);
@@ -563,7 +516,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
         int offset = 0;
         int remaining = pcm.length & ~1;
         while (remaining > 0) {
-            if (!isGenerationActive(generation) || audioTrack != track) {
+            if (!isGenerationActive(generation) || tracks.current() != track) {
                 return false;
             }
             int written;
@@ -590,35 +543,107 @@ public class NativeVoiceTtsPlugin extends Plugin {
         }
     }
 
-    private void requestAudioFocus(boolean inCommunication) {
+    private AudioManager audioManager() {
         Context ctx = getContext();
-        if (ctx == null) {
-            return;
+        return ctx != null ? (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE) : null;
+    }
+
+    /** Android leaves of {@link TtsTrackController}; never writes a stream volume. */
+    private final class TrackPlatform implements TtsTrackController.Platform<AudioTrack, AudioFocusCompat.Focus> {
+        @Override
+        public boolean focusAvailable() {
+            return audioManager() != null;
         }
-        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-        if (am == null) {
-            return;
+
+        @Override
+        public AudioFocusCompat.Focus requestFocus(int usage) {
+            // Same attributes for player and focus.
+            return AudioFocusCompat.request(audioManager(), change -> {},
+                    new AudioAttributes.Builder()
+                            .setUsage(usage)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(), AudioManager.STREAM_MUSIC);
         }
-        // Same attributes for player and focus. Never write a stream volume:
-        // the user's level must survive track creation.
-        int desiredUsage = TtsAudioPolicy.playbackUsage(inCommunication);
-        if (!TtsAudioPolicy.shouldRefreshFocus(currentFocusRequest != null, focusUsage, desiredUsage)) {
-            return;
-        }
-        if (currentFocusRequest != null) {
-            try {
-                AudioFocusCompat.abandon(am, currentFocusRequest);
-            } catch (Exception ignored) {
+
+        @Override
+        public void abandonFocus(AudioFocusCompat.Focus focus) {
+            AudioManager am = audioManager();
+            if (am != null) {
+                AudioFocusCompat.abandon(am, focus);
             }
-            currentFocusRequest = null;
         }
-        AudioFocusCompat.Focus req = AudioFocusCompat.request(am, change -> {},
-                new AudioAttributes.Builder()
-                        .setUsage(desiredUsage)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(), AudioManager.STREAM_MUSIC);
-        currentFocusRequest = req;
-        focusUsage = desiredUsage;
+
+        @Override
+        public int minBufferBytes(int sampleRate) {
+            return AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+        }
+
+        @Override
+        public AudioTrack create(int usage, boolean legacyMusicStream, int sampleRate, int bufferBytes) {
+            AudioAttributes.Builder attrsBuilder = new AudioAttributes.Builder()
+                    .setUsage(usage)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH);
+            if (legacyMusicStream) {
+                attrsBuilder.setLegacyStreamType(AudioManager.STREAM_MUSIC);
+            }
+            AudioFormat format = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build();
+            return new AudioTrack.Builder()
+                    .setAudioAttributes(attrsBuilder.build())
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+        }
+
+        @Override
+        public boolean hasHeadsetOrBluetooth() {
+            return hasHeadsetOrBluetoothConnected(audioManager());
+        }
+
+        @Override
+        public void preferBuiltInSpeaker(AudioTrack track) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                return;
+            }
+            AudioDeviceInfo speaker = findBuiltInSpeaker();
+            if (speaker != null) {
+                try {
+                    track.setPreferredDevice(speaker);
+                } catch (Exception e) {
+                    Log.w(TAG, "setPreferredDevice failed", e);
+                }
+            }
+        }
+
+        @Override
+        public boolean isPlaying(AudioTrack track) {
+            return track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING;
+        }
+
+        @Override
+        public void play(AudioTrack track) {
+            track.play();
+        }
+
+        @Override
+        public void setFullVolume(AudioTrack track) {
+            track.setVolume(1.0f);
+        }
+
+        @Override
+        public void stop(AudioTrack track) {
+            track.stop();
+        }
+
+        @Override
+        public void release(AudioTrack track) {
+            track.release();
+        }
     }
 
     private boolean hasHeadsetOrBluetoothConnected(AudioManager am) {
@@ -661,78 +686,16 @@ public class NativeVoiceTtsPlugin extends Plugin {
     }
 
     private AudioTrack ensureTrackPlaying(int sampleRate, long generation) {
-        boolean inCommunication = isVoiceRouteActive();
-        int desiredUsage = TtsAudioPolicy.playbackUsage(inCommunication);
-        AudioTrack track = audioTrack;
-        if (!TtsAudioPolicy.shouldRecreateTrack(track != null,
-                trackUsage, trackSampleRate, desiredUsage, sampleRate)) {
-            if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
-                track.play();
-            }
-            return track;
-        }
-        // New track or usage/rate change: (re)acquire matching focus once
-        // here, not per sentence, so steady playback avoids per-sentence
-        // binder churn and mixer ducking. The reuse path above keeps held focus.
-        requestAudioFocus(inCommunication);
-        if (track != null) {
-            try {
-                track.stop();
-            } catch (Exception ignored) {
-            }
-            track.release();
-            audioTrack = null;
+        return tracks.ensurePlaying(sampleRate, isVoiceRouteActive(), created -> {
             bytesWritten.set(0);
-        }
-        trackSampleRate = sampleRate;
-        trackUsage = desiredUsage;
-        AudioAttributes.Builder attrsBuilder = new AudioAttributes.Builder()
-                .setUsage(desiredUsage)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH);
-        if (TtsAudioPolicy.useLegacyMusicStream(inCommunication)) {
-            attrsBuilder.setLegacyStreamType(AudioManager.STREAM_MUSIC);
-        }
-        AudioAttributes attrs = attrsBuilder.build();
-        AudioFormat format = new AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                .build();
-        int minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT);
-        track = new AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(Math.max(minBuf * 4, 1024 * 64))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Context ctx = getContext();
-            AudioManager am = ctx != null ? (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE) : null;
-            if (am != null && TtsAudioPolicy.preferBuiltInSpeaker(
-                    inCommunication, hasHeadsetOrBluetoothConnected(am))) {
-                AudioDeviceInfo speaker = findBuiltInSpeaker();
-                if (speaker != null) {
-                    try {
-                        track.setPreferredDevice(speaker);
-                    } catch (Exception e) {
-                        Log.w(TAG, "setPreferredDevice failed", e);
-                    }
-                }
+            if (playbackStartedNotified.compareAndSet(false, true)) {
+                notifyStarted(generation);
             }
-        }
-        track.setVolume(1.0f);
-        audioTrack = track;
-        bytesWritten.set(0);
-        track.play();
-        if (playbackStartedNotified.compareAndSet(false, true)) {
-            notifyStarted(generation);
-        }
-        return track;
+        });
     }
 
     private void drainPlaybackBuffer() throws InterruptedException {
-        AudioTrack track = audioTrack;
+        AudioTrack track = tracks.current();
         if (track == null) {
             return;
         }
@@ -740,12 +703,12 @@ public class NativeVoiceTtsPlugin extends Plugin {
         if (written <= 0) {
             return;
         }
-        long durationMs = (written / 2 * 1000L) / trackSampleRate;
+        long durationMs = (written / 2 * 1000L) / tracks.sampleRate();
         long deadline = System.currentTimeMillis() + Math.min(durationMs + 200, 30000);
         long lastPlayedBytes = -1;
         int stalledTicks = 0;
         while (System.currentTimeMillis() < deadline) {
-            if (stopRequested.get()) {
+            if (session.isStopRequested()) {
                 return;
             }
             int head = track.getPlaybackHeadPosition();
@@ -767,17 +730,8 @@ public class NativeVoiceTtsPlugin extends Plugin {
     }
 
     private void stopPlaybackInternal(boolean notifyStopped) {
-        // Capture before teardown: an idle stop must not emit 'ended'. The
-        // event dispatch is async, so a stale 'ended' from this stop can land
-        // on the listener of a session begun right after it (cold app start
-        // after a relaunch) and kill that session at birth.
-        boolean wasActive = sessionActive.getAndSet(false);
-        // Do not increment playbackGeneration until after the ended event:
-        // the no-arg notify carries get, which must still be the ending
-        // session's generation so the JS listener accepts it. Incrementing
-        // first would send the teardown generation and the ended event would
-        // be discarded, wedging TTS in playing state.
-        stopRequested.set(true);
+        // Capture before teardown: an idle stop must not emit 'ended'.
+        boolean wasActive = session.beginStop();
         endOfQueueMarked.set(false);
         TtsDownloadQueue<AudioClip> queue = audioQueue;
         audioQueue = null;
@@ -792,18 +746,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
             connection.disconnect();
         }
 
-        AudioTrack track = audioTrack;
-        if (track != null) {
-            try {
-                track.stop();
-            } catch (Exception ignored) {
-            }
-            try {
-                track.release();
-            } catch (Exception ignored) {
-            }
-            audioTrack = null;
-        }
+        tracks.releaseTrack();
 
         Thread t = workerThread;
         if (t != null && t != Thread.currentThread()) {
@@ -820,44 +763,19 @@ public class NativeVoiceTtsPlugin extends Plugin {
         bytesWritten.set(0);
 
         if (notifyStopped) {
-            if (currentFocusRequest != null) {
-                Context ctx = getContext();
-                if (ctx != null) {
-                    AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-                    if (am != null) {
-                        AudioFocusCompat.abandon(am, currentFocusRequest);
-                    }
-                }
-                currentFocusRequest = null;
-                focusUsage = -1;
-            }
+            tracks.abandonFocus();
             NativeMicPlugin.reclaimAudioFocusIfPresent();
         }
 
-        if (notifyStopped && wasActive) {
-            notifySessionEnded();
-        }
-        playbackGeneration.incrementAndGet();
+        session.finishStop(notifyStopped, wasActive, this::notifySessionEnded);
     }
 
     private void releaseAudioTrack(long generation) {
-        if (generation != playbackGeneration.get()) {
+        if (generation != session.generation()) {
             return;
         }
-        AudioTrack track = audioTrack;
-        audioTrack = null;
         bytesWritten.set(0);
-        if (track == null) {
-            return;
-        }
-        try {
-            track.stop();
-        } catch (Exception ignored) {
-        }
-        try {
-            track.release();
-        } catch (Exception ignored) {
-        }
+        tracks.detachTrack();
     }
 
     private void notifyStarted(long generation) {
@@ -865,10 +783,6 @@ public class NativeVoiceTtsPlugin extends Plugin {
         ret.put("type", "started");
         ret.put("generation", generation);
         notifyListeners("playbackState", ret);
-    }
-
-    private void notifySessionEnded() {
-        notifySessionEnded(playbackGeneration.get());
     }
 
     private void notifySessionEnded(long generation) {

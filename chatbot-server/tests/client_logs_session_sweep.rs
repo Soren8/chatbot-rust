@@ -15,8 +15,7 @@ use chatbot_server::{build_router_with_identity, identity::RequestIdentity, reso
 use chatbot_test_support::TestWorkspace;
 use tower::ServiceExt;
 
-/// `HttpSessionStore` floors its timeout at 60 s.
-const TIMEOUT_SECS: u64 = 60;
+const TIMEOUT: Duration = Duration::from_millis(1500);
 const LIVE_SESSIONS: usize = 5;
 
 async fn post_logs(app: &axum::Router, cookie: Option<&str>) -> StatusCode {
@@ -52,14 +51,14 @@ async fn new_session(app: &axum::Router) -> String {
 async fn client_logs_do_not_sweep_expired_sessions() {
     common::init_tracing();
     let _workspace = TestWorkspace::with_openai_provider();
-    let store = Arc::new(HttpSessionStore::new(TIMEOUT_SECS));
+    let store = Arc::new(HttpSessionStore::with_timeout(TIMEOUT));
     let app = build_router_with_identity(
         resolve_static_root(),
         RequestIdentity::with_store_and_csrf(store.clone(), true),
     );
 
     let expired = new_session(&app).await;
-    tokio::time::sleep(Duration::from_secs(TIMEOUT_SECS + 1)).await;
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(100)).await;
     let mut live = Vec::new();
     for _ in 0..LIVE_SESSIONS {
         live.push(new_session(&app).await);

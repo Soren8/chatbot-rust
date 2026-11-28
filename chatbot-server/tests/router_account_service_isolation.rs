@@ -12,7 +12,7 @@
 use std::{
     env,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use axum::{
@@ -31,22 +31,10 @@ use chatbot_server::{
     build_router_with_services, identity::RequestIdentity, resolve_static_root,
     services::AppServices,
 };
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn disable_rate_limits() {
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "0");
@@ -102,13 +90,6 @@ fn find_pairs(cookies: &[String], name: &str) -> Vec<String> {
         .map(|c| cookie_pair_value(c))
         .filter(|pair| pair.starts_with(&format!("{name}=")))
         .collect()
-}
-
-fn csrf_from_home(html: &str) -> String {
-    let re = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).expect("csrf regex");
-    re.captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("home csrf token present")
 }
 
 struct OwnedSetup {
@@ -276,7 +257,7 @@ async fn login_owned(
     let home_body = axum::body::to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
     (session, csrf, set_cookies)
 }
 
@@ -516,7 +497,7 @@ async fn post_remember(
 #[tokio::test]
 async fn owned_routers_isolate_password_login_and_chat() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -668,7 +649,7 @@ async fn owned_routers_isolate_password_login_and_chat() {
 #[tokio::test]
 async fn owned_remember_tokens_reject_peer_but_rotate_owner() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -783,7 +764,7 @@ async fn owned_remember_tokens_reject_peer_but_rotate_owner() {
 #[tokio::test]
 async fn owned_preferences_promotion_and_forget_stay_scoped() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -967,7 +948,7 @@ async fn owned_preferences_promotion_and_forget_stay_scoped() {
 #[tokio::test]
 async fn compatibility_constructors_share_account_http() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();

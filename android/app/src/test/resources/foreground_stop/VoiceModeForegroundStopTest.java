@@ -456,11 +456,58 @@ public final class VoiceModeForegroundStopTest {
 
     private static final class TestableService extends VoiceModeForegroundService {
         int stopSelfCalls;
+        final android.os.PowerManager power = new android.os.PowerManager();
+        final android.net.ConnectivityManager connectivity = new android.net.ConnectivityManager();
 
         @Override
         public void stopSelf() {
             stopSelfCalls++;
         }
+
+        @Override
+        public Object getSystemService(String name) {
+            if (POWER_SERVICE.equals(name)) return power;
+            if (CONNECTIVITY_SERVICE.equals(name)) return connectivity;
+            return null;
+        }
+
+        android.os.Handler keepAliveHandler() throws Exception {
+            java.lang.reflect.Field field = VoiceModeForegroundService.class.getDeclaredField("keepAliveHandler");
+            field.setAccessible(true);
+            return (android.os.Handler) field.get(this);
+        }
+
+        boolean wakeLockHeld() {
+            return power.created.stream().anyMatch(android.os.PowerManager.WakeLock::isHeld);
+        }
+    }
+
+    /** An accepted start holds the CPU and an internet request and keeps re-resuming the WebView until destroy. */
+    private static void acceptedStartHoldsCpuNetworkAndKeepAliveUntilDestroy(
+            TestableService service, int[] keepAlives) throws Exception {
+        check(service.wakeLockHeld(), "accepted start must hold a CPU wake lock");
+        check(service.power.created.size() == 1
+                        && service.power.created.get(0).level == android.os.PowerManager.PARTIAL_WAKE_LOCK
+                        && !service.power.created.get(0).referenceCounted,
+                "one non-reference-counted PARTIAL wake lock");
+        check(service.connectivity.held.size() == 1
+                        && service.connectivity.held.values().iterator().next().capabilities
+                                .contains(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                "accepted start must hold an internet network request");
+        android.os.Handler handler = service.keepAliveHandler();
+        check(handler.pending.size() == 1, "keep-alive tick must be scheduled: " + handler.pending.size());
+        Runnable tick = handler.pending.remove(0);
+        handler.delays.remove(0);
+        tick.run();
+        check(keepAlives[0] == 1, "keep-alive tick must reach the WebView hook");
+        check(handler.pending.size() == 1 && handler.delays.get(0) == 15_000L,
+                "keep-alive must re-arm every 15 s, got " + handler.delays);
+    }
+
+    private static void destroyReleasedCpuNetworkAndKeepAlive(TestableService service) throws Exception {
+        check(!service.wakeLockHeld(), "destroy must release the wake lock");
+        check(service.connectivity.held.isEmpty(), "destroy must release the network request");
+        check(service.keepAliveHandler().pending.isEmpty(), "destroy must cancel the keep-alive tick");
     }
 
     private static String generationExtraKey() throws Exception {
@@ -489,6 +536,8 @@ public final class VoiceModeForegroundStopTest {
         check(singleton.enter(backend), "service setup: enter accepted");
         long generation = singleton.currentGeneration();
         TestableService service = new TestableService();
+        int[] keepAlives = {0};
+        com.chatbot.app.audio.VoiceModeNativeHooks.setKeepAliveHandler(() -> keepAlives[0]++);
 
         android.content.Intent intent = new android.content.Intent(
                 context, VoiceModeForegroundService.class);
@@ -499,11 +548,14 @@ public final class VoiceModeForegroundStopTest {
         check(result == 2, "start command must stay non-sticky");
         check(singleton.isConfirmed(), "real start command must confirm");
         check(service.stopSelfCalls == 0, "accepted start must not stop itself");
+        acceptedStartHoldsCpuNetworkAndKeepAliveUntilDestroy(service, keepAlives);
 
         service.onDestroy();
 
         check(!singleton.isActive(), "real destroy must release");
         check(!singleton.isConfirmed(), "real destroy must clear");
+        destroyReleasedCpuNetworkAndKeepAlive(service);
+        com.chatbot.app.audio.VoiceModeNativeHooks.setKeepAliveHandler(null);
 
         check(singleton.enter(backend), "service re-enter accepted");
         long second = singleton.currentGeneration();

@@ -84,10 +84,7 @@ async fn guest_session(app: &Router) -> (String, String) {
         .await
         .expect("home body");
     let html = std::str::from_utf8(&body).expect("utf8");
-    let csrf = regex::Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#)
-        .unwrap()
-        .captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(html)
         .expect("csrf token");
     (common::extract_cookie(&set_cookie), csrf)
 }

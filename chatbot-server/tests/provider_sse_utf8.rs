@@ -3,10 +3,10 @@
 
 mod common;
 
+use tower::ServiceExt;
 use std::{
     env,
     net::SocketAddr,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -15,18 +15,11 @@ use axum::{
     Router,
 };
 use chatbot_server::{build_router, resolve_static_root};
-use regex::Regex;
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use tower::ServiceExt;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn provider_config(kind: &str, base_url: &str) -> String {
     let api_key_var = if kind == "xai" { "XAI_API_KEY" } else { "OPENAI_API_KEY" };
@@ -107,8 +100,7 @@ async fn guest_session(app: &Router) -> (String, String) {
     let response = app.clone().oneshot(Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap()).await.unwrap();
     let cookie = response.headers().get(header::SET_COOKIE).and_then(|v| v.to_str().ok()).map(common::extract_cookie).expect("session cookie");
     let body = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
-    let csrf = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).unwrap()
-        .captures(std::str::from_utf8(&body).unwrap()).and_then(|c| c.get(1).map(|m| m.as_str().to_owned())).expect("csrf token");
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body).unwrap()).expect("csrf token");
     (cookie, csrf)
 }
 
@@ -154,20 +146,20 @@ async fn chat(kind: &str, tool_aware: bool) {
 #[tokio::test]
 async fn openai_plain_stream_preserves_split_utf8() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     chat("openai", false).await;
 }
 
 #[tokio::test]
 async fn xai_responses_stream_preserves_split_utf8() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     chat("xai", false).await;
 }
 
 #[tokio::test]
 async fn openai_tool_aware_stream_preserves_split_utf8() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     chat("openai", true).await;
 }

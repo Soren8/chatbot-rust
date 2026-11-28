@@ -14,25 +14,9 @@ use bcrypt::{hash, DEFAULT_COST};
 use chatbot_core::user_store::{CreateOutcome, UserStore};
 use chatbot_server::{build_router, resolve_static_root};
 use chatbot_test_support::TestWorkspace;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
-
-static META_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-#[test]
-fn stt_receipts_have_a_dedicated_owner() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let source = std::fs::read_to_string(root.join("chatbot-server/src/stt.rs")).unwrap();
-    assert!(source.contains("services.stt_receipts()"));
-    assert!(!source.contains("services.generations()"));
-}
-
-static STT_TEST_MUTEX: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
 
 fn stt_test_config(voice_host: &str, voice_port: u16) -> String {
     format!(
@@ -109,7 +93,7 @@ fn stt_error_router() -> (Router, Arc<std::sync::Mutex<bool>>) {
 #[tokio::test]
 async fn stt_returns_clean_error_when_voice_service_fails() {
     common::init_tracing();
-    let _lock = STT_TEST_MUTEX.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
 
     let (router, hit) = stt_error_router();
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
@@ -143,9 +127,7 @@ async fn stt_returns_clean_error_when_voice_service_fails() {
         .await
         .expect("home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token");
     let cookie = common::extract_cookie(&set_cookie);
 
@@ -220,7 +202,7 @@ fn stt_success_router() -> (Router, Arc<std::sync::Mutex<usize>>) {
 
 #[tokio::test]
 async fn stt_replays_transcript_without_second_backend_call() {
-    let _lock = STT_TEST_MUTEX.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     let calls = Arc::new(std::sync::Mutex::new(0));
     let count = calls.clone();
     let router = Router::new().route("/v1/audio/transcriptions", post(move || {
@@ -233,7 +215,7 @@ async fn stt_replays_transcript_without_second_backend_call() {
     let home = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
     let cookie = common::extract_cookie(home.headers()[header::SET_COOKIE].to_str().unwrap());
     let body = axum::body::to_bytes(home.into_body(), 256 * 1024).await.unwrap();
-    let csrf = META_TOKEN_RE.captures(std::str::from_utf8(&body).unwrap()).unwrap()[1].to_owned();
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body).unwrap()).unwrap();
     let multipart = "--receipt\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\naudio\r\n--receipt--\r\n";
     for _ in 0..2 {
         let result = app.clone().oneshot(Request::builder().method(Method::POST).uri("/stt")
@@ -289,7 +271,7 @@ async fn post_stt_audio(app: &Router) -> (StatusCode, Value) {
     let home = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
     let cookie = common::extract_cookie(home.headers()[header::SET_COOKIE].to_str().unwrap());
     let body = axum::body::to_bytes(home.into_body(), 256 * 1024).await.unwrap();
-    let csrf = META_TOKEN_RE.captures(std::str::from_utf8(&body).unwrap()).unwrap()[1].to_owned();
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body).unwrap()).unwrap();
     let multipart = "--remote\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\naudio\r\n--remote--\r\n";
     let result = app.clone().oneshot(Request::builder().method(Method::POST).uri("/stt")
         .header(header::CONTENT_TYPE, "multipart/form-data; boundary=remote")
@@ -303,7 +285,7 @@ async fn post_stt_audio(app: &Router) -> (StatusCode, Value) {
 #[tokio::test]
 async fn stt_sends_openai_multipart_with_model_and_optional_bearer() {
     common::init_tracing();
-    let _lock = STT_TEST_MUTEX.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (addr, shutdown, handle) = spawn_voice_stub(capturing_transcription_router(captured.clone())).await;
     let base = format!("http://{}:{}/api/v1", addr.ip(), addr.port());
@@ -355,7 +337,7 @@ stt:
 #[tokio::test]
 async fn stt_allowed_providers_restrict_transcription_provider_routing() {
     common::init_tracing();
-    let _lock = STT_TEST_MUTEX.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (addr, shutdown, handle) = spawn_voice_stub(capturing_transcription_router(captured.clone())).await;
     let config = format!(
@@ -394,7 +376,7 @@ stt:
 #[tokio::test]
 async fn stt_accepts_audio_larger_than_two_megabytes() {
     common::init_tracing();
-    let _lock = STT_TEST_MUTEX.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
 
     let (router, received) = stt_success_router();
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
@@ -428,9 +410,7 @@ async fn stt_accepts_audio_larger_than_two_megabytes() {
         .await
         .expect("home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token");
     let cookie = common::extract_cookie(&set_cookie);
 
@@ -481,7 +461,7 @@ async fn stt_accepts_audio_larger_than_two_megabytes() {
 #[tokio::test]
 async fn stt_rejects_audio_exceeding_max_audio_bytes() {
     common::init_tracing();
-    let _lock = STT_TEST_MUTEX.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
 
     let (router, _received) = stt_success_router();
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
@@ -515,9 +495,7 @@ async fn stt_rejects_audio_exceeding_max_audio_bytes() {
         .await
         .expect("home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token");
     let cookie = common::extract_cookie(&set_cookie);
 
@@ -566,7 +544,7 @@ async fn stt_rejects_audio_exceeding_max_audio_bytes() {
 #[tokio::test]
 async fn authenticated_legacy_stt_requires_valid_user_key_before_dispatch() {
     common::init_tracing();
-    let _lock = STT_TEST_MUTEX.lock().unwrap();
+    let _lock = chatbot_test_support::test_lock();
     let (router, received) = stt_success_router();
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
     let config = stt_test_config(&addr.ip().to_string(), addr.port());
@@ -591,7 +569,7 @@ async fn authenticated_legacy_stt_requires_valid_user_key_before_dispatch() {
     let home = app.clone().oneshot(Request::builder().uri("/").header(header::COOKIE, &cookie)
         .body(Body::empty()).unwrap()).await.unwrap();
     let body = axum::body::to_bytes(home.into_body(), 256 * 1024).await.unwrap();
-    let csrf = META_TOKEN_RE.captures(std::str::from_utf8(&body).unwrap()).unwrap()[1].to_owned();
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body).unwrap()).unwrap();
     let valid_key = common::derive_encryption_key_header("legacystt", "password123");
     let boundary = "legacyvoice";
     let multipart = format!("--{boundary}\r\ncontent-disposition: form-data; name=\"audio\"; filename=\"a.webm\"\r\ncontent-type: audio/webm\r\n\r\nfakeaudio\r\n--{boundary}--\r\n");
@@ -615,29 +593,90 @@ async fn authenticated_legacy_stt_requires_valid_user_key_before_dispatch() {
     handle.join().unwrap();
 }
 
-/// The server must always report which audio codec arrived (info level, so it
-/// survives production RUST_LOG=info) with an explicit `compressed` flag, and
-/// the push-to-talk client path must log its encoded payload like the
-/// voice-mode path does — otherwise a silent client-side WAV fallback is
-/// invisible in both adb and host logs.
-#[test]
-fn stt_reports_received_audio_codec_and_compression_flag() {
-    let stt_src = include_str!("../src/stt.rs");
-    assert!(
-        stt_src.contains("tracing::info!(")
-            && stt_src.contains("compressed")
-            && stt_src.contains("STT audio received"),
-        "handle_stt must log received audio at info level with an explicit compressed flag"
-    );
-    assert!(
-        stt_src.contains("audio_file_name.ends_with(\".wav\")"),
-        "the compressed flag must derive from the received filename/content type"
-    );
+fn counting_transcription_router() -> (Router, Arc<std::sync::Mutex<usize>>) {
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    let count = calls.clone();
+    let router = Router::new().route("/v1/audio/transcriptions", post(move || {
+        let count = count.clone();
+        async move { *count.lock().unwrap() += 1; Json(json!({"text":"one transcript"})) }
+    }));
+    (router, calls)
+}
 
-    let chat_js = include_str!("../../static/chat.js");
-    assert!(
-        chat_js.contains("STT push-to-talk encoded format=")
-            && chat_js.contains("STT native encoded format="),
-        "both STT client paths (push-to-talk and voice mode) must log the encoded format and byte size"
-    );
+fn stt_upload(cookie: &str, csrf: &str, file_name: &str, content_type: &str, audio: &str, key: Option<&str>) -> Request<Body> {
+    let multipart = format!("--upload\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n{audio}\r\n--upload--\r\n");
+    let mut request = Request::builder().method(Method::POST).uri("/stt")
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=upload")
+        .header(header::COOKIE, cookie).header("X-CSRF-Token", csrf);
+    if let Some(key) = key {
+        request = request.header("Idempotency-Key", key);
+    }
+    request.body(Body::from(multipart)).unwrap()
+}
+
+/// STT receipts live in their own store: an Idempotency-Key already used for
+/// a transcript is not an id reuse on a durable chat request from the same
+/// guest, and the transcript still replays afterwards.
+#[tokio::test]
+async fn stt_idempotency_key_does_not_collide_with_chat_generation_receipts() {
+    let _lock = chatbot_test_support::test_lock();
+    let (router, calls) = counting_transcription_router();
+    let (addr, shutdown, handle) = spawn_voice_stub(router).await;
+    let _workspace = TestWorkspace::with_config(&stt_test_config(&addr.ip().to_string(), addr.port()));
+    let app = build_router(resolve_static_root());
+    let (cookie, csrf) = common::guest_session(&app).await;
+    const KEY: &str = "shared-operation-0001";
+
+    let first = app.clone().oneshot(stt_upload(&cookie, &csrf, "a.wav", "audio/wav", "audio", Some(KEY))).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let chat = app.clone().oneshot(Request::builder().method(Method::POST).uri("/chat")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &cookie).header("X-CSRF-Token", &csrf)
+        .header("X-Generation-Mode", "durable")
+        .header("Idempotency-Key", KEY)
+        .body(Body::from(json!({"set_id": "", "expected_version": 0}).to_string())).unwrap()).await.unwrap();
+    let chat_status = chat.status();
+    let chat_body = axum::body::to_bytes(chat.into_body(), 64 * 1024).await.unwrap();
+    assert_ne!(chat_status, StatusCode::CONFLICT, "chat saw the STT receipt: {}", String::from_utf8_lossy(&chat_body));
+
+    let replay = app.clone().oneshot(stt_upload(&cookie, &csrf, "a.wav", "audio/wav", "audio", Some(KEY))).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(replay.into_body(), 64 * 1024).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["text"], "one transcript");
+    assert_eq!(*calls.lock().unwrap(), 1, "replay must not reach the backend");
+
+    // The same key with different audio is a reuse inside the STT store.
+    let reused = app.clone().oneshot(stt_upload(&cookie, &csrf, "a.wav", "audio/wav", "other", Some(KEY))).await.unwrap();
+    assert_eq!(reused.status(), StatusCode::CONFLICT);
+
+    shutdown.send(()).ok();
+    handle.join().unwrap();
+}
+
+/// Host logs show at INFO which codec arrived, with `compressed=false` only
+/// for the client's WAV fallback.
+#[tokio::test]
+async fn stt_logs_received_codec_and_compression_flag_at_info() {
+    let _lock = chatbot_test_support::test_lock();
+    let (router, _calls) = counting_transcription_router();
+    let (addr, shutdown, handle) = spawn_voice_stub(router).await;
+    let _workspace = TestWorkspace::with_config(&stt_test_config(&addr.ip().to_string(), addr.port()));
+    let app = build_router(resolve_static_root());
+    let (cookie, csrf) = common::guest_session(&app).await;
+    let (logs, _capture) = common::capture_logs();
+
+    for (file_name, content_type, compressed) in [("a.webm", "audio/webm", true), ("a.wav", "audio/wav", false)] {
+        let response = app.clone().oneshot(stt_upload(&cookie, &csrf, file_name, content_type, "audio", None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let output = logs.contents();
+        let line = output.lines().filter(|line| line.contains("STT audio received")).last()
+            .unwrap_or_else(|| panic!("no STT receipt log for {file_name}: {output}"));
+        assert!(line.contains(" INFO "), "codec log must be INFO: {line}");
+        assert!(line.contains(&format!("content_type={content_type}")), "{line}");
+        assert!(line.contains(&format!("compressed={compressed}")), "{line}");
+    }
+
+    shutdown.send(()).ok();
+    handle.join().unwrap();
 }

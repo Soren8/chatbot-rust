@@ -1,23 +1,9 @@
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
 
 use axum::http::{header, HeaderMap};
 use chatbot_core::{enc_key::EncryptionKey, remember_store::RememberStore};
 use chatbot_server::chat_utils as cookies;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn setup_workspace() -> common::TestWorkspace {
-    env::set_var("SECRET_KEY", "integration_test_secret");
-    common::TestWorkspace::with_openai_provider()
-}
 
 fn seed_user(username: &str, password: &str) {
     use bcrypt::{hash, DEFAULT_COST};
@@ -86,7 +72,7 @@ fn key_string(key: &EncryptionKey) -> &str {
 #[test]
 fn header_enc_key_takes_precedence_over_any_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let session_pair = session_cookie_pair("ck_header_alice");
     let cookie_header = format!(
@@ -103,7 +89,7 @@ fn header_enc_key_takes_precedence_over_any_cookie() {
 #[test]
 fn authenticated_session_prefers_account_cookie_over_generic() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let session_pair = session_cookie_pair("ck_pref_alice");
     let cookie_header = format!(
@@ -119,7 +105,7 @@ fn authenticated_session_prefers_account_cookie_over_generic() {
 #[test]
 fn generic_cookie_is_used_when_account_cookie_absent() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let session_pair = session_cookie_pair("ck_generic_alice");
     let cookie_header = format!("{session_pair}; enc_key=generic-only-456");
@@ -133,7 +119,7 @@ fn generic_cookie_is_used_when_account_cookie_absent() {
 #[test]
 fn account_cookie_is_ignored_without_authenticated_session() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let with_both = headers_with("enc_key=generic-abc; enc_key-ck_nosess=account-xyz");
     let extracted = cookies::extract_enc_key(&with_both).expect("fallback to generic");
@@ -149,7 +135,7 @@ fn account_cookie_is_ignored_without_authenticated_session() {
 #[test]
 fn empty_cookie_values_are_skipped() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     assert!(cookies::extract_enc_key_cookie(None).is_none());
     assert!(cookies::extract_enc_key_cookie(Some("enc_key=; other=1")).is_none());
@@ -173,7 +159,7 @@ fn empty_cookie_values_are_skipped() {
 #[test]
 fn url_encoded_cookie_values_are_decoded() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let raw = "enc key+with/special=chars&more";
     let encoded = urlencoding::encode(raw);
@@ -194,7 +180,7 @@ fn url_encoded_cookie_values_are_decoded() {
 #[test]
 fn cookie_names_require_exact_match() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     assert!(
         cookies::extract_enc_key_cookie(Some(
@@ -229,7 +215,7 @@ fn cookie_names_require_exact_match() {
 #[test]
 fn account_cookie_name_derives_from_generic_name() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     assert_eq!(cookies::ENC_KEY_COOKIE_NAME, "enc_key");
     assert_eq!(
@@ -241,8 +227,8 @@ fn account_cookie_name_derives_from_generic_name() {
 #[test]
 fn set_cookies_carry_strict_flags_and_configured_lifetime() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
 
     let key = "test-key-material-123";
     let encoded = urlencoding::encode(key);
@@ -275,8 +261,8 @@ fn set_cookies_carry_strict_flags_and_configured_lifetime() {
 #[test]
 fn clear_cookies_expire_immediately_with_strict_flags() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
 
     assert_eq!(
         cookies::build_enc_key_clear_cookie(),
@@ -291,7 +277,7 @@ fn clear_cookies_expire_immediately_with_strict_flags() {
 #[test]
 fn enc_key_cookie_value_returns_key_material() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let key = EncryptionKey::from_header_value("test-key-material").expect("valid key");
 
@@ -304,8 +290,8 @@ fn enc_key_cookie_value_returns_key_material() {
 #[test]
 fn promote_restores_missing_generic_from_verified_account_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "ck_restore_alice";
     let password = "Sup3rS3cret!";
     seed_user(username, password);
@@ -331,8 +317,8 @@ fn promote_restores_missing_generic_from_verified_account_cookie() {
 #[test]
 fn promote_leaves_matching_cookies_without_sliding_max_age() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "ck_nominal_alice";
     let password = "Sup3rS3cret!";
     seed_user(username, password);
@@ -352,8 +338,8 @@ fn promote_leaves_matching_cookies_without_sliding_max_age() {
 #[test]
 fn promote_rejects_unverified_keys() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "ck_unverified_alice";
     let password = "Sup3rS3cret!";
     seed_user(username, password);
@@ -381,8 +367,8 @@ fn promote_rejects_unverified_keys() {
 #[test]
 fn promote_blocks_generic_fallback_when_account_key_mismatches() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "ck_blocked_alice";
     let password = "Sup3rS3cret!";
     seed_user(username, password);
@@ -404,8 +390,8 @@ fn promote_blocks_generic_fallback_when_account_key_mismatches() {
 #[test]
 fn promote_copies_generic_key_to_account_when_remembered() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "ck_remembered_alice";
     let password = "Sup3rS3cret!";
     seed_user(username, password);
@@ -435,8 +421,8 @@ fn promote_copies_generic_key_to_account_when_remembered() {
 #[test]
 fn promote_leaves_generic_alone_when_not_remembered() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "ck_plain_alice";
     let password = "Sup3rS3cret!";
     seed_user(username, password);

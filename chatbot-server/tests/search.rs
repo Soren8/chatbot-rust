@@ -1,7 +1,4 @@
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
+use std::env;
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -13,21 +10,10 @@ use axum::{
     http::{header, Method, Request, StatusCode},
 };
 use chatbot_server::{build_router, resolve_static_root};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 /// Sets the given env vars, makes a POST /chat request with web_search enabled,
 /// and returns the response body text. Cleans up env vars afterwards.
@@ -86,9 +72,7 @@ async fn chat_with_search(
         .await
         .unwrap();
     let home_text = std::str::from_utf8(&home_bytes).unwrap();
-    let csrf_token = CSRF_META_RE
-        .captures(home_text)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_text)
         .expect("csrf token");
 
     let payload = json!({
@@ -131,7 +115,7 @@ async fn chat_with_search(
 #[tokio::test]
 async fn search_emits_think_tags_and_final_answer() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let body = chat_with_search(
         Some("test-brave-key"),
@@ -163,7 +147,7 @@ async fn search_emits_think_tags_and_final_answer() {
 #[tokio::test]
 async fn search_streams_direct_answer_without_tool_call() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let body = chat_with_search(
         Some("test-brave-key"),
@@ -186,7 +170,7 @@ async fn search_streams_direct_answer_without_tool_call() {
 #[tokio::test]
 async fn search_falls_back_to_streaming_when_brave_not_configured() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     // No BRAVE_API_KEY → brave_client() returns None → falls back to stream_chat
     let body = chat_with_search(
@@ -215,7 +199,7 @@ async fn search_falls_back_to_streaming_when_brave_not_configured() {
 #[tokio::test]
 async fn search_skipped_when_web_search_false() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "search_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -248,9 +232,7 @@ async fn search_skipped_when_web_search_false() {
         .to_owned();
     let home_bytes = to_bytes(home_response.into_body(), 256 * 1024).await.unwrap();
     let home_text = std::str::from_utf8(&home_bytes).unwrap();
-    let csrf_token = CSRF_META_RE
-        .captures(home_text)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_text)
         .unwrap();
 
     // web_search: false
@@ -361,7 +343,7 @@ async fn write_sse_response(stream: &mut TcpStream, response_body: &str) {
 #[tokio::test]
 async fn search_result_is_sent_in_real_openai_followup_request() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
     let addr = listener.local_addr().expect("mock address");
@@ -409,8 +391,7 @@ async fn search_result_is_sent_in_real_openai_followup_request() {
     ).await.expect("GET /");
     let cookie = home.headers().get(header::SET_COOKIE).and_then(|v| v.to_str().ok()).unwrap().to_owned();
     let home_body = to_bytes(home.into_body(), 256 * 1024).await.unwrap();
-    let csrf = CSRF_META_RE.captures(std::str::from_utf8(&home_body).unwrap())
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned())).expect("csrf token");
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).unwrap()).expect("csrf token");
     let response = app.oneshot(Request::builder()
         .method(Method::POST).uri("/chat")
         .header(header::CONTENT_TYPE, "application/json")
@@ -458,7 +439,7 @@ async fn search_result_is_sent_in_real_openai_followup_request() {
 #[tokio::test]
 async fn search_result_injected_into_augmented_messages() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     // Brave results contain a unique token we can check made it to the model
     // (visible in the augmented user message that stream_chat receives).
@@ -491,7 +472,7 @@ async fn search_result_injected_into_augmented_messages() {
 #[tokio::test]
 async fn premium_search_provider_rejects_search_from_free_accounts() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "search_test_secret");
     let _workspace = common::TestWorkspace::with_config(
@@ -525,9 +506,7 @@ llms:
         home_response.headers()[header::SET_COOKIE].to_str().unwrap(),
     );
     let home_bytes = to_bytes(home_response.into_body(), 256 * 1024).await.unwrap();
-    let csrf_token = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_bytes).unwrap())
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_bytes).unwrap())
         .unwrap();
 
     let chat = |web_search: bool| {

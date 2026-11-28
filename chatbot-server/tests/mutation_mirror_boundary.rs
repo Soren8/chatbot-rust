@@ -10,7 +10,6 @@
 
 use std::{
     env, fs,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -20,21 +19,10 @@ use axum::{
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_core::enc_key::EncryptionKey;
 use chatbot_server::{resolve_static_root, test_instrumentation::take_error_count};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 struct AuthCtx {
     cookie: String,
@@ -137,9 +125,7 @@ async fn login_user_with_storage_key(
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("home body");
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).expect("home utf8"))
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).expect("home utf8"))
         .expect("home csrf");
     AuthCtx {
         cookie,
@@ -206,7 +192,7 @@ async fn post_json(
 #[tokio::test]
 async fn memory_update_commits_durable_and_reports_version() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(&workspace, "mod006_mut_mem", "Sup3rS3cret!");
@@ -244,7 +230,7 @@ async fn memory_update_commits_durable_and_reports_version() {
 #[tokio::test]
 async fn system_prompt_update_commits_durable() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(&workspace, "mod006_mut_prompt", "Sup3rS3cret!");
@@ -280,7 +266,7 @@ async fn system_prompt_update_commits_durable() {
 #[tokio::test]
 async fn delete_pair_commits_durable() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(&workspace, "mod006_mut_del", "Sup3rS3cret!");
@@ -337,7 +323,7 @@ async fn delete_pair_commits_durable() {
 #[tokio::test]
 async fn reset_history_clears_durable() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(&workspace, "mod006_mut_reset", "Sup3rS3cret!");
@@ -388,7 +374,7 @@ async fn reset_history_clears_durable() {
 #[tokio::test]
 async fn guest_memory_update_uses_session_storage() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -408,9 +394,7 @@ async fn guest_memory_update_uses_session_storage() {
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("home body");
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).expect("utf8"))
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).expect("utf8"))
         .expect("csrf");
 
     let (status, body) = post_json(
@@ -432,7 +416,7 @@ async fn guest_memory_update_uses_session_storage() {
 #[tokio::test]
 async fn guest_load_set_rejects_with_not_authenticated() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -452,9 +436,7 @@ async fn guest_load_set_rejects_with_not_authenticated() {
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("home body");
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).expect("utf8"))
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).expect("utf8"))
         .expect("csrf");
 
     let (status, body) = post_json(
@@ -473,7 +455,7 @@ async fn guest_load_set_rejects_with_not_authenticated() {
 #[tokio::test]
 async fn stale_expected_version_conflicts_with_current_version() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(&workspace, "mod006_mut_cas", "Sup3rS3cret!");
@@ -532,7 +514,7 @@ async fn stale_expected_version_conflicts_with_current_version() {
 #[tokio::test]
 async fn invalid_set_name_returns_400_before_key_check() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(&workspace, "mod006_mut_nameprec", "Sup3rS3cret!");
@@ -555,7 +537,7 @@ async fn invalid_set_name_returns_400_before_key_check() {
 #[tokio::test]
 async fn invalid_key_precedes_invalid_set_id() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(&workspace, "mod006_mut_keyprec", "Sup3rS3cret!");
@@ -578,7 +560,7 @@ async fn invalid_key_precedes_invalid_set_id() {
 #[tokio::test]
 async fn mirror_failure_after_durable_success_persists_and_counts_once() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     // Distinct account whose verifier is first enrolled for the short,

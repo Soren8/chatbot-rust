@@ -1,28 +1,14 @@
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
+use std::env;
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 async fn guest_session(app: &axum::Router) -> (String, String) {
     let home_response = app
@@ -49,9 +35,7 @@ async fn guest_session(app: &axum::Router) -> (String, String) {
     let body_bytes = to_bytes(home_response.into_body(), 256 * 1024)
         .await
         .expect("home body");
-    let csrf_token = CSRF_META_RE
-        .captures(std::str::from_utf8(&body_bytes).expect("home utf8"))
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body_bytes).expect("home utf8"))
         .expect("csrf token");
 
     (common::extract_cookie(&set_cookie), csrf_token)
@@ -60,7 +44,7 @@ async fn guest_session(app: &axum::Router) -> (String, String) {
 #[tokio::test]
 async fn delete_message_requires_index_and_matching_content() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -226,7 +210,7 @@ async fn delete_message_requires_index_and_matching_content() {
 #[tokio::test]
 async fn delete_message_accepts_image_sized_user_message_body() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();

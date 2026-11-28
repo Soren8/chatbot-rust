@@ -1,6 +1,5 @@
 use std::{
     env, fs,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -9,28 +8,17 @@ use axum::{
 };
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
 
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
 /// Tests in this file mutate global env vars (`HOST_DATA_DIR`, `SECRET_KEY`,
 /// `OPENAI_API_KEY`) and rely on a shared user store on disk, so they must
 /// run serially.
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 #[tokio::test]
 async fn memory_and_prompt_endpoints_round_trip() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     common::init_tracing();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -149,9 +137,7 @@ async fn memory_and_prompt_endpoints_round_trip() {
         .await
         .expect("home body");
     let home_html = std::str::from_utf8(&home_body).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     let enc_key = common::derive_encryption_key_header(username, password);
@@ -355,7 +341,7 @@ async fn memory_and_prompt_endpoints_round_trip() {
 
 #[tokio::test]
 async fn memory_can_be_cleared_with_empty_string() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     common::init_tracing();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -388,9 +374,7 @@ async fn memory_can_be_cleared_with_empty_string() {
         .await
         .expect("home body");
     let home_html = std::str::from_utf8(&home_body).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     // Seed memory with content (guest path; bypasses the history service).

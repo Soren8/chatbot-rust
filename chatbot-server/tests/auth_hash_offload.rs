@@ -4,10 +4,9 @@
 //! is in flight.
 
 use std::{
-    env,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc,
     },
     time::Duration,
 };
@@ -26,16 +25,6 @@ mod common;
 
 /// Ticks a busy worker must still deliver while hashing runs elsewhere.
 const MIN_TICKS: usize = 5;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn setup_workspace() -> common::TestWorkspace {
-    env::set_var("SECRET_KEY", "integration_test_secret");
-    common::TestWorkspace::with_openai_provider()
-}
 
 async fn cookie_and_csrf(app: &axum::Router, uri: &str) -> (String, String) {
     let response = app
@@ -91,8 +80,8 @@ fn form_post(uri: &str, cookie: &str, payload: String) -> Request<Body> {
 #[tokio::test(flavor = "current_thread")]
 async fn login_hashing_does_not_block_the_worker() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "offload_login_user";
     let password = "Sup3rS3cret!";
     let mut store = UserStore::new().expect("initialise user store");
@@ -127,8 +116,8 @@ async fn login_hashing_does_not_block_the_worker() {
 #[tokio::test(flavor = "current_thread")]
 async fn signup_hashing_does_not_block_the_worker() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
 
     let app = build_router(resolve_static_root());
     let (cookie, csrf) = cookie_and_csrf(&app, "/signup").await;

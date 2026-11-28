@@ -301,6 +301,21 @@ async function testFetchVoiceRetryPassesThroughAbortAnd401() {
   assert.deepEqual(authState.delays, []);
 }
 
+async function testBootstrapUsesAmbientCookies() {
+  // Given a session bootstrap, when it requests /login and /login/remember,
+  // then it relies on the same-origin cookie default (no credentials override).
+  const { client, state } = clientWith({
+    bootstrapFetch: async (url) => (url === '/login'
+      ? mockResponse({ status: 200, textBody: '<input name="csrf_token" value="b">' })
+      : mockResponse({ status: 200, jsonBody: { csrf_token: 'n' } })),
+  });
+  assert.equal(await client.refreshSession(), true);
+  assert.deepEqual(state.bootstrapCalls.map((c) => c.url), ['/login', '/login/remember']);
+  for (const call of state.bootstrapCalls) {
+    assert.equal(call.init && call.init.credentials, undefined, call.url + ' keeps ambient credentials');
+  }
+}
+
 async function testResponse401KindAndHandle() {
   // Given an unlock message, when classified, then it is an enc-key failure
   // that never triggers a session refresh.
@@ -516,6 +531,7 @@ const cases = [
   ['instances are independent', testInstancesAreIndependent],
   ['voice retry retries transient with fresh body', testFetchVoiceRetryRetriesTransientWithFreshBody],
   ['voice retry passes through abort and 401', testFetchVoiceRetryPassesThroughAbortAnd401],
+  ['bootstrap uses ambient cookies', testBootstrapUsesAmbientCookies],
   ['401 kind and handle', testResponse401KindAndHandle],
   ['stt xhr retries transient not 400', testSttXhrRetriesTransientNot400],
   ['interceptor preserves semantics', testInterceptorPreservesSemantics],

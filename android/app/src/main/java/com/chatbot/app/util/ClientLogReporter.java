@@ -8,7 +8,6 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
 
 import android.content.Context;
 import android.webkit.CookieManager;
@@ -34,8 +33,6 @@ public final class ClientLogReporter {
     private static final int READ_TIMEOUT_MS = 5000;
     private static final int CRASH_CONNECT_TIMEOUT_MS = 3000;
     private static final int CRASH_READ_TIMEOUT_MS = 3000;
-    private static final int MAX_LINES_PER_REPORT = 64;
-    private static final int MAX_LINE_CHARS = 512;
 
     private static volatile String serverUrl;
     private static volatile Context appContext;
@@ -49,12 +46,8 @@ public final class ClientLogReporter {
         if (context == null) {
             return null;
         }
-        try {
-            return ServerUrlResolver.normalizeResource(context.getString(R.string.server_url));
-        } catch (Throwable t) {
-            Log.w(TAG, "failed to resolve server_url", t);
-            return null;
-        }
+        return ClientLogPayload.flavorUrl(() -> context.getString(R.string.server_url),
+                t -> Log.w(TAG, "failed to resolve server_url", t));
     }
 
     /** Selected origin at call time (override + flavor default). */
@@ -63,15 +56,9 @@ public final class ClientLogReporter {
         if (context == null) {
             return null;
         }
-        try {
-            return ServerUrlSetting.selected(
-                    ServerUrlSettingStore.store(context), flavorUrl(context));
-        } catch (Throwable t) {
-            Log.w(TAG, "failed to resolve selected server url", t);
-            String flavor = flavorUrl(context);
-            return (flavor != null && !flavor.isEmpty())
-                    ? ServerUrlResolver.resolveCanonical(flavor) : null;
-        }
+        return ClientLogPayload.origin(() -> ServerUrlSettingStore.store(context),
+                () -> flavorUrl(context),
+                t -> Log.w(TAG, "failed to resolve selected server url", t));
     }
 
     // Flavor default normalization owned by ServerUrlResolver; a missing
@@ -106,9 +93,8 @@ public final class ClientLogReporter {
         if (target == null) {
             return;
         }
-        StringBuilder sb = new StringBuilder();
-        appendLine(sb, level + ": " + message);
-        post(target + "/client_logs", sb.toString(), false, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+        post(ClientLogPayload.endpoint(target), ClientLogPayload.reportBody(level, message),
+                false, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
     }
 
     /**
@@ -125,48 +111,10 @@ public final class ClientLogReporter {
         if (origin == null) {
             return;
         }
-        StringBuilder sb = new StringBuilder();
-        sb.append("CRASH: uncaught exception on thread ")
-                .append(thread != null ? thread.getName() : "unknown")
-                .append('\n');
-        if (throwable != null) {
-            sb.append(Log.getStackTraceString(throwable));
-        }
-        List<String> history = FileLogger.snapshotLines();
-        int start = Math.max(0, history.size() - (MAX_LINES_PER_REPORT - 2));
-        for (int i = start; i < history.size(); i++) {
-            appendLine(sb, history.get(i));
-        }
-        post(origin + "/client_logs", sb.toString(), true, CRASH_CONNECT_TIMEOUT_MS, CRASH_READ_TIMEOUT_MS);
-    }
-
-    private static void appendLine(StringBuilder sb, String line) {
-        if (line == null) {
-            return;
-        }
-        String trimmed = line.length() > MAX_LINE_CHARS ? line.substring(0, MAX_LINE_CHARS) : line;
-        sb.append(trimmed.replace("\n", " | ")).append('\n');
-    }
-
-    private static String jsonEscape(String s) {
-        StringBuilder out = new StringBuilder(s.length() + 16);
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '\\': out.append("\\\\"); break;
-                case '"': out.append("\\\""); break;
-                case '\n': out.append("\\n"); break;
-                case '\r': out.append("\\r"); break;
-                case '\t': out.append("\\t"); break;
-                default:
-                    if (c < 0x20) {
-                        out.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        out.append(c);
-                    }
-            }
-        }
-        return out.toString();
+        String body = ClientLogPayload.crashBody(thread != null ? thread.getName() : null,
+                throwable != null ? Log.getStackTraceString(throwable) : null,
+                FileLogger.snapshotLines());
+        post(ClientLogPayload.endpoint(origin), body, true, CRASH_CONNECT_TIMEOUT_MS, CRASH_READ_TIMEOUT_MS);
     }
 
     private static void post(String urlStr, String bodyText, boolean synchronous, int connectTimeoutMs, int readTimeoutMs) {
@@ -203,8 +151,7 @@ public final class ClientLogReporter {
                 conn.setRequestProperty("Cookie", cookie);
             }
             conn.setDoOutput(true);
-            byte[] payload = ("{\"source\":\"android\",\"lines\":[\""
-                    + jsonEscape(bodyText) + "\"]}").getBytes(StandardCharsets.UTF_8);
+            byte[] payload = ClientLogPayload.json(bodyText).getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(payload);
             }

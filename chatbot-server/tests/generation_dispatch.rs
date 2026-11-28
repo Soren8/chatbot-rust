@@ -14,10 +14,7 @@ use std::{
     fs,
     io::Cursor,
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -29,21 +26,10 @@ use axum::{
 use base64::Engine;
 use bcrypt::{hash, DEFAULT_COST};
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use chatbot_server::resolve_static_root;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
@@ -69,36 +55,6 @@ fn set_chunks(chunks: &[&str]) {
         "CHATBOT_TEST_OPENAI_CHUNKS",
         serde_json::to_string(&owned).unwrap(),
     );
-}
-
-async fn guest_session(app: &Router) -> (String, String) {
-    let home_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-
-    let set_cookie = home_response
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .expect("session cookie")
-        .to_owned();
-    let body_bytes = to_bytes(home_response.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(body_text)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token");
-    (common::extract_cookie(&set_cookie), csrf_token)
 }
 
 async fn post_chat(app: &Router, cookie: &str, csrf: &str, payload: Value) -> (StatusCode, String) {
@@ -244,9 +200,7 @@ async fn login_user(app: &Router, username: &str, password: &str) -> AuthCtx {
         cookie = common::extract_cookie(v);
     }
     let home_body = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).unwrap())
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).unwrap())
         .expect("csrf meta");
     let enc_key = common::derive_encryption_key_header(username, password);
     AuthCtx {
@@ -333,7 +287,7 @@ async fn spawn_xai_mock(
 #[tokio::test]
 async fn chat_search_tool_streams_search_markers_and_final_answer() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -343,7 +297,7 @@ async fn chat_search_tool_streams_search_markers_and_final_answer() {
     set_chunks(&["The weather is nice today."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -382,7 +336,7 @@ async fn chat_search_tool_streams_search_markers_and_final_answer() {
 #[tokio::test]
 async fn regenerate_search_tool_streams_search_markers_and_final_answer() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -390,7 +344,7 @@ async fn regenerate_search_tool_streams_search_markers_and_final_answer() {
     set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (chat_status, _) = post_chat(
         &app,
@@ -448,7 +402,7 @@ async fn regenerate_search_tool_streams_search_markers_and_final_answer() {
 #[tokio::test]
 async fn chat_search_direct_streams_without_search_markers() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -458,7 +412,7 @@ async fn chat_search_direct_streams_without_search_markers() {
     set_chunks(&["Direct answer while search is enabled."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -493,7 +447,7 @@ async fn chat_search_direct_streams_without_search_markers() {
 #[tokio::test]
 async fn regenerate_search_direct_streams_without_search_markers() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -501,7 +455,7 @@ async fn regenerate_search_direct_streams_without_search_markers() {
     set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (chat_status, _) = post_chat(
         &app,
@@ -555,7 +509,7 @@ async fn regenerate_search_direct_streams_without_search_markers() {
 #[tokio::test]
 async fn chat_search_disabled_ignores_tool_request() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -568,7 +522,7 @@ async fn chat_search_disabled_ignores_tool_request() {
     set_chunks(&["Direct answer."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -603,7 +557,7 @@ async fn chat_search_disabled_ignores_tool_request() {
 #[tokio::test]
 async fn regenerate_search_disabled_ignores_tool_request() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -611,7 +565,7 @@ async fn regenerate_search_disabled_ignores_tool_request() {
     set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (chat_status, _) = post_chat(
         &app,
@@ -668,7 +622,7 @@ async fn regenerate_search_disabled_ignores_tool_request() {
 #[tokio::test]
 async fn chat_search_without_brave_key_falls_back_to_direct() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -678,7 +632,7 @@ async fn chat_search_without_brave_key_falls_back_to_direct() {
     set_chunks(&["Regular answer without search."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -713,7 +667,7 @@ async fn chat_search_without_brave_key_falls_back_to_direct() {
 #[tokio::test]
 async fn regenerate_search_without_brave_key_falls_back_to_direct() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -721,7 +675,7 @@ async fn regenerate_search_without_brave_key_falls_back_to_direct() {
     set_chunks(&["initial chunk"]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (chat_status, _) = post_chat(
         &app,
@@ -775,7 +729,7 @@ async fn regenerate_search_without_brave_key_falls_back_to_direct() {
 #[tokio::test]
 async fn chat_stream_error_renders_clean_error_and_persists_nothing() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -836,7 +790,7 @@ async fn chat_stream_error_renders_clean_error_and_persists_nothing() {
 #[tokio::test]
 async fn regenerate_stream_error_preserves_original_pair() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_dispatch_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -922,7 +876,7 @@ async fn regenerate_stream_error_preserves_original_pair() {
 #[tokio::test]
 async fn chat_xai_native_search_dispatches_to_responses_with_tool() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -936,7 +890,7 @@ async fn chat_xai_native_search_dispatches_to_responses_with_tool() {
     let _workspace = common::TestWorkspace::with_config(&xai_config(&base_url, true));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -976,7 +930,7 @@ async fn chat_xai_native_search_dispatches_to_responses_with_tool() {
 #[tokio::test]
 async fn regenerate_xai_native_search_dispatches_to_responses_with_tool() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -990,7 +944,7 @@ async fn regenerate_xai_native_search_dispatches_to_responses_with_tool() {
     let _workspace = common::TestWorkspace::with_config(&xai_config(&base_url, true));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (chat_status, _) = post_chat(
         &app,
@@ -1047,7 +1001,7 @@ async fn regenerate_xai_native_search_dispatches_to_responses_with_tool() {
 #[tokio::test]
 async fn chat_xai_brave_search_uses_openai_compatible_tool_path() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1065,7 +1019,7 @@ async fn chat_xai_brave_search_uses_openai_compatible_tool_path() {
     set_chunks(&["Brave answer via XAI."]);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -1107,7 +1061,7 @@ async fn chat_xai_brave_search_uses_openai_compatible_tool_path() {
 #[tokio::test]
 async fn chat_xai_without_brave_key_falls_back_to_native() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1121,7 +1075,7 @@ async fn chat_xai_without_brave_key_falls_back_to_native() {
     let _workspace = common::TestWorkspace::with_config(&xai_config(&base_url, false));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, body) = post_chat(
         &app,
@@ -1159,7 +1113,7 @@ async fn chat_xai_without_brave_key_falls_back_to_native() {
 #[tokio::test]
 async fn chat_xai_multimodal_image_maps_to_input_image() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1173,7 +1127,7 @@ async fn chat_xai_multimodal_image_maps_to_input_image() {
     let _workspace = common::TestWorkspace::with_config(&xai_config(&base_url, true));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
     let image_url = valid_png_data_url();
 
     let (status, body) = post_chat(

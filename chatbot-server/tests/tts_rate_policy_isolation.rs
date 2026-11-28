@@ -34,7 +34,6 @@ mod common;
 use std::{
     env,
     net::SocketAddr,
-    sync::{Mutex, OnceLock},
     thread::JoinHandle,
 };
 
@@ -53,8 +52,6 @@ use chatbot_server::{
     services::AppServices,
 };
 use chatbot_test_support::TestWorkspace;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{
     net::TcpListener,
@@ -62,21 +59,6 @@ use tokio::{
 };
 use tower::ServiceExt;
 use std::sync::Arc;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-static META_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
 
 fn clear_policy_env() {
     for key in [
@@ -155,9 +137,7 @@ async fn guest_session(app: &Router) -> (String, String) {
         .await
         .expect("home body");
     let html = std::str::from_utf8(&body).expect("utf8");
-    let csrf = META_TOKEN_RE
-        .captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(html)
         .expect("csrf token");
     (common::extract_cookie(&set_cookie), csrf)
 }
@@ -274,7 +254,7 @@ async fn spawn_stub(router: Router) -> (SocketAddr, oneshot::Sender<()>, JoinHan
 #[tokio::test]
 async fn live_rate_budgets_apply_without_router_rebuild_and_global_shape() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "2");
@@ -365,7 +345,7 @@ async fn live_rate_budgets_apply_without_router_rebuild_and_global_shape() {
 #[tokio::test]
 async fn live_tts_access_flip_applies_without_router_rebuild() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
     let _workspace =
@@ -406,7 +386,7 @@ async fn live_tts_access_flip_applies_without_router_rebuild() {
 #[tokio::test]
 async fn live_tts_codec_flip_applies_without_router_rebuild() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
 
@@ -471,7 +451,7 @@ async fn live_tts_codec_flip_applies_without_router_rebuild() {
 #[tokio::test]
 async fn custom_tts_voice_reaches_kokoro_backend() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
 
@@ -506,7 +486,7 @@ async fn custom_tts_voice_reaches_kokoro_backend() {
 #[tokio::test]
 async fn live_tts_backend_flip_routes_to_other_backend_without_rebuild() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
 
@@ -575,7 +555,7 @@ fn owned_services(rate: RatePolicy, tts: TtsPolicy) -> AppServices {
 #[tokio::test]
 async fn owned_rate_budgets_override_live_config_per_router() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -639,7 +619,7 @@ async fn owned_rate_budgets_override_live_config_per_router() {
 #[tokio::test]
 async fn owned_tts_access_isolates_per_router_without_touching_live() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
     let _workspace = TestWorkspace::with_config(&kokoro_config("127.0.0.1", 65535));
@@ -715,7 +695,7 @@ async fn owned_tts_access_isolates_per_router_without_touching_live() {
 #[tokio::test]
 async fn owned_tts_codec_isolates_per_router() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
 
@@ -814,7 +794,7 @@ async fn owned_tts_codec_isolates_per_router() {
 #[tokio::test]
 async fn owned_tts_synthesis_ignores_live_config_and_routes_to_explicit_backend() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     clear_policy_env();
 

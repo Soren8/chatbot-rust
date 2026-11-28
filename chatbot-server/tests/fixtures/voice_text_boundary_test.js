@@ -1,18 +1,13 @@
 'use strict';
-// Exercises static/voice-text.js through its public API with explicit
-// literal expectations (stable import, no source slicing).
-//
-// Boundary: late voice fragments join onto the in-flight user turn,
-// a quick follow-up amends that turn while a late one opens a new /chat,
-// a caret offset resolves to its sentence, trailing fragments hold their
-// extendable endings while generation continues, and raw markdown is
-// normalized before synthesis. The amend window stays a chat-owned
-// literal; the module takes it as an explicit parameter so desktop and
-// native share one policy value.
+// static/voice-text.js through its public API: late voice fragments join
+// onto the in-flight user turn, a quick follow-up amends that turn while a
+// late one opens a new /chat, a caret offset resolves to its sentence,
+// trailing fragments hold their extendable endings while generation
+// continues, and raw markdown is normalized before synthesis.
 const assert = require('node:assert/strict');
 
 const voiceTextPath = process.argv[2];
-assert(voiceTextPath, 'usage: node voice_text_boundary_test.js <static/voice-text.js>');
+assert(voiceTextPath, 'usage: node voice_text_boundary_test.js <static/voice-text.js> <group>');
 const voiceText = require(voiceTextPath);
 
 function testJoinVoiceUtterances() {
@@ -187,6 +182,15 @@ function testSentenceEndsWithTerminator() {
   assert.equal(voiceText.sentenceEndsWithTerminator('Visit St.'), false);
   assert.equal(voiceText.sentenceEndsWithTerminator('It costs approx.'), false);
   assert.equal(voiceText.sentenceEndsWithTerminator('See mr.'), false);
+  for (const held of ['Use e.g.', 'That is i.e.', 'Cats vs.', 'Ask Prof.', 'Call Dr.', 'Meet Mrs.', 'See etcetera.']) {
+    assert.equal(voiceText.sentenceEndsWithTerminator(held), false, held + ' waits for its continuation');
+  }
+
+  // Given a held ending followed by a closing quote or bracket,
+  // when checked, then it still waits.
+  assert.equal(voiceText.sentenceEndsWithTerminator('He said: "'), false);
+  assert.equal(voiceText.sentenceEndsWithTerminator('(Version 4.)'), false);
+  assert.equal(voiceText.sentenceEndsWithTerminator('"Visit St."'), false);
 }
 
 function testSplitSentences() {
@@ -280,26 +284,20 @@ function testSanitizeForTTS() {
   assert.equal(voiceText.sanitizeForTTS('    '), '');
 }
 
-const cases = [
-  ['join appends late fragments without repeating overlap', testJoinVoiceUtterances],
-  ['amend only within the caller window of an in-flight turn', testShouldAmendLastVoiceTurn],
-  ['caret offset resolves to its sentence with boundary clamping', testSentenceIndexAtOffset],
-  ['terminator holds extendable endings while ordinary endings stream', testSentenceEndsWithTerminator],
-  ['split keeps numbers, titles and breaks in one sentence each', testSplitSentences],
-  ['sanitize strips markdown and expands speech forms', testSanitizeForTTS],
-];
-
-const failures = [];
-for (const [name, fn] of cases) {
-  try {
-    fn();
-  } catch (error) {
-    failures.push(name + ': ' + (error && error.message ? error.message : String(error)));
-  }
-}
-if (failures.length) {
-  console.error('voice text FAILED:\n' + failures.join('\n'));
+const groups = {
+  join: testJoinVoiceUtterances,
+  amend: testShouldAmendLastVoiceTurn,
+  offset: testSentenceIndexAtOffset,
+  terminator: testSentenceEndsWithTerminator,
+  split: testSplitSentences,
+  sanitize: testSanitizeForTTS,
+};
+const group = groups[process.argv[3]];
+assert(group, 'usage: node voice_text_boundary_test.js <static/voice-text.js> <' + Object.keys(groups).join('|') + '>');
+try {
+  group();
+  console.log('voice text: ' + process.argv[3] + ' ok');
+} catch (error) {
+  console.error(error);
   process.exitCode = 1;
-} else {
-  console.error('voice text: fragments join, follow-ups amend, offsets resolve, sentences hold, speech normalizes');
 }

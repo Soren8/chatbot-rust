@@ -50,6 +50,15 @@ public final class TtsAudioPolicy {
         return currentUsage != desiredUsage || currentRate != desiredRate;
     }
 
+    /**
+     * Streaming buffer: four platform minimums with a 64 KiB floor. A much
+     * larger buffer (256 KiB) delays the hardware start threshold and so the
+     * first sentence.
+     */
+    public static int trackBufferBytes(int minBufferBytes) {
+        return Math.max(minBufferBytes * 4, 1024 * 64);
+    }
+
     /** Refresh focus only when usage changes; the holder keeps it otherwise. */
     public static boolean shouldRefreshFocus(boolean hasFocus, int currentFocusUsage, int desiredUsage) {
         if (!hasFocus) {

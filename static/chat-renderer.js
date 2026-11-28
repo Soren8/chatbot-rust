@@ -58,6 +58,32 @@
     return 'data:image/' + subtype + ';base64,' + b64;
   }
 
+  // Wire format: plain text + optional [IMAGE:data:image/...;base64,...] tag.
+  // Keep image payload out of the edit textarea (1MB+ base64 freezes the browser).
+  var USER_IMAGE_ANY_RE = /\[IMAGE:([^\]]*)\]/;
+
+  function parseUserMessageContent(originalText) {
+    var raw = originalText == null ? '' : String(originalText);
+    var anyMatch = raw.match(USER_IMAGE_ANY_RE);
+    var payload = anyMatch ? anyMatch[1] : '';
+    var imageSrc = payload ? sanitizeDataImageSrc(payload) : null;
+    var deferred = !!anyMatch && !imageSrc && payload !== 'unavailable';
+    var text = raw.replace(/\[IMAGE:[^\]]*\]/g, '').trim();
+    return { text: text, imageSrc: imageSrc, deferred: deferred, hasImage: !!anyMatch };
+  }
+
+  function composeUserMessageContent(text, imageSrc, hasImage) {
+    var body = (text == null ? '' : String(text)).trim();
+    var safeSrc = sanitizeDataImageSrc(imageSrc);
+    if (safeSrc) {
+      return body + (body ? '\n' : '') + '[IMAGE:' + safeSrc + ']';
+    }
+    if (hasImage || (imageSrc && String(imageSrc).indexOf('/history_image/') === 0)) {
+      return body + (body ? '\n' : '') + '[IMAGE:]';
+    }
+    return body;
+  }
+
   // Decode an allowlisted data:image URL into a blob object URL. Image sinks
   // only ever receive the createObjectURL result, never the source string
   // (CodeQL js/xss-through-dom); unsupported runtimes or bad input yield null.
@@ -433,6 +459,8 @@
     decodeHTMLEntities: decodeHTMLEntities,
     sanitizeDataImageSrc: sanitizeDataImageSrc,
     dataImageObjectUrl: dataImageObjectUrl,
+    parseUserMessageContent: parseUserMessageContent,
+    composeUserMessageContent: composeUserMessageContent,
     createChatRenderer: createChatRenderer
   };
 }));

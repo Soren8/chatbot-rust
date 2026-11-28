@@ -19,8 +19,6 @@ use axum::{
 };
 use chatbot_server::{build_router, resolve_static_root};
 use chatbot_test_support::TestWorkspace;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{
     net::TcpListener,
@@ -28,20 +26,7 @@ use tokio::{
 };
 use tower::ServiceExt;
 
-static TTS_BOUNDARY_MUTEX: Lazy<std::sync::Mutex<()>> =
-    Lazy::new(|| std::sync::Mutex::new(()));
-
-static META_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
 const KOKORO_DEFAULT_VOICE: &str = "af_heart";
-
-fn tts_boundary_lock() -> std::sync::MutexGuard<'static, ()> {
-    TTS_BOUNDARY_MUTEX
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn kokoro_wav_config(voice_host: &str, voice_port: u16) -> String {
     format!(
@@ -68,36 +53,6 @@ stt:
 fn begin_kokoro_wav_workspace(voice_host: &str, voice_port: u16) -> TestWorkspace {
     env::set_var("SECRET_KEY", "integration_test_secret");
     TestWorkspace::with_config(&kokoro_wav_config(voice_host, voice_port))
-}
-
-async fn guest_session(app: &axum::Router) -> (String, String) {
-    let home_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-
-    let set_cookie = home_response
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .expect("session cookie")
-        .to_owned();
-    let body_bytes = axum::body::to_bytes(home_response.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf_token = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token");
-    (common::extract_cookie(&set_cookie), csrf_token)
 }
 
 async fn post_tts_token(app: &axum::Router, cookie: &str, csrf: &str, text: &str) -> String {
@@ -195,7 +150,7 @@ async fn spawn_voice_stub(router: Router) -> (SocketAddr, oneshot::Sender<()>, J
 #[tokio::test]
 async fn provider_declared_rate_is_preserved_and_replays_from_cache() {
     common::init_tracing();
-    let _lock = tts_boundary_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     let stub_wav = Arc::new(ramp_wav(16_000, 960));
@@ -228,7 +183,7 @@ async fn provider_declared_rate_is_preserved_and_replays_from_cache() {
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
     let _workspace = begin_kokoro_wav_workspace(&addr.ip().to_string(), addr.port());
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let token = post_tts_token(&app, &cookie, &csrf, "Hello declared rate").await;
     let response = get_stream(&app, &token).await;
@@ -284,7 +239,7 @@ async fn provider_declared_rate_is_preserved_and_replays_from_cache() {
 #[tokio::test]
 async fn allowed_providers_restrict_speech_provider_routing() {
     common::init_tracing();
-    let _lock = tts_boundary_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     let stub_wav = Arc::new(ramp_wav(24_000, 960));
@@ -316,7 +271,7 @@ async fn allowed_providers_restrict_speech_provider_routing() {
     );
     let _workspace = TestWorkspace::with_config(&config);
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let token = post_tts_token(&app, &cookie, &csrf, "Hello routed provider").await;
     let response = get_stream(&app, &token).await;
@@ -336,7 +291,7 @@ async fn allowed_providers_restrict_speech_provider_routing() {
 #[tokio::test]
 async fn kokoro_wav_uses_voice_service_rate_with_edge_fade_and_replays() {
     common::init_tracing();
-    let _lock = tts_boundary_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     // 2400 samples at 24 kHz: the 5 ms edge fade touches the first/last 120
@@ -376,7 +331,7 @@ async fn kokoro_wav_uses_voice_service_rate_with_edge_fade_and_replays() {
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
     let _workspace = begin_kokoro_wav_workspace(&addr.ip().to_string(), addr.port());
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let token = post_tts_token(&app, &cookie, &csrf, "Hello Kokoro WAV").await;
     let response = get_stream(&app, &token).await;
@@ -426,7 +381,7 @@ async fn kokoro_wav_uses_voice_service_rate_with_edge_fade_and_replays() {
 #[tokio::test]
 async fn kokoro_wav_defaults_to_24k_without_sample_rate_header() {
     common::init_tracing();
-    let _lock = tts_boundary_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     // 100 samples at 24 kHz is below twice the 5 ms fade window, so the fade
     // is skipped and the backend bytes must pass through exactly.
@@ -451,7 +406,7 @@ async fn kokoro_wav_defaults_to_24k_without_sample_rate_header() {
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
     let _workspace = begin_kokoro_wav_workspace(&addr.ip().to_string(), addr.port());
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let token = post_tts_token(&app, &cookie, &csrf, "Hello default rate").await;
     let response = get_stream(&app, &token).await;
@@ -471,7 +426,7 @@ async fn kokoro_wav_defaults_to_24k_without_sample_rate_header() {
 #[tokio::test]
 async fn oversize_encoded_clip_is_rejected_but_token_stays_retryable() {
     common::init_tracing();
-    let _lock = tts_boundary_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     // 8.4 MB of PCM encodes to 8.4 MB of wire WAV, over the 8 MB encoded
     // cache cap. The token must stay usable so a retry can re-synthesize.
@@ -506,7 +461,7 @@ async fn oversize_encoded_clip_is_rejected_but_token_stays_retryable() {
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
     let _workspace = begin_kokoro_wav_workspace(&addr.ip().to_string(), addr.port());
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let token = post_tts_token(&app, &cookie, &csrf, "Hello oversize").await;
 

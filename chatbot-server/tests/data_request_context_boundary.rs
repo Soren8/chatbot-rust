@@ -16,7 +16,7 @@
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use axum::{
@@ -36,22 +36,10 @@ use chatbot_server::{
     resolve_static_root,
     services::AppServices,
 };
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn setup() -> common::TestWorkspace {
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -149,13 +137,6 @@ fn session_cookie_value(headers: &axum::http::HeaderMap) -> Option<String> {
         .map(|c| common::extract_cookie(c))
 }
 
-fn csrf_from_home(html: &str) -> String {
-    let re = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).expect("csrf regex");
-    re.captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("home csrf")
-}
-
 async fn login_session(app: &axum::Router, username: &str, password: &str) -> (String, String) {
     let login_get = app
         .clone()
@@ -224,7 +205,7 @@ async fn login_session(app: &axum::Router, username: &str, password: &str) -> (S
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
     (cookie, csrf)
 }
 
@@ -240,7 +221,7 @@ async fn read_json(response: axum::response::Response) -> (StatusCode, Value) {
 #[test]
 fn guest_context_resolves_without_eager_validation() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     // Given a guest identity with no presented key, when resolving, then the
@@ -295,7 +276,7 @@ fn guest_context_resolves_without_eager_validation() {
 #[test]
 fn authenticated_context_proves_pair_through_chat_service() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     // Given an enrolled key for a logged-in session, when requiring auth,
@@ -334,7 +315,7 @@ fn authenticated_context_proves_pair_through_chat_service() {
 #[test]
 fn account_cookie_preferred_over_generic_via_adapter() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     // Given both cookies presented, when the account key verifies, then the
@@ -389,7 +370,7 @@ fn account_cookie_preferred_over_generic_via_adapter() {
 #[test]
 fn header_key_takes_precedence_over_cookies_via_adapter() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     // Given a verified header key plus decoy cookies, when resolving, then
@@ -445,7 +426,7 @@ fn header_key_takes_precedence_over_cookies_via_adapter() {
 #[test]
 fn scoped_chat_service_rejects_foreign_key() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     // Given two routers with distinct account roots/secrets, when the same
@@ -494,7 +475,7 @@ fn scoped_chat_service_rejects_foreign_key() {
 #[test]
 fn history_image_hist_cookie_fallback_resolves() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
 
     // Given only the <img>-only hist cookie, when resolving for the image
@@ -538,7 +519,7 @@ fn history_image_hist_cookie_fallback_resolves() {
 #[tokio::test]
 async fn required_auth_rejects_guest_with_not_authenticated() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = setup();
     disable_rate_limits();
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -573,7 +554,7 @@ async fn required_auth_rejects_guest_with_not_authenticated() {
 #[tokio::test]
 async fn missing_and_wrong_keys_rejected_after_adapter() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -653,7 +634,7 @@ async fn missing_and_wrong_keys_rejected_after_adapter() {
 #[tokio::test]
 async fn csrf_still_precedes_key_errors() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -691,7 +672,7 @@ async fn csrf_still_precedes_key_errors() {
 #[tokio::test]
 async fn model_error_still_saved_as_200_before_invalid_key() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -739,7 +720,7 @@ async fn model_error_still_saved_as_200_before_invalid_key() {
 #[tokio::test]
 async fn guest_optional_routes_keep_session_behavior_and_preferences_noop() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -755,7 +736,7 @@ async fn guest_optional_routes_keep_session_behavior_and_preferences_noop() {
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let guest_csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let guest_csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
 
     // Guest memory writes stay session-scoped without any key.
     let (status, payload) = read_json(
@@ -825,7 +806,7 @@ async fn guest_optional_routes_keep_session_behavior_and_preferences_noop() {
 #[tokio::test]
 async fn scoped_services_reject_foreign_key_over_http() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -865,7 +846,7 @@ async fn scoped_services_reject_foreign_key_over_http() {
         let home_body = to_bytes(home.into_body(), 512 * 1024)
             .await
             .expect("read home");
-        let csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+        let csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
 
         // Owner key succeeds.
         let cookie_header = format!("{cookie}; enc_key={key}");
@@ -912,7 +893,7 @@ async fn scoped_services_reject_foreign_key_over_http() {
 #[tokio::test]
 async fn logged_in_flag_still_expires_guest() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -928,7 +909,7 @@ async fn logged_in_flag_still_expires_guest() {
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let guest_csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let guest_csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
 
     // Given a guest claiming logged_in, when updating memory, then the
     // handler keeps the exact Session-expired 401 before any key check.
@@ -957,7 +938,7 @@ async fn logged_in_flag_still_expires_guest() {
 #[tokio::test]
 async fn preferences_keeps_explicit_session_first_policy() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -974,7 +955,7 @@ async fn preferences_keeps_explicit_session_first_policy() {
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let guest_csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let guest_csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
     let (status, payload) = read_json(
         app.clone()
             .oneshot(

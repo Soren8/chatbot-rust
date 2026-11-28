@@ -15,13 +15,7 @@ window.nativeLog = function(tag, msg) {
 // /client_logs) so field failures are visible in host logs, not only adb.
 // Native side no-ops outside debug builds; web browsers have no Logger plugin.
 function reportClientErrorToNative(kind, message) {
-  try {
-    if (!window.Capacitor || !window.Capacitor.nativePromise) return;
-    window.Capacitor.nativePromise('Logger', 'report', {
-      level: kind,
-      message: String(message || '').slice(0, 4000)
-    }).catch(function () {});
-  } catch (e) { /* ignore */ }
+  window.NativeBridge.reportClientError(kind, message);
 }
 
 // Voice-pipeline telemetry for field debugging (Android debug builds only).
@@ -49,17 +43,7 @@ function reportVoiceThrottled(key, windowMs, kind, message) {
 // Explicit global: native-audio.js (loaded earlier, separate scope) forwards
 // STT codec decisions here so compression engagement is visible server-side.
 window.reportVoice = reportVoice;
-window.addEventListener('error', function (event) {
-  var where = event && event.filename ? ' @' + event.filename + ':' + (event.lineno || 0) : '';
-  reportClientErrorToNative('ERROR', 'window.onerror: '
-    + (event && event.message ? event.message : 'unknown') + where);
-});
-window.addEventListener('unhandledrejection', function (event) {
-  var reason = event && event.reason
-    ? (event.reason && event.reason.message ? event.reason.message : String(event.reason))
-    : 'unknown';
-  reportClientErrorToNative('ERROR', 'unhandledrejection: ' + reason);
-});
+window.NativeBridge.installErrorReporting(window);
 
 function ttHtml(html) {
   if (html == null || typeof html !== 'string') {
@@ -89,6 +73,16 @@ var chatRenderer = ChatRenderer.createChatRenderer({
   getLocation: function () { return window.location; },
   getStreamDecoder: function () { return ChatStreamDecoder; },
   loadHistoryImage: loadHistoryImage
+});
+
+var historyImages = ChatHistoryImages.createHistoryImageLoader({
+  request: function (url) { return activitySync.request(url); },
+  currentGen: function () { return historyWindow.snapshot().setGen; },
+  isLiveGen: function (gen) { return historyWindow.isLiveGen(gen); },
+  dataImageObjectUrl: function (src) { return chatRenderer.dataImageObjectUrl(src); },
+  sanitizeSrc: function (src) { return chatRenderer.sanitizeLightboxSrc(src); },
+  createObjectURL: function (blob) { return URL.createObjectURL(blob); },
+  revokeObjectURL: function (url) { URL.revokeObjectURL(url); }
 });
 
 // Ensure config exists before any DOM-ready handlers use it
@@ -186,24 +180,10 @@ if (window.EncKey && window.EncKey.purgeNonRememberedSlots && (!window.APP_DATA 
     window.nativeMicAvailable = true;
 
     window._recoverNativeVoice = function () {
-      const tasks = [];
-      tasks.push(window.NativeMic.stop().catch(function () {}));
-      if (window.NativeMic.exitVoiceRoute) {
-        tasks.push(window.NativeMic.exitVoiceRoute().catch(function () {}));
-      }
-      if (window.NativeVoiceTts) {
-        tasks.push(window.NativeVoiceTts.stop().catch(function () {}));
-      }
-      return Promise.all(tasks);
+      return ChatVoiceMode.releaseNativeVoice(window.NativeMic, window.NativeVoiceTts);
     };
     window.addEventListener('pagehide', function () {
-      window.NativeMic.stop().catch(function () {});
-      if (window.NativeMic.exitVoiceRoute) {
-        window.NativeMic.exitVoiceRoute().catch(function () {});
-      }
-      if (window.NativeVoiceTts) {
-        window.NativeVoiceTts.stop().catch(function () {});
-      }
+      ChatVoiceMode.releaseNativeVoice(window.NativeMic, window.NativeVoiceTts);
     });
 
     window.NativeVoiceTts = {
@@ -575,7 +555,7 @@ function paintFailedAiTurn($user, errorText) {
   // Terminal chrome: settle the bound stream source keeping its last
   // published text, or bind a finished empty source for a fresh shell.
   var failedHost = $ai[0];
-  var failedSource = messagePlaybackSources.get(failedHost) || null;
+  var failedSource = messagePlaybackRegistry.get(failedHost);
   if (failedSource) failedSource.finish();
   else bindMessagePlaybackSource(failedHost, { original: '', visible: '', boundSeq: null, finished: true });
   if (liveStreamPlaybackSource === failedSource) liveStreamPlaybackSource = null;
@@ -762,46 +742,21 @@ function hideEncKeyGate() {
   $('#enc-key-gate').addClass('d-none');
 }
 
-var encKeyUnlockInFlight = null;
-var ENC_GATE_RELOADS_KEY = 'chatbot_enc_gate_reloads';
-function beginEncKeyUnlockFlow(fromUser) {
-  if (encKeyUnlockInFlight) {
-    return encKeyUnlockInFlight;
-  }
-  if (!fromUser) {
-    var reloads = 0;
-    try {
-      reloads = parseInt(sessionStorage.getItem(ENC_GATE_RELOADS_KEY) || '0', 10) || 0;
-    } catch (e) {}
-    if (reloads >= 2) {
-      showEncKeyGateError(new Error('Could not load your chats. Sign out and log in with your password.'));
-      return Promise.reject(new Error('enc-key gate stopped after repeated failures'));
+var encKeyGate = ChatEncKeyGate.createEncKeyGate({
+  getStorage: function () { return sessionStorage; },
+  loadChatSets: function () {
+    if (typeof window.loadChatSets !== 'function') {
+      throw new Error('Chat is still starting. Try again.');
     }
-    try {
-      sessionStorage.setItem(ENC_GATE_RELOADS_KEY, String(reloads + 1));
-    } catch (e) {}
-  }
-  showEncKeyGateLoading('Loading your sets…');
-  encKeyUnlockInFlight = Promise.resolve()
-    .then(function() {
-      if (typeof window.loadChatSets !== 'function') {
-        throw new Error('Chat is still starting. Try again.');
-      }
-      return window.loadChatSets();
-    })
-    .then(function() {
-      try { sessionStorage.removeItem(ENC_GATE_RELOADS_KEY); } catch (e) {}
-      hideEncKeyGate();
-    })
-    .catch(function(err) {
-      console.error('encryption key unavailable on chat load', err);
-      showEncKeyGateError(err);
-      throw err;
-    })
-    .finally(function() {
-      encKeyUnlockInFlight = null;
-    });
-  return encKeyUnlockInFlight;
+    return window.loadChatSets();
+  },
+  showLoading: showEncKeyGateLoading,
+  showError: showEncKeyGateError,
+  hide: hideEncKeyGate,
+  logError: function (err) { console.error('encryption key unavailable on chat load', err); }
+});
+function beginEncKeyUnlockFlow(fromUser) {
+  return encKeyGate.begin(fromUser);
 }
 
 // 401 classification lives in the owned session client; chat keeps thin
@@ -857,22 +812,8 @@ $(function() {
     logoutThisComputer();
   });
   try {
-    if (window.NativeBridge && window.NativeBridge.isNativePlatform()) {
-      var serverCard = document.getElementById('native-server-card');
-      var serverBtn = document.getElementById('native-server-settings');
-      if (serverCard) {
-        serverCard.style.display = '';
-      } else if (serverBtn) {
-        serverBtn.style.display = '';
-      }
-      if (serverBtn) {
-        serverBtn.addEventListener('click', function () {
-          var opener = window.NativeBridge.openServerSettings
-            ? window.NativeBridge.openServerSettings()
-            : window.NativeBridge.callNativePlugin('ServerSettings', 'open', {});
-          opener.catch(function () {});
-        });
-      }
+    if (window.NativeBridge) {
+      window.NativeBridge.revealServerSettingsEntry(document, 'native-server-card');
     }
   } catch (e) { /* ignore */ }
   if (window.APP_DATA && window.APP_DATA.loggedIn) {
@@ -927,53 +868,9 @@ function decodeHTMLEntities(str) {
   return ChatRenderer.decodeHTMLEntities(str);
 }
 
-// Copy text to the clipboard in any context. The async Clipboard API is only
-// available on secure origins (HTTPS / localhost / file:// in some browsers);
-// on plain HTTP the property is undefined and the call throws synchronously,
-// which a Promise .catch() does not catch. Fall back to a hidden textarea
-// + document.execCommand('copy'), which still works in insecure contexts.
+// Clipboard writes live in static/clipboard.js (insecure-context fallback).
 function copyToClipboard(text) {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
-    try {
-      return navigator.clipboard.writeText(text);
-    } catch (e) {
-      return fallbackCopy(text, e);
-    }
-  }
-  return fallbackCopy(text, null);
-
-  function fallbackCopy(value, asyncErr) {
-    return new Promise(function (resolve, reject) {
-      const ta = document.createElement('textarea');
-      ta.value = value;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.top = '0';
-      ta.style.left = '0';
-      ta.style.opacity = '0';
-      ta.style.pointerEvents = 'none';
-      document.body.appendChild(ta);
-      const sel = document.getSelection();
-      const previousRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-      ta.focus();
-      ta.select();
-      let ok = false;
-      try {
-        ok = document.execCommand('copy');
-      } catch (e) {
-        if (asyncErr) reject(asyncErr);
-        else reject(e);
-        if (ta.parentNode) ta.parentNode.removeChild(ta);
-        if (previousRange && sel) { sel.removeAllRanges(); sel.addRange(previousRange); }
-        return;
-      }
-      if (ta.parentNode) ta.parentNode.removeChild(ta);
-      if (previousRange && sel) { sel.removeAllRanges(); sel.addRange(previousRange); }
-      if (ok) resolve();
-      else if (asyncErr) reject(asyncErr);
-      else reject(new Error('execCommand("copy") returned false'));
-    });
-  }
+  return ChatClipboard.copyText(text, { navigator: navigator, document: document, isSecureContext: window.isSecureContext });
 }
 
 // Accept only data:image/*;base64,... URLs for <img src>.
@@ -1098,42 +995,26 @@ function formatAiMessage(text) {
   return chatRenderer.formatAiMessage(text);
 }
 
-// Scroll helpers for the chat content container
-let chatScrollGeneration = 0;
-let lastChatScrollTop = null;
+// Scroll helpers for the chat content container (static/chat-scroll.js)
+var chatScroller = ChatScroll.createChatScroller({
+  getContainer: function () { return document.getElementById('chat-content'); },
+  isVoiceModeActive: function () { return !!window.voiceModeActive; },
+  requestAnimationFrame: typeof requestAnimationFrame === 'function'
+    ? function (fn) { return requestAnimationFrame(fn); }
+    : null,
+  setTimeout: function (fn, ms) { return setTimeout(fn, ms); }
+});
 
 function isAtBottom() {
-  const container = document.getElementById('chat-content');
-  if (!container) return false;
-  // Voice-mode WebView layout can land a few dozen px short; stay sticky there.
-  const threshold = window.voiceModeActive ? 120 : 30;
-  return (container.scrollTop + container.clientHeight) >= (container.scrollHeight - threshold);
+  return chatScroller.isAtBottom();
 }
 
 function shouldStickChatToBottom() {
-  return isAtBottom();
+  return chatScroller.shouldStick();
 }
 
 function scrollToBottom() {
-  const container = document.getElementById('chat-content');
-  if (!container) return;
-  const generation = chatScrollGeneration;
-  // Direct scrollTop: scrollTo({ behavior: 'instant' }) can no-op or stop short
-  // in Android WebView. Pin again after layout so markdown/images settle.
-  const pin = function (force) {
-    if (!force && generation !== chatScrollGeneration) return;
-    container.scrollTop = container.scrollHeight;
-    lastChatScrollTop = container.scrollTop;
-  };
-  pin(true);
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(function () {
-      pin(false);
-      requestAnimationFrame(function () { pin(false); });
-    });
-  } else {
-    setTimeout(function () { pin(false); }, 0);
-  }
+  chatScroller.scrollToBottom();
 }
 
 // Voice lifecycle lives in static/voice-lifecycle.js; rendering lives in
@@ -1173,52 +1054,40 @@ const TTS_CLIP_RETRY_BACKOFF_MS = ChatTtsPlayback.TTS_CLIP_RETRY_BACKOFF_MS;
 
 // Desktop clip pipeline (owned sentence/clip loops in static/tts-playback.js
 // using the single voice lifecycle + voice-text; explicit HTTP/audio adapters).
-var desktopTtsClip = ChatTtsPlayback.createDesktopClipPipeline({
-  isLive: function (sessionId) { return desktopTtsIsLive(sessionId) && isLiveVoiceBinding(desktopTtsBinding); },
-  getSetId: function () { return window.APP_DATA && window.APP_DATA.loggedIn && desktopTtsBinding && desktopTtsBinding.setId; },
-  sanitize: function (text) { return sanitizeForTTS(text); },
-  hasPreload: function (key) { return voiceLifecycle.hasPreload(key); },
-  getPreload: function (key) { return voiceLifecycle.getPreload(key); },
-  setPreload: function (key, promise) { voiceLifecycle.setPreload(key, promise); },
-  deletePreload: function (key) { voiceLifecycle.deletePreload(key); },
-  getAbortSignal: function () { return voiceLifecycle.getDesktopAbortSignal(); },
-  fetchVoiceRetry: function (url, buildOptions, attempts) { return fetchVoiceRetry(url, buildOptions, attempts); },
-  withCsrf: function (headers) { return withCsrf(headers); },
-  getAudio: function () { return getDesktopTtsAudio(); },
-  createObjectUrl: function (blob) { return URL.createObjectURL(blob); },
-  revokeObjectUrl: function (url) { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } },
-  adoptBlobUrl: function (url) { voiceLifecycle.adoptBlobUrl(url); },
-  releaseBlobUrl: function (url) { voiceLifecycle.releaseBlobUrlIfCurrent(url); },
-  isVoiceModeActive: function () { return !!window.voiceModeActive; },
-  noteClipStarted: function () { voiceLifecycle.noteDesktopClipStarted(); },
-  noteClipFinished: function () { voiceLifecycle.noteDesktopClipFinished(); },
-  notifyStarted: function () {
-    if (typeof window.notifyVoiceModeTtsStarted === 'function') window.notifyVoiceModeTtsStarted();
-  },
-  notifyEnded: function () {
-    if (typeof window.notifyVoiceModeTtsEnded === 'function') window.notifyVoiceModeTtsEnded();
-  },
-  logError: function () { console.error.apply(console, arguments); },
+var desktopTts = ChatTtsPlayback.createDesktopPlaybackController({
+  voiceLifecycle: voiceLifecycle,
   setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
   clearTimeout: function (id) { clearTimeout(id); },
-  registerClipCanceller: function (entry) { voiceLifecycle.registerDesktopClipCanceller(entry); },
-  unregisterClipCanceller: function (entry) { voiceLifecycle.unregisterDesktopClipCanceller(entry); }
+  clip: {
+    isLive: function (sessionId) { return desktopTtsIsLive(sessionId) && isLiveVoiceBinding(desktopTtsBinding); },
+    getSetId: function () { return window.APP_DATA && window.APP_DATA.loggedIn && desktopTtsBinding && desktopTtsBinding.setId; },
+    sanitize: function (text) { return sanitizeForTTS(text); },
+    hasPreload: function (key) { return voiceLifecycle.hasPreload(key); },
+    getPreload: function (key) { return voiceLifecycle.getPreload(key); },
+    setPreload: function (key, promise) { voiceLifecycle.setPreload(key, promise); },
+    deletePreload: function (key) { voiceLifecycle.deletePreload(key); },
+    getAbortSignal: function () { return voiceLifecycle.getDesktopAbortSignal(); },
+    fetchVoiceRetry: function (url, buildOptions, attempts) { return fetchVoiceRetry(url, buildOptions, attempts); },
+    withCsrf: function (headers) { return withCsrf(headers); },
+    getAudio: function () { return getDesktopTtsAudio(); },
+    createObjectUrl: function (blob) { return URL.createObjectURL(blob); },
+    revokeObjectUrl: function (url) { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } },
+    adoptBlobUrl: function (url) { voiceLifecycle.adoptBlobUrl(url); },
+    releaseBlobUrl: function (url) { voiceLifecycle.releaseBlobUrlIfCurrent(url); },
+    isVoiceModeActive: function () { return !!window.voiceModeActive; },
+    noteClipStarted: function () { voiceLifecycle.noteDesktopClipStarted(); },
+    noteClipFinished: function () { voiceLifecycle.noteDesktopClipFinished(); },
+    notifyStarted: function () {
+      if (typeof window.notifyVoiceModeTtsStarted === 'function') window.notifyVoiceModeTtsStarted();
+    },
+    notifyEnded: function () {
+      if (typeof window.notifyVoiceModeTtsEnded === 'function') window.notifyVoiceModeTtsEnded();
+    },
+    logError: function () { console.error.apply(console, arguments); }
+  }
 });
-
-// Active desktop queue handle from the owned playback unit. Set on start,
-// cleared on completion; stops dispose it before the session bumps.
-var activeDesktopTtsQueue = null;
+var desktopTtsClip = desktopTts.clip;
 var desktopTtsBinding = null;
-
-function disposeActiveDesktopTtsQueue() {
-  var handle = activeDesktopTtsQueue;
-  activeDesktopTtsQueue = null;
-  if (handle) handle.cancel();
-}
-
-function cancelDesktopTtsClipSession(sessionId) {
-  desktopTtsClip.cancelSession(sessionId);
-}
 
 function clearDesktopTtsPreloads() {
   voiceLifecycle.clearPreloads();
@@ -1293,19 +1162,9 @@ function primeDesktopTtsAudioFromGesture() {
  * Disposes the queue and settles the active clip, then bumps the session.
  */
 function stopCurrentDesktopTts() {
-  var sessionId = null;
-  try { sessionId = voiceLifecycle.currentDesktopSession(); } catch (e) { /* ignore */ }
-  disposeActiveDesktopTtsQueue();
-  cancelDesktopTtsClipSession(sessionId);
-  voiceLifecycle.stopDesktopPlayback();
+  desktopTts.stop();
   desktopTtsBinding = null;
 }
-
-function completeDesktopTtsPlayback(button) {
-  activeDesktopTtsQueue = null;
-  voiceLifecycle.completeDesktopPlayback(button);
-}
-
 
 function desktopTtsIsLive(sessionId) {
   return voiceLifecycle.isLiveDesktop(sessionId);
@@ -1403,19 +1262,9 @@ function updateSearchToggleVisibility() {
     refreshPrivacyControls();
 }
 
-// Wire format: plain text + optional [IMAGE:data:image/...;base64,...] tag.
-// Keep image payload out of the edit textarea (1MB+ base64 freezes the browser).
-var USER_IMAGE_TAG_RE = /\[IMAGE:(data:image\/[^;]+;base64,[^\]]+)\]/;
-var USER_IMAGE_ANY_RE = /\[IMAGE:([^\]]*)\]/;
-
+// User message wire format ([IMAGE:...] tag) is owned by static/chat-renderer.js.
 function parseUserMessageContent(originalText) {
-  var raw = originalText == null ? '' : String(originalText);
-  var anyMatch = raw.match(USER_IMAGE_ANY_RE);
-  var payload = anyMatch ? anyMatch[1] : '';
-  var imageSrc = payload ? sanitizeDataImageSrc(payload) : null;
-  var deferred = !!anyMatch && !imageSrc && payload !== 'unavailable';
-  var text = raw.replace(/\[IMAGE:[^\]]*\]/g, '').trim();
-  return { text: text, imageSrc: imageSrc, deferred: deferred, hasImage: !!anyMatch };
+  return ChatRenderer.parseUserMessageContent(originalText);
 }
 
 /** Join a late voice fragment onto the previous user utterance. */
@@ -1423,33 +1272,8 @@ function joinVoiceUtterances(previous, next) {
   return ChatVoiceText.joinVoiceUtterances(previous, next);
 }
 
-/** False end-of-speech / quick add-on window. After this, start a new turn. */
-const VOICE_AMEND_WINDOW_MS = 2000;
-let lastVoiceSpeechEndedAt = 0;
-let lastVoiceUtteranceStartedAt = 0;
-
-/** True when a new STT result is a continuation of the in-flight voice turn. */
-function shouldAmendLastVoiceTurn(state) {
-  state = state || {};
-  return ChatVoiceText.shouldAmendLastVoiceTurn({
-    lastUserExists: state.lastUserExists,
-    generating: state.generating,
-    ttsActive: state.ttsActive,
-    lastSpeechEndedAt: state.lastSpeechEndedAt,
-    utteranceStartedAt: state.utteranceStartedAt
-  }, VOICE_AMEND_WINDOW_MS);
-}
-
 function composeUserMessageContent(text, imageSrc, hasImage) {
-  var body = (text == null ? '' : String(text)).trim();
-  var safeSrc = sanitizeDataImageSrc(imageSrc);
-  if (safeSrc) {
-    return body + (body ? '\n' : '') + '[IMAGE:' + safeSrc + ']';
-  }
-  if (hasImage || (imageSrc && String(imageSrc).indexOf('/history_image/') === 0)) {
-    return body + (body ? '\n' : '') + '[IMAGE:]';
-  }
-  return body;
+  return ChatRenderer.composeUserMessageContent(text, imageSrc, hasImage);
 }
 
 function fetchHistoryPair(pairIndex, extra) {
@@ -1519,51 +1343,13 @@ function updateLoadOlderBar() {
   }
 }
 
-// Sanitized source per chat image, published by loadHistoryImage and read by
-// the lightbox click handler. The DOM `src` holds only a blob object URL, so
-// sources are never read back from it (CodeQL js/xss-through-dom).
-var imageSources = new WeakMap();
-
+// Image sinks live in static/history-images.js (blob object URLs only).
 function loadHistoryImage(image, url) {
-  imageSources.set(image, url);
-  if (url.indexOf('/history_image/') !== 0) {
-    // Data images still reach the sink as a blob object URL, never the URL text.
-    var objectUrl = chatRenderer.dataImageObjectUrl(url);
-    if (!objectUrl) return;
-    image.onload = image.onerror = function () { URL.revokeObjectURL(objectUrl); };
-    image.setAttribute('src', objectUrl);
-    return;
-  }
-  var binding = historyWindow.snapshot().setGen;
-  activitySync.request(url).then(function (response) {
-    if (!response.ok) throw new Error('History image unavailable');
-    return response.blob();
-  }).then(function (blob) {
-    if (!historyWindow.isLiveGen(binding) || !image.isConnected) return;
-    var objectUrl = URL.createObjectURL(blob);
-    image.onload = image.onerror = function () { URL.revokeObjectURL(objectUrl); };
-    image.setAttribute('src', objectUrl);
-  }).catch(function () {});
+  historyImages.load(image, url);
 }
 
 function startDeferredThumbs(root, newestFirst) {
-  var scope = root || document;
-  var imgs = scope.querySelectorAll
-    ? scope.querySelectorAll('img.chat-image[data-pending-src]')
-    : [];
-  var list = Array.prototype.slice.call(imgs);
-  if (newestFirst) list.reverse();
-  for (var i = 0; i < list.length; i++) {
-    var url = list[i].getAttribute('data-pending-src');
-    list[i].removeAttribute('data-pending-src');
-    // DOM attribute text is a js/xss-through-dom source; only assign a
-    // reconstructed data:image URL or same-origin /history_image/... path.
-    var safeUrl = sanitizeLightboxSrc(url);
-    if (newestFirst && i === 0) {
-      list[i].setAttribute('fetchpriority', 'high');
-    }
-    if (safeUrl) loadHistoryImage(list[i], safeUrl);
-  }
+  historyImages.startDeferred(root || document, newestFirst);
 }
 
 function appendHistoryPair(userMsg, aiMsg, pairIndex, mountOpts) {
@@ -1972,64 +1758,38 @@ function sanitizeForTTS(text) {
 // or settle against the request-tracker sequence. No progress is inferred
 // from buttons or rendered text; the adapter observer stays a text-change
 // wakeup backstop only.
-var messagePlaybackSources = new WeakMap();
+var messagePlaybackRegistry = ChatPlaybackSource.createMessageSourceRegistry({
+  sourceDeps: function (boundSeq) {
+    return {
+      sanitize: function (text) { return sanitizeForTTS(text); },
+      isTrackerGenerating: function () { return chatRequests.isGenerating(); },
+      isTrackerLive: function (s) { return chatRequests.isLive(s); },
+      boundSeq: boundSeq
+    };
+  },
+  captureVoiceBinding: function () { return captureVoiceBinding(); }
+});
 var liveStreamPlaybackSource = null;
 
-function messagePlaybackSourceDeps(boundSeq) {
-  return {
-    sanitize: function (text) { return sanitizeForTTS(text); },
-    isTrackerGenerating: function () { return chatRequests.isGenerating(); },
-    isTrackerLive: function (s) { return chatRequests.isLive(s); },
-    boundSeq: boundSeq
-  };
-}
-
-// Bind a host to a sequence, ending any prior source so replaced sessions
-// do not leak.
 function bindMessagePlaybackSource(hostEl, site) {
-  site = site || {};
-  var prev = hostEl ? messagePlaybackSources.get(hostEl) : null;
-  if (prev) prev.finish();
-  var source = ChatPlaybackSource.createMessageSource(
-    messagePlaybackSourceDeps(site.boundSeq != null ? site.boundSeq : null));
-  source.voiceBinding = captureVoiceBinding();
-  source.publish({ original: site.original || '', fallbackVisible: site.visible || '' });
-  if (site.finished) source.finish();
-  if (hostEl) messagePlaybackSources.set(hostEl, source);
-  return source;
+  return messagePlaybackRegistry.bind(hostEl, site);
 }
 
-// Migrate a host's source to a replacement generation in one atomic restart.
 function retargetMessagePlaybackSource(hostEl, seq) {
-  var source = hostEl ? messagePlaybackSources.get(hostEl) : null;
-  if (!source) return bindMessagePlaybackSource(hostEl, { original: '', visible: '', boundSeq: seq });
-  source.retarget(seq, { original: '', fallbackVisible: '' });
-  source.voiceBinding = captureVoiceBinding();
-  return source;
+  return messagePlaybackRegistry.retarget(hostEl, seq);
 }
 
 function lookupMessagePlaybackSource(hostEl) {
-  var source = hostEl ? messagePlaybackSources.get(hostEl) : null;
-  if (source) return source;
-  // Every AI bubble with a play button is bound at its creation site; a
-  // missing entry plays silent instead of inferring from the DOM.
-  var silent = ChatPlaybackSource.createMessageSource(messagePlaybackSourceDeps(null));
-  silent.finish();
-  return silent;
+  return messagePlaybackRegistry.lookup(hostEl);
 }
 
-// Text event from a producing/updating site; drops when nothing is bound.
 function publishMessagePlaybackText($messageElement, original, visible) {
-  var host = $messageElement && $messageElement[0];
-  var source = host && messagePlaybackSources.get(host);
-  if (source) source.publish({ original: original || '', fallbackVisible: visible || '' });
+  messagePlaybackRegistry.publish($messageElement && $messageElement[0], original, visible);
 }
 
 // Terminal progress event; text is kept so queued sentences drain.
 function finishMessagePlayback($messageElement) {
-  var host = $messageElement && $messageElement[0];
-  var source = host && messagePlaybackSources.get(host);
-  if (source) source.finish();
+  var source = messagePlaybackRegistry.finish($messageElement && $messageElement[0]);
   if (liveStreamPlaybackSource === source) liveStreamPlaybackSource = null;
 }
 
@@ -2307,22 +2067,15 @@ function playOneTtsUtterance(sessionId, text) {
  * retries/backoff/termination exactly).
  */
 function playFixedSentenceList(sessionId, button, sentences) {
-  var handle = ChatTtsPlayback.playFixedSentenceList({
+  return desktopTts.playFixedSentenceList({
     isLive: function (id) { return desktopTtsIsLive(id) && isLiveVoiceBinding(desktopTtsBinding); },
-    onComplete: function (btn) { activeDesktopTtsQueue = null; completeDesktopTtsPlayback(btn); },
     preload: function (id, text) { preloadDesktopTtsSentence(id, text); },
     playOne: function (id, text) { return playOneTtsUtterance(id, text); },
     reportVoice: function (kind, msg) { reportVoice(kind, msg); },
     appendMessage: function (text, cls) { appendMessage(text, cls); },
     logError: function () { console.error.apply(console, arguments); },
-    setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
-    clearTimeout: function (id) { clearTimeout(id); },
-    registerClipCanceller: function (entry) { voiceLifecycle.registerDesktopClipCanceller(entry); },
-    unregisterClipCanceller: function (entry) { voiceLifecycle.unregisterDesktopClipCanceller(entry); },
     isVoiceModeActive: function () { return !!window.voiceModeActive; }
   }, sessionId, button, sentences);
-  activeDesktopTtsQueue = handle || null;
-  return handle;
 }
 
 
@@ -2340,9 +2093,8 @@ function playMessageBodyTts(sessionId, button, $messageElement) {
   var source = lookupMessagePlaybackSource($messageElement[0]);
   desktopTtsBinding = source.voiceBinding || captureVoiceBinding();
   if (!isLiveVoiceBinding(desktopTtsBinding)) { stopCurrentDesktopTts(); return; }
-  var handle = ChatTtsPlayback.playMessageBodyTts({
+  return desktopTts.playMessageBodyTts({
     isLive: function (id) { return desktopTtsIsLive(id) && isLiveVoiceBinding(desktopTtsBinding); },
-    onComplete: function (btn) { activeDesktopTtsQueue = null; completeDesktopTtsPlayback(btn); },
     source: source,
     split: function (text) { return splitSentences(text); },
     terminator: function (text) { return sentenceEndsWithTerminator(text); },
@@ -2351,10 +2103,6 @@ function playMessageBodyTts(sessionId, button, $messageElement) {
     reportVoice: function (kind, msg) { reportVoice(kind, msg); },
     appendMessage: function (text, cls) { appendMessage(text, cls); },
     logError: function () { console.error.apply(console, arguments); },
-    setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
-    clearTimeout: function (id) { clearTimeout(id); },
-    registerClipCanceller: function (entry) { voiceLifecycle.registerDesktopClipCanceller(entry); },
-    unregisterClipCanceller: function (entry) { voiceLifecycle.unregisterDesktopClipCanceller(entry); },
     isVoiceModeActive: function () { return !!window.voiceModeActive; },
     observeChanges: function (onChange) {
       if (textEl && typeof MutationObserver === 'function') {
@@ -2365,8 +2113,6 @@ function playMessageBodyTts(sessionId, button, $messageElement) {
       return null;
     }
   }, sessionId, button);
-  activeDesktopTtsQueue = handle || null;
-  return handle;
 }
 
 /**
@@ -3030,10 +2776,7 @@ $(document).ready(function() {
   const $scrollToBottomBtn = $('#scroll-to-bottom');
 
   $chatContent.on('scroll', function() {
-    if (lastChatScrollTop !== null && this.scrollTop < lastChatScrollTop) {
-      chatScrollGeneration++;
-    }
-    lastChatScrollTop = this.scrollTop;
+    chatScroller.noteScroll(this.scrollTop);
     if (isAtBottom()) {
       $scrollToBottomBtn.fadeOut(200);
     } else if ($scrollToBottomBtn.is(':hidden')) {
@@ -3060,7 +2803,7 @@ $(document).ready(function() {
       openImageLightbox(historyImageUrl(Number(pairIndex), 0));
       return;
     }
-    const recordedSrc = imageSources.get(img);
+    const recordedSrc = historyImages.sourceOf(img);
     if (recordedSrc == null) return;
     openImageLightbox(recordedSrc);
   });
@@ -3565,8 +3308,7 @@ $(document).ready(function() {
 
     beginEncKeyUnlockFlow();
     $('#enc-key-retry').on('click', function() {
-      try { sessionStorage.removeItem(ENC_GATE_RELOADS_KEY); } catch (e) {}
-      beginEncKeyUnlockFlow(true);
+      encKeyGate.retryFromUser();
     });
 
     $('#new-set').on('click', function() {
@@ -4247,10 +3989,6 @@ $(document).ready(function() {
   // ── Voice Mode ─────────────────────────────────────────────────────────────
   const $voiceModeBtn = $('#voice-mode-btn');
   window.voiceModeActive = false;
-  let voiceModeVAD = null;
-  let voiceModeStream = null;
-  let vadSttInProgress = false;
-  let voiceModeSessionGeneration = 0;
   // Central gate for native pause/resume/stop: each logical event arrives
   // twice (owned Capacitor listener plus the evalJs fallback) sharing one
   // monotonic coordinator transition ID. Only strictly newer IDs apply, so
@@ -4260,9 +3998,72 @@ $(document).ready(function() {
   // Barge-in thresholds live in the owned voice lifecycle (top-level aliases
   // above); the VAD frame gate delegates via voiceLifecycle.noteFrameProcessed.
   const isMobile = /Mobi|Android/i.test(navigator.userAgent);
-  // Native mic bridge for Voice Mode on Android
-  let nativeMicBridge = null;
-  let nativeMicStopPromise = null;
+  // Voice-mode session (start/stop/retry, route, wake lock, STT upload,
+  // turn routing) lives in static/voice-mode.js; chat supplies DOM adapters.
+  const voiceMode = ChatVoiceMode.createVoiceMode({
+    voicePathReady: function (path) { return voicePathReady(path); },
+    useNativeMic: function () { return window.nativeMicAvailable && isMobile; },
+    nativeMic: function () { return window.NativeMic || null; },
+    getRecoverNativeVoice: function () { return window._recoverNativeVoice || null; },
+    createNativeBridge: function (registry, onError) {
+      return new ChatVoiceCapture.NativeMicUtteranceVAD(createNativeVadHost(registry), onError);
+    },
+    getUserMedia: function (constraints) { return navigator.mediaDevices.getUserMedia(constraints); },
+    createDesktopVAD: function (stream) { return createVAD(stream); },
+    isActive: function () { return !!window.voiceModeActive; },
+    setActive: function (on) { window.voiceModeActive = on; },
+    getAppData: function () { return window.APP_DATA; },
+    withCsrfAsync: function (headers) { return withCsrfAsync(headers); },
+    withCsrf: function (headers) { return withCsrf(headers); },
+    request: function (url, init) { return activitySync.request(url, init); },
+    getWakeLock: function () { return navigator.wakeLock || null; },
+    isDocumentHidden: function () { return document.hidden; },
+    setVoiceUi: function (active) {
+      if (active) $voiceModeBtn.addClass('active');
+      else $voiceModeBtn.removeClass('active');
+      $micBtn.prop('disabled', active);
+    },
+    appendMessage: function (text, cls) { appendMessage(text, cls); },
+    reportVoice: function (kind, msg) { reportVoice(kind, msg); },
+    reportVoiceThrottled: function (key, windowMs, kind, msg) { reportVoiceThrottled(key, windowMs, kind, msg); },
+    log: function (tag, msg) { nativeLog(tag, msg); },
+    stopAllTtsPlayback: function (opts) { stopAllTtsPlayback(opts); },
+    voiceLifecycle: voiceLifecycle,
+    transitionGate: voiceTransitionGate,
+    syncSendButtonState: function () { syncSendButtonState(); },
+    getSttAbort: function () { return voiceSttAbortController; },
+    setSttAbort: function (controller) { voiceSttAbortController = controller; },
+    createAbortController: function () { return new AbortController(); },
+    setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
+    clearTimeout: function (id) { clearTimeout(id); },
+    now: function () { return Date.now(); },
+    nativeAudio: NativeAudio,
+    postVoiceSttXhr: function (url, buildOptions) { return postVoiceSttXhr(url, buildOptions); },
+    createFormData: function () { return new FormData(); },
+    appendVoiceSetId: function (form, binding) { appendVoiceSetId(form, binding); },
+    isLiveVoiceBinding: function (binding) { return isLiveVoiceBinding(binding); },
+    voiceText: ChatVoiceText,
+    chatRequests: chatRequests,
+    isSendButtonGenerating: function () { return $('#send-button').hasClass('is-generating'); },
+    lastUserMessage: function () {
+      const $lastUser = $('#chat-content .message.user-message').last();
+      return $lastUser.length ? $lastUser : null;
+    },
+    nextAiMessage: function ($user) {
+      const $ai = $user.next('.message.ai-message');
+      return $ai.length ? $ai[0] : null;
+    },
+    applyVoiceAmend: function ($user, extraText) { return applyVoiceAmendToUserMessage($user, extraText); },
+    liveUserPairIndex: function ($user) { return liveUserPairIndex($user); },
+    appendAiPlaceholder: function () { appendMessage(null, 'ai-message'); },
+    performRegeneration: function (ai, text, pairIndex) { window.performRegeneration(ai, text, pairIndex); },
+    setUserInput: function (text) { $('#user-input').val(text); },
+    sendMessage: function (opts) { sendMessage(opts); },
+    scrollToBottom: function () { scrollToBottom(); },
+    abortChatRequestQuietly: function () { abortChatRequestQuietly(); },
+    finalizeInterruptedReply: function () { finalizeInterruptedVoiceReply(); },
+    stopActivity: function () { activitySync.stop().catch(function () {}); }
+  });
 
   const hasNativeMicVoice = window.nativeMicAvailable && isMobile && typeof vad !== 'undefined';
   if ((navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof vad !== 'undefined') || hasNativeMicVoice) {
@@ -4282,14 +4083,7 @@ $(document).ready(function() {
   // Capacitor voice mode uses Silero on the native PCM stream. Start recording
   // after speech evidence; stop TTS only after the separate confirmed-speech gate.
   function ensureNativeMicPermission() {
-    if (!window.NativeMic || typeof window.NativeMic.requestPermission !== 'function') {
-      return Promise.resolve();
-    }
-    return window.NativeMic.requestPermission().then(function (result) {
-      if (!result || !result.granted) {
-        throw new Error('Microphone permission denied');
-      }
-    });
+    return ChatVoiceMode.ensureNativeMicPermission(window.NativeMic);
   }
 
   // Native capture lives in static/voice-capture.js (single owner of the
@@ -4299,7 +4093,7 @@ $(document).ready(function() {
   // (audio thresholds, lifecycle gates, clock, log/report, recorder, bridge
   // registry) arrives as a named hook; thresholds and phase gates are
   // unchanged from shipped behavior.
-  function createNativeVadHost() {
+  function createNativeVadHost(registry) {
     return {
       nativeAudio: NativeAudio,
       voiceLifecycle: voiceLifecycle,
@@ -4311,18 +4105,14 @@ $(document).ready(function() {
       onBargeIn: function () { handleBargeIn(); },
       onUtteranceEnd: function (binding) { handleSpeechEnd(undefined, binding); },
       captureBinding: function () { return captureVoiceBinding(); },
-      onUtteranceStartedAt: function (ts) { lastVoiceUtteranceStartedAt = ts; },
+      onUtteranceStartedAt: function (ts) { voiceMode.noteUtteranceStartedAt(ts); },
       recorder: {
         ensurePermission: function () { return ensureNativeMicPermission(); },
         start: function (options) { return window.NativeMic.start(options); },
         stop: function () { return window.NativeMic.stop(); },
         addListener: function (eventName, callback) { return window.NativeMic.addListener(eventName, callback); }
       },
-      registry: {
-        isCurrent: function (inst) { return nativeMicBridge === inst; },
-        getStopPromise: function () { return nativeMicStopPromise; },
-        setStopPromise: function (promise) { nativeMicStopPromise = promise; }
-      }
+      registry: registry
     };
   }
 
@@ -4337,12 +4127,13 @@ $(document).ready(function() {
       onBargeIn: function () { handleBargeIn(); },
       onSpeechEnd: function (audio, binding) { handleSpeechEnd(audio, binding); },
       captureBinding: function () { return captureVoiceBinding(); },
-      onUtteranceStartedAt: function (ts) { lastVoiceUtteranceStartedAt = ts; }
+      onUtteranceStartedAt: function (ts) { voiceMode.noteUtteranceStartedAt(ts); }
     };
   }
 
   function onVoiceModeTtsStarted() {
     voiceLifecycle.notePlaybackStarted();
+    const nativeMicBridge = voiceMode.nativeBridge();
     if (nativeMicBridge && nativeMicBridge.onTtsPlaybackStarted) {
       nativeMicBridge.onTtsPlaybackStarted();
     }
@@ -4463,6 +4254,7 @@ $(document).ready(function() {
         }
       },
       vadReset: function () {
+        const nativeMicBridge = voiceMode.nativeBridge();
         if (nativeMicBridge && typeof nativeMicBridge.onTtsPlaybackStarted === 'function') {
           nativeMicBridge.onTtsPlaybackStarted();
         }
@@ -4499,223 +4291,11 @@ $(document).ready(function() {
   }
   window.playNativeVoiceModeTts = playNativeVoiceModeTts;
 
-  let voiceScreenWakeLock = null;
-
-  function releaseVoiceScreenWakeLock() {
-    const lock = voiceScreenWakeLock;
-    voiceScreenWakeLock = null;
-    if (lock && lock.release) {
-      try { lock.release(); } catch (e) { /* ignore */ }
-    }
+  function startVoiceMode(attempt) {
+    return voiceMode.start(attempt);
   }
 
-  function acquireVoiceScreenWakeLock() {
-    if (!navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
-      return Promise.resolve();
-    }
-    if (document.hidden || !window.voiceModeActive) {
-      return Promise.resolve();
-    }
-    return navigator.wakeLock.request('screen').then(function (lock) {
-      if (!window.voiceModeActive) {
-        try { lock.release(); } catch (e) { /* ignore */ }
-        return;
-      }
-      releaseVoiceScreenWakeLock();
-      voiceScreenWakeLock = lock;
-      lock.addEventListener('release', function () {
-        if (voiceScreenWakeLock === lock) {
-          voiceScreenWakeLock = null;
-        }
-      });
-    }).catch(function () {
-      voiceScreenWakeLock = null;
-    });
-  }
-
-  function persistVoiceModeWanted(on) {
-    window.APP_DATA.voiceMode = on;
-    if (!window.APP_DATA || !window.APP_DATA.loggedIn) return;
-    withCsrfAsync({ 'Content-Type': 'application/json' }).then(function (headers) {
-      return activitySync.request('/update_preferences', {
-        method: 'POST',
-        headers: headers,
-        body: JSON.stringify({ voice_mode: on }),
-      });
-    }).catch(function (err) {
-      console.debug('Failed to save voice mode preference:', err);
-    });
-  }
-
-  function voiceModeWanted() {
-    return !!(window.APP_DATA && window.APP_DATA.voiceMode);
-  }
-
-  async function startVoiceMode(attempt) {
-    if (!voicePathReady('stt') || !voicePathReady('tts')) return;
-    attempt = attempt || 0;
-    const sessionGeneration = ++voiceModeSessionGeneration;
-    if (voiceSttAbortController) {
-      try { voiceSttAbortController.abort(); } catch (e) { /* ignore */ }
-    }
-    const sttAbortController = new AbortController();
-    voiceSttAbortController = sttAbortController;
-    vadSttInProgress = false;
-    persistVoiceModeWanted(true);
-    let startingNativeBridge = null;
-    let candidateStream = null;
-    let candidateVAD = null;
-    try {
-      const useNativeMicVAD = window.nativeMicAvailable && isMobile;
-      reportVoice('VOICE', 'startVoiceMode attempt=' + attempt + ' gen=' + sessionGeneration
-        + ' native=' + (!!useNativeMicVAD));
-
-      if (useNativeMicVAD) {
-        if (nativeMicBridge) {
-          const previousBridge = nativeMicBridge;
-          try { await previousBridge.stop(); } catch (e) { /* ignore */ }
-          if (nativeMicBridge === previousBridge) nativeMicBridge = null;
-        }
-        if (window._recoverNativeVoice && attempt > 0) {
-          await window._recoverNativeVoice();
-        }
-        await ensureNativeMicPermission();
-        if (window.NativeMic && window.NativeMic.enterVoiceRoute) {
-          const routeRes = await window.NativeMic.enterVoiceRoute();
-          if (routeRes && routeRes.focusDenied) {
-            throw new Error('Audio focus denied');
-          }
-          reportVoice('VOICE', 'enterVoiceRoute ok active=' + (routeRes && routeRes.active)
-            + ' bluetooth=' + (routeRes && routeRes.bluetooth)
-            + ' foreground=' + (routeRes && routeRes.foreground)
-            + ' foregroundConfirmed=' + (routeRes && routeRes.foregroundConfirmed));
-        }
-        startingNativeBridge = new ChatVoiceCapture.NativeMicUtteranceVAD(createNativeVadHost(), function (err) {
-          if (sessionGeneration !== voiceModeSessionGeneration || nativeMicBridge !== startingNativeBridge) return;
-          nativeLog('VAD', err == null ? 'Native mic error' : String(err));
-          reportVoice('VOICE-ERROR', 'Native Silero VAD stopped');
-          appendMessage('Voice mode failed: Native Silero VAD stopped. Restart voice mode to try again.', 'error-message');
-          stopVoiceMode();
-        });
-        nativeMicBridge = startingNativeBridge;
-        await startingNativeBridge.start();
-      } else {
-        // Use browser getUserMedia on desktop
-        candidateStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1
-          }
-        });
-
-        candidateVAD = await createVAD(candidateStream);
-        await candidateVAD.start();
-      }
-
-      if (sessionGeneration !== voiceModeSessionGeneration || !voiceModeWanted()) {
-        reportVoice('VOICE', 'startVoiceMode gen=' + sessionGeneration + ' superseded, tearing down');
-        if (startingNativeBridge && nativeMicBridge === startingNativeBridge) {
-          try { await startingNativeBridge.stop(); } catch (e) { /* ignore */ }
-          if (nativeMicBridge === startingNativeBridge) nativeMicBridge = null;
-        }
-        if (candidateVAD) {
-          try { candidateVAD.pause(); } catch (e) { /* ignore */ }
-          try { candidateVAD.destroy(); } catch (e) { /* ignore */ }
-          candidateVAD = null;
-        }
-        if (candidateStream) {
-          candidateStream.getTracks().forEach(function (track) { track.stop(); });
-          candidateStream = null;
-        }
-        if (sessionGeneration === voiceModeSessionGeneration) {
-          if (voiceModeVAD) {
-            try { voiceModeVAD.pause(); } catch (e) { /* ignore */ }
-            try { voiceModeVAD.destroy(); } catch (e) { /* ignore */ }
-            voiceModeVAD = null;
-          }
-          if (voiceModeStream) {
-            voiceModeStream.getTracks().forEach(function (track) { track.stop(); });
-            voiceModeStream = null;
-          }
-          if (window.NativeMic && window.NativeMic.exitVoiceRoute) {
-            window.NativeMic.exitVoiceRoute().catch(function () {});
-          }
-        }
-        return;
-      }
-
-      if (candidateVAD) {
-        voiceModeVAD = candidateVAD;
-        candidateVAD = null;
-      }
-      if (candidateStream) {
-        voiceModeStream = candidateStream;
-        candidateStream = null;
-      }
-      window.voiceModeActive = true;
-      reportVoice('VOICE', 'voice session active gen=' + sessionGeneration);
-      $voiceModeBtn.addClass('active');
-      $micBtn.prop('disabled', true);
-      acquireVoiceScreenWakeLock();
-    } catch (err) {
-      const msg = err && err.message ? err.message : String(err);
-      nativeLog('VAD', 'startVoiceMode failed attempt=' + attempt + ' ' + msg);
-      reportVoice('VOICE-ERROR', 'startVoiceMode failed attempt=' + attempt + ' gen='
-        + sessionGeneration + ' ' + msg);
-      if (candidateVAD) {
-        try { candidateVAD.pause(); } catch (e) { /* ignore */ }
-        try { candidateVAD.destroy(); } catch (e) { /* ignore */ }
-      }
-      if (candidateStream) {
-        candidateStream.getTracks().forEach(function (track) { track.stop(); });
-      }
-      if (startingNativeBridge && nativeMicBridge === startingNativeBridge) {
-        try { await startingNativeBridge.stop(); } catch (e) { /* ignore */ }
-        if (nativeMicBridge === startingNativeBridge) nativeMicBridge = null;
-      }
-      if (sessionGeneration !== voiceModeSessionGeneration) return;
-      window.voiceModeActive = false;
-      $voiceModeBtn.removeClass('active');
-      $micBtn.prop('disabled', false);
-      if (nativeMicBridge) {
-        const failedBridge = nativeMicBridge;
-        try { failedBridge.stop(); } catch (e) { /* ignore */ }
-        if (nativeMicBridge === failedBridge) nativeMicBridge = null;
-      }
-      const permissionDenied = /permission/i.test(msg);
-      const focusDenied = /audio focus denied/i.test(msg);
-      if (!permissionDenied && !focusDenied && attempt < 5 && voiceModeWanted()) {
-        setTimeout(function () {
-          if (sessionGeneration !== voiceModeSessionGeneration || !voiceModeWanted()) return;
-          startVoiceMode(attempt + 1);
-        }, 400 * (attempt + 1));
-        return;
-      }
-      persistVoiceModeWanted(false);
-      if (window.NativeMic && window.NativeMic.exitVoiceRoute) {
-        window.NativeMic.exitVoiceRoute().catch(function () {});
-      }
-      appendMessage(permissionDenied
-        ? ('Microphone access denied: ' + msg)
-        : ('Voice mode failed: ' + msg), 'error-message');
-    }
-  }
-
-  function recoverAndMaybeResumeVoiceMode() {
-    const resume = function () {
-      if (voiceModeWanted() && !window.voiceModeActive) {
-        startVoiceMode();
-      }
-    };
-    if (window._recoverNativeVoice) {
-      window._recoverNativeVoice().then(resume).catch(resume);
-    } else {
-      resume();
-    }
-  }
-  recoverAndMaybeResumeVoiceMode();
+  voiceMode.recoverAndMaybeResume();
 
   // Desktop Silero factory lives in static/voice-capture.js; this adapter
   // supplies the message-specific callbacks (utterance timestamps, TTS-active
@@ -4724,112 +4304,24 @@ $(document).ready(function() {
     return ChatVoiceCapture.createVAD(createDesktopVadHost(), stream);
   }
 
-  async function reinitializeVAD() {
-    if (!window.voiceModeActive) return;
-    if (nativeMicBridge) {
-      await nativeMicBridge.reinitialize();
-      return;
-    }
-    if (!voiceModeStream || !voiceModeVAD) return;
-    try {
-      voiceModeVAD.pause();
-      voiceModeVAD.start();
-    } catch (e) {
-      console.error('VAD reinitialize failed:', e);
-      nativeLog('VAD', 'VAD reinitialize failed: ' + (e && e.message ? e.message : e));
-      if (window.voiceModeActive) startVoiceMode(1);
-    }
-  }
-
   function stopAllTtsPlayback(opts) {
-    var sessionId = null;
-    try { sessionId = voiceLifecycle.currentDesktopSession(); } catch (e) { /* ignore */ }
-    disposeActiveDesktopTtsQueue();
-    cancelDesktopTtsClipSession(sessionId);
-    voiceLifecycle.stopAllPlayback(opts);
+    desktopTts.stopAll(opts);
     desktopTtsBinding = null;
   }
   window.stopAllTtsPlayback = stopAllTtsPlayback;
 
-  function stopVoicePlaybackOnly() {
-    stopAllTtsPlayback({ preserveListen: true });
-  }
-
   function stopVoiceMode(transitionId) {
-    // Dual delivery (listener + evalJs fallback) shares one coordinator
-    // transition ID; the central gate applies each logical stop once.
-    if (!voiceTransitionGate.claim(transitionId)) return;
-    voiceModeSessionGeneration += 1;
-    reportVoice('VOICE', 'voice session stopped');
-    if (voiceSttAbortController) {
-      try { voiceSttAbortController.abort(); } catch (e) { /* ignore */ }
-      voiceSttAbortController = null;
-    }
-    window.voiceModeActive = false;
-    stopAllTtsPlayback();
-    if (nativeMicBridge) {
-      const bridge = nativeMicBridge;
-      bridge.stop();
-      if (nativeMicBridge === bridge) nativeMicBridge = null;
-    }
-    if (voiceModeVAD) {
-      voiceModeVAD.pause();
-      voiceModeVAD.destroy();
-      voiceModeVAD = null;
-    }
-    if (voiceModeStream) {
-      voiceModeStream.getTracks().forEach(track => track.stop());
-      voiceModeStream = null;
-    }
-    if (window.NativeMic && window.NativeMic.exitVoiceRoute) {
-      window.NativeMic.exitVoiceRoute().catch(function () {});
-    }
-    voiceLifecycle.resetBargeFrames();
-    lastVoiceSpeechEndedAt = 0;
-    lastVoiceUtteranceStartedAt = 0;
-    persistVoiceModeWanted(false);
-    releaseVoiceScreenWakeLock();
-    $voiceModeBtn.removeClass('active');
-    $micBtn.prop('disabled', false);
-    syncSendButtonState();
+    voiceMode.stop(transitionId);
   }
   window.stopVoiceMode = stopVoiceMode;
 
   function pauseVoiceModeForPhoneCall(transitionId) {
-    // Dual delivery (listener + evalJs fallback) shares one coordinator
-    // transition ID; the central gate applies each logical pause once and
-    // rejects a reordered stale pause after a newer resume.
-    if (!voiceTransitionGate.claim(transitionId)) return;
-    if (!window.voiceModeActive && !voiceModeWanted()) return;
-    voiceModeSessionGeneration += 1;
-    if (voiceSttAbortController) {
-      try { voiceSttAbortController.abort(); } catch (e) { /* ignore */ }
-      voiceSttAbortController = null;
-    }
-    stopAllTtsPlayback();
-    if (nativeMicBridge) {
-      const bridge = nativeMicBridge;
-      bridge.stop();
-      if (nativeMicBridge === bridge) nativeMicBridge = null;
-    }
-    if (voiceModeVAD) {
-      try { voiceModeVAD.pause(); } catch (e) { /* ignore */ }
-      try { voiceModeVAD.destroy(); } catch (e) { /* ignore */ }
-      voiceModeVAD = null;
-    }
-    if (voiceModeStream) {
-      voiceModeStream.getTracks().forEach(function (track) { track.stop(); });
-      voiceModeStream = null;
-    }
+    voiceMode.pauseForPhoneCall(transitionId);
   }
   window.pauseVoiceModeForPhoneCall = pauseVoiceModeForPhoneCall;
 
   function resumeVoiceModeAfterPhoneCall(transitionId) {
-    // Dual delivery (listener + evalJs fallback) shares one coordinator
-    // transition ID; the central gate applies each logical resume once.
-    if (!voiceTransitionGate.claim(transitionId)) return;
-    if (!voiceModeWanted()) return;
-    startVoiceMode(1);
+    voiceMode.resumeAfterPhoneCall(transitionId);
   }
   window.resumeVoiceModeAfterPhoneCall = resumeVoiceModeAfterPhoneCall;
 
@@ -4844,42 +4336,24 @@ $(document).ready(function() {
     });
   }
 
-  function interruptVoiceReplyForNewTurn(opts) {
-    opts = opts || {};
-    if (!opts.ttsAlreadyStopped) {
-      stopAllTtsPlayback();
-    }
-    if (chatRequests.interruptForVoiceTurn()) {
-      const $lastAI = $('#chat-content .message.ai-message').last();
-      if ($lastAI.length) {
-        const $text = $lastAI.find('.ai-message-text');
-        const raw = ($text.text() || '');
-        if (raw.indexOf('[Stopped]') === -1) {
-          $text.append(' [Stopped]');
-        }
-        $lastAI.find('.regenerate-button').prop('disabled', false);
-        $lastAI.find('.play-button').prop('disabled', false);
-        // Interrupted turn settles here; its source ends with the last
-        // published text while the replacement request binds fresh.
-        finishMessagePlayback($lastAI);
+  function finalizeInterruptedVoiceReply() {
+    const $lastAI = $('#chat-content .message.ai-message').last();
+    if ($lastAI.length) {
+      const $text = $lastAI.find('.ai-message-text');
+      const raw = ($text.text() || '');
+      if (raw.indexOf('[Stopped]') === -1) {
+        $text.append(' [Stopped]');
       }
+      $lastAI.find('.regenerate-button').prop('disabled', false);
+      $lastAI.find('.play-button').prop('disabled', false);
+      // Interrupted turn settles here; its source ends with the last
+      // published text while the replacement request binds fresh.
+      finishMessagePlayback($lastAI);
     }
-    if (voiceAmendTimer) {
-      clearTimeout(voiceAmendTimer);
-      voiceAmendTimer = null;
-      pendingVoiceAmend = '';
-    }
-    syncSendButtonState();
   }
 
   function handleBargeIn() {
-    activitySync.stop().catch(function () {});
-    stopAllTtsPlayback({ preserveListen: true });
-    const endedAt = lastVoiceSpeechEndedAt || 0;
-    const startedAt = lastVoiceUtteranceStartedAt || Date.now();
-    if (endedAt && (startedAt - endedAt) > VOICE_AMEND_WINDOW_MS) {
-      interruptVoiceReplyForNewTurn({ ttsAlreadyStopped: true });
-    }
+    voiceMode.handleBargeIn();
   }
 
   function applyVoiceAmendToUserMessage($el, extraText) {
@@ -4898,221 +4372,15 @@ $(document).ready(function() {
         thumbnail: $el.attr('data-thumb') === '1'
       }));
     }
-    scrollToBottom();
     return finalText;
   }
 
-  let pendingVoiceAmend = '';
-  let voiceAmendTimer = null;
-  let pendingVoiceBinding = null;
-
-  function queueVoiceContinuation(text, binding) {
-    if (!isLiveVoiceBinding(binding)) return;
-    pendingVoiceBinding = binding;
-    pendingVoiceAmend = joinVoiceUtterances(pendingVoiceAmend, text);
-    stopVoicePlaybackOnly();
-    abortChatRequestQuietly();
-    if (voiceAmendTimer) clearTimeout(voiceAmendTimer);
-    voiceAmendTimer = setTimeout(flushVoiceContinuation, 350);
+  function handleSpeechEnd(vadAudio, binding) {
+    return voiceMode.handleSpeechEnd(vadAudio, binding);
   }
 
-  function flushVoiceContinuation() {
-    voiceAmendTimer = null;
-    const extra = pendingVoiceAmend;
-    pendingVoiceAmend = '';
-    const binding = pendingVoiceBinding;
-    pendingVoiceBinding = null;
-    if (!isLiveVoiceBinding(binding)) return;
-    if (!extra) return;
-    const $lastUser = $('#chat-content .message.user-message').last();
-    if (!$lastUser.length) {
-      $('#user-input').val(extra);
-      sendMessage();
-      return;
-    }
-    const finalText = applyVoiceAmendToUserMessage($lastUser, extra);
-    const pairIndex = liveUserPairIndex($lastUser);
-    $('#user-input').val('');
-
-    function tryRegen(attempt) {
-      if (!isLiveVoiceBinding(binding) || (!window.voiceModeActive && !voiceModeWanted())) return;
-      let $ai = $lastUser.next('.message.ai-message');
-      if ($ai.length && pairIndex >= 0) {
-        window.performRegeneration($ai[0], finalText, pairIndex);
-        return;
-      }
-      if (attempt < 8 && pairIndex >= 0) {
-        setTimeout(function () { tryRegen(attempt + 1); }, 200);
-        return;
-      }
-      if (pairIndex >= 0 && !$ai.length) {
-        appendMessage(null, 'ai-message');
-        $ai = $lastUser.next('.message.ai-message');
-        if ($ai.length) {
-          window.performRegeneration($ai[0], finalText, pairIndex);
-          return;
-        }
-      }
-      sendMessage({ reuseLastUser: true, message: finalText });
-    }
-    tryRegen(0);
-  }
-
-  function submitVoiceUtterance(text, timing, binding) {
-    if (!isLiveVoiceBinding(binding)) return;
-    text = (text || '').trim();
-    if (!text) return;
-    timing = timing || {};
-    const $lastUser = $('#chat-content .message.user-message').last();
-    const generating = chatRequests.isGenerating() || $('#send-button').hasClass('is-generating');
-    const ttsActive = voiceLifecycle.hasActiveVoiceSession();
-    if (shouldAmendLastVoiceTurn({
-      lastUserExists: $lastUser.length > 0,
-      generating: generating,
-      ttsActive: ttsActive,
-      lastSpeechEndedAt: timing.lastSpeechEndedAt,
-      utteranceStartedAt: timing.utteranceStartedAt
-    })) {
-      queueVoiceContinuation(text, binding);
-      return;
-    }
-    if (generating || ttsActive) {
-      interruptVoiceReplyForNewTurn();
-    }
-    $('#user-input').val(text);
-    sendMessage();
-    scrollToBottom();
-  }
-
-  async function handleSpeechEnd(vadAudio, binding) {
-    binding = binding || (nativeMicBridge && nativeMicBridge.completedBinding);
-    console.log('[VAD] handleSpeechEnd called, vadSttInProgress=', vadSttInProgress);
-    if (vadSttInProgress) {
-      // A stuck flag deadlocks voice with the button green; make it visible.
-      reportVoiceThrottled('stt-overlap', 30000, 'VOICE',
-        'handleSpeechEnd skipped: STT already in flight');
-      return;
-    }
-    if (!window.voiceModeActive) {
-      reportVoiceThrottled('stt-inactive', 30000, 'VOICE',
-        'handleSpeechEnd skipped: voice mode inactive');
-      return;
-    }
-    if (!isLiveVoiceBinding(binding)) return;
-    const sessionGeneration = voiceModeSessionGeneration;
-    const sttSignal = voiceSttAbortController ? voiceSttAbortController.signal : undefined;
-    vadSttInProgress = true;
-    const prevSpeechEndedAt = lastVoiceSpeechEndedAt;
-    const utteranceStartedAt = (nativeMicBridge && nativeMicBridge.utteranceStartedAt)
-      || lastVoiceUtteranceStartedAt
-      || Date.now();
-    lastVoiceSpeechEndedAt = Date.now();
-    // Desktop only: pause VAD during STT; reinitializeVAD() resumes before TTS.
-    // Native bridge must NEVER pause — Silero cannot restart in Android WebView, and
-    // barge-in during TTS requires continuous VAD.
-    if (voiceModeVAD) voiceModeVAD.pause();
-
-    try {
-      let audioPayload;
-      if (nativeMicBridge && nativeMicBridge.hasSpeechCapture()) {
-        const pcm16 = nativeMicBridge.takeSpeechPcm16 ? nativeMicBridge.takeSpeechPcm16() : null;
-        if (!pcm16 || pcm16.length * 2 < NativeAudio.SPEECH_MIN_PCM_BYTES) {
-          nativeLog('VAD', 'STT skipped: utterance too short bytes=' + (pcm16 ? pcm16.length * 2 : 0));
-          reportVoice('VOICE', 'STT skipped: utterance too short bytes='
-            + (pcm16 ? pcm16.length * 2 : 0));
-          return;
-        }
-        audioPayload = await NativeAudio.encodeAudioForStt(pcm16, NativeAudio.NATIVE_MIC_SAMPLE_RATE);
-        nativeLog('VAD', 'STT native encoded format=' + audioPayload.filename + ' bytes=' + audioPayload.blob.size);
-        reportVoice('VOICE', 'STT upload start format=' + audioPayload.filename
-          + ' bytes=' + audioPayload.blob.size);
-      } else if (vadAudio && vadAudio.length) {
-        audioPayload = await NativeAudio.encodeAudioForStt(vadAudio, NativeAudio.NATIVE_MIC_SAMPLE_RATE);
-        nativeLog('VAD', 'STT desktop encoded format=' + audioPayload.filename + ' bytes=' + audioPayload.blob.size);
-        reportVoice('VOICE', 'STT upload start format=' + audioPayload.filename
-          + ' bytes=' + audioPayload.blob.size);
-      } else {
-        reportVoice('VOICE-ERROR', 'STT skipped: no speech captured');
-        return;
-      }
-      if (!isLiveVoiceBinding(binding)) return;
-      const sttOut = await postVoiceSttXhr('/stt', function () {
-        if (!isLiveVoiceBinding(binding)) throw new Error('Conversation changed');
-        const retryForm = new FormData();
-        appendVoiceSetId(retryForm, binding);
-        retryForm.append('audio', audioPayload.blob, audioPayload.filename);
-        return {
-          method: 'POST',
-          headers: withCsrf({}),
-          body: retryForm,
-          bodyBytes: audioPayload.blob.size,
-          signal: sttSignal
-        };
-      });
-      const sttNet = sttOut.net || { bytes: audioPayload.blob.size, upMs: 0 };
-      reportVoice('VOICE', 'STT net: bytes=' + sttNet.bytes
-        + ' upMs=' + sttNet.upMs
-        + ' upKbps=' + (sttNet.upMs > 0 ? ((sttNet.bytes * 8) / sttNet.upMs).toFixed(1) : 'n/a'));
-      if (!window.voiceModeActive || sessionGeneration !== voiceModeSessionGeneration || !isLiveVoiceBinding(binding)) {
-        reportVoice('VOICE', 'STT response discarded: session ended mid-upload');
-        return;
-      }
-      const data = JSON.parse(sttOut.responseText);
-      const text = (data.text || '').trim();
-
-      if (text && window.voiceModeActive
-          && sessionGeneration === voiceModeSessionGeneration && isLiveVoiceBinding(binding)) {
-        reportVoice('VOICE', 'STT ok textLen=' + text.length);
-        submitVoiceUtterance(text, {
-          lastSpeechEndedAt: prevSpeechEndedAt,
-          utteranceStartedAt: utteranceStartedAt
-        }, binding);
-      } else if (!text) {
-        reportVoice('VOICE', 'STT empty result (heard nothing / unintelligible)');
-      }
-    } catch (err) {
-      const sttErr = (err && err.message ? err.message : String(err));
-      nativeLog('VAD', 'STT failed');
-      reportVoice('VOICE-ERROR', 'STT failed');
-      // A user-initiated stop aborts the upload; that is not a failure.
-      // Anything else (truncated upload, timeout, 4xx/5xx) must be visible:
-      // a silent green button is the failure mode being eliminated.
-      if (!(sttSignal && sttSignal.aborted) && isLiveVoiceBinding(binding)) {
-        appendMessage('Voice input failed (' + sttErr + '). Try again.', 'error-message');
-      }
-    } finally {
-      if (sessionGeneration === voiceModeSessionGeneration) {
-        vadSttInProgress = false;
-      }
-      if (window.voiceModeActive && sessionGeneration === voiceModeSessionGeneration) {
-        await reinitializeVAD();
-      }
-      if (window.voiceModeActive
-          && sessionGeneration === voiceModeSessionGeneration
-          && nativeMicBridge && nativeMicBridge.hasCompletedSpeechCapture()) {
-        setTimeout(function () { handleSpeechEnd(); }, 0);
-      }
-    }
-  }
-
-  // Pause/resume VAD when page is hidden
   document.addEventListener('visibilitychange', function () {
-    if (window.voiceModeActive && !document.hidden) {
-      acquireVoiceScreenWakeLock();
-    }
-    // With native mic bridge, we don't pause - native mic continues
-    if (nativeMicBridge) return;
-    if (!voiceModeVAD) return;
-    if (document.hidden) {
-      voiceModeVAD.pause();
-    } else if (window.voiceModeActive) {
-      try {
-        voiceModeVAD.start();
-      } catch (e) {
-        console.error('VAD resume failed after visibility change:', e);
-        stopVoiceMode();
-      }
-    }
+    voiceMode.onVisibilityChange(document.hidden);
   });
 
   // Initialize prompt/memory for guests

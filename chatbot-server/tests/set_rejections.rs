@@ -11,22 +11,9 @@ use axum::{
 };
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_server::{build_router, resolve_static_root};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
-use std::{
-    fs,
-    sync::{Mutex, OnceLock},
-};
+use std::fs;
 use tower::ServiceExt;
-
-static CSRF_META_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).unwrap());
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 async fn setup() -> (axum::Router, String, String, String, common::TestWorkspace) {
     std::env::set_var("SECRET_KEY", "set_rejections_secret");
@@ -106,10 +93,7 @@ async fn setup() -> (axum::Router, String, String, String, common::TestWorkspace
         cookie = common::extract_cookie(value);
     }
     let body = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&body).unwrap())
-        .unwrap()[1]
-        .to_owned();
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body).unwrap()).unwrap();
     (
         app,
         cookie,
@@ -149,7 +133,7 @@ async fn post(
 
 #[tokio::test]
 async fn create_rejects_invalid_and_existing_names() {
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     let (app, cookie, csrf, key, _workspace) = setup().await;
     for name in ["bad/name", "default"] {
         let (status, body) = post(
@@ -171,7 +155,7 @@ async fn create_rejects_invalid_and_existing_names() {
 
 #[tokio::test]
 async fn delete_rejects_unknown_default_and_invalid_names() {
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     let (app, cookie, csrf, key, _workspace) = setup().await;
     for name in ["missing", "default", "bad/name"] {
         let (status, body) = post(
@@ -197,7 +181,7 @@ async fn delete_rejects_unknown_default_and_invalid_names() {
 
 #[tokio::test]
 async fn rename_rejects_invalid_existing_and_unknown_names() {
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     let (app, cookie, csrf, key, _workspace) = setup().await;
     for (old, new) in [
         ("default", "bad/name"),

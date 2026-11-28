@@ -7,4 +7,5 @@ edition = "2021"
 chatbot-core = { path = "../chatbot-core" }
 regex = "1.11.2"
 tempfile = "3.22.0"
+tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["fmt", "env-filter", "std"] }

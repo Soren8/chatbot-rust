@@ -1,53 +1,29 @@
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
-use bcrypt::{hash, DEFAULT_COST};
 use chatbot_core::{
     session,
-    user_store::{CreateOutcome, UserStore},
+    user_store::UserStore,
 };
 use chatbot_server::{build_router, resolve_static_root};
 use tower::ServiceExt;
 
 mod common;
 
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 fn build_app() -> axum::Router {
     let static_root = resolve_static_root();
     build_router(static_root)
 }
 
-fn setup_workspace() -> common::TestWorkspace {
-    env::set_var("SECRET_KEY", "integration_test_secret");
-    common::TestWorkspace::with_openai_provider()
-}
-
-fn seed_user(username: &str, password: &str) {
-    let mut store = UserStore::new().expect("initialise user store");
-    let hashed = hash(password, DEFAULT_COST).expect("hash password");
-    match store.create_user(username, &hashed) {
-        Ok(CreateOutcome::Created) | Ok(CreateOutcome::AlreadyExists) => {}
-        Err(err) => panic!("failed to create test user: {err}"),
-    }
-}
-
 #[tokio::test]
 async fn get_salt_returns_salt_for_user() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "saltuser";
-    seed_user(username, "password123");
+    common::seed_user(username, "password123");
 
     let app = build_app();
 
@@ -73,8 +49,8 @@ async fn get_salt_returns_salt_for_user() {
 #[tokio::test]
 async fn get_salt_returns_fake_salt_for_non_existent_user() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "nonexistent";
 
     let app = build_app();
@@ -101,12 +77,12 @@ async fn get_salt_returns_fake_salt_for_non_existent_user() {
 #[tokio::test]
 async fn login_with_storage_key_uses_provided_key() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
-    let _workspace = setup_workspace();
+    let _guard = chatbot_test_support::test_lock();
+    let _workspace = common::setup_workspace();
     let username = "keyuser";
     let password = "password123";
     let fake_storage_key = "fake_derived_key_base64_string";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let app = build_app();
 

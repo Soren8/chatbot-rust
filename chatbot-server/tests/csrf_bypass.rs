@@ -9,16 +9,10 @@ use std::env;
 
 mod common;
 
-use std::sync::{Mutex, OnceLock};
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 #[tokio::test]
 async fn chat_endpoint_bypasses_csrf_when_disabled() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     
     // Config with csrf: false
@@ -81,7 +75,7 @@ llms:
 
 #[tokio::test]
 async fn chat_endpoint_enforces_csrf_when_enabled() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     
     // Config with csrf: true (default)
@@ -127,7 +121,7 @@ llms:
 
 #[tokio::test]
 async fn session_cookie_is_secure_when_csrf_enabled() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     
     // Config with csrf: true (default)
@@ -171,7 +165,7 @@ llms:
 
 #[tokio::test]
 async fn login_endpoint_bypasses_csrf_when_disabled() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     
     // Config with csrf: false
@@ -212,7 +206,7 @@ llms:
 
 #[tokio::test]
 async fn full_login_flow_with_csrf_disabled() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     
     let config = r#"

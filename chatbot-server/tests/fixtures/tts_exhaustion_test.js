@@ -39,7 +39,8 @@ async function flush() {
   for (let i = 0; i < 80; i++) await Promise.resolve();
 }
 
-function desktopStreamingSession() {
+function desktopStreamingSession(failingAttempts) {
+  let attempts = 0;
   const state = {
     raw: 'First sentence here. Second sentence here.',
     played: [], completed: 0, chatErrors: [], reports: [], consoleErrors: [],
@@ -69,7 +70,7 @@ function desktopStreamingSession() {
     split: voiceText.splitSentences,
     terminator: voiceText.sentenceEndsWithTerminator,
     preload: () => {},
-    playOne: (sessionId, text) => { state.played.push(String(text)); return Promise.resolve(false); },
+    playOne: (sessionId, text) => { state.played.push(String(text)); return Promise.resolve(++attempts > failingAttempts); },
     reportVoice: (k, m) => { state.reports.push(k + ':' + m); },
     appendMessage: (t) => { state.chatErrors.push(String(t)); },
     logError: (...a) => { state.consoleErrors.push(a.join(' ')); },
@@ -348,10 +349,23 @@ function nativeReplacementHarness() {
   };
 }
 
-(async () => {
+const scenarios = {
+  // Desktop streaming: one transient failure retries the same sentence and
+  // the session carries on without any error.
+  async 'desktop-transient'() {
+    const s = desktopStreamingSession(1);
+    await s.settle();
+    assert.deepEqual(s.state.played, [
+      'First sentence here.', 'First sentence here.', 'Second sentence here.',
+    ], 'desktop must retry a transient failure and continue: ' + JSON.stringify(s.state.played));
+    assert.equal(s.state.completed, 1, 'desktop completes after recovering');
+    assert.deepEqual(s.state.chatErrors, [], 'a recovered failure shows no error');
+    assert.deepEqual(s.state.reports, [], 'a recovered failure reports nothing');
+  },
+
   // Desktop streaming: first sentence fails throughout; second must never play.
-  {
-    const s = desktopStreamingSession();
+  async desktop() {
+    const s = desktopStreamingSession(Infinity);
     await s.settle();
     assert.deepEqual(s.state.played, [
       'First sentence here.', 'First sentence here.',
@@ -360,10 +374,10 @@ function nativeReplacementHarness() {
     assert.equal(s.state.completed, 1, 'desktop must end the session');
     assert.deepEqual(s.state.chatErrors, ['Voice output failed. Try again.'], 'desktop must show the failure');
     assert(s.state.reports.includes('VOICE-ERROR:TTS sentence failed (desktop)'), 'desktop must report the failure');
-  }
+  },
 
   // Fixed list: same fail-stop contract on the click path.
-  {
+  async 'fixed-list'() {
     const s = fixedListSession();
     await s.settle();
     assert.deepEqual(s.state.played, [
@@ -372,10 +386,10 @@ function nativeReplacementHarness() {
     assert.equal(s.state.completed, 1, 'fixed list must end the session');
     assert.deepEqual(s.state.chatErrors, ['Voice output failed. Try again.'], 'fixed list must show the failure');
     assert(s.state.reports.includes('VOICE-ERROR:TTS sentence failed (fixed list)'), 'fixed list must report the failure');
-  }
+  },
 
   // Native: token requests fail throughout; nothing may enqueue or finish cleanly.
-  {
+  async native() {
     const s = nativeFailingSession();
     await s.settle();
     assert.deepEqual(s.enqueued, [], 'native must not enqueue after exhaustion: ' + JSON.stringify(s.enqueued));
@@ -385,12 +399,12 @@ function nativeReplacementHarness() {
     assert(s.state.reports.includes('VOICE-ERROR:TTS sentence failed (native)'), 'native must report the failure');
     assert(s.posts.length >= 4 && s.posts.length <= 8, 'native must bound retries, got ' + s.posts.length);
     assert(s.posts.every(p => p.text === 'One here now.' || p.text === 'Two here now.'), 'native must not advance beyond the window');
-  }
+  },
 
   // Replacement race: an old session's FINAL enqueue attempt is still in
   // flight when a new session begins playing; its rejection must not stop
   // the new playback or finish any generation.
-  {
+  async 'native-stale-failure'() {
     const t = nativeReplacementHarness();
     const btnA = {}, btnB = {};
     // First play already started in harness constructor; drive it.
@@ -425,7 +439,13 @@ function nativeReplacementHarness() {
     });
     await flush();
     assert.equal(t.state.ended, 1, 'new session marks end of queue');
-  }
+  },
+};
 
-  console.error('tts exhaustion: all queues end the session with a visible error, never advance');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+const scenario = process.argv[7];
+const run = scenarios[scenario];
+assert(run, 'usage: ... <' + Object.keys(scenarios).join('|') + '>');
+run().then(
+  () => { console.log('tts exhaustion: ' + scenario + ' ok'); },
+  (error) => { console.error(error); process.exitCode = 1; }
+);

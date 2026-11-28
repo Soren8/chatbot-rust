@@ -7,44 +7,21 @@
 
 use std::{
     env, fs,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
-use bcrypt::{hash, DEFAULT_COST};
-use chatbot_core::user_store::{CreateOutcome, UserStore};
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
 
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
 const MISSING_BODY: &str = "Encryption key required. Please unlock.";
 const WRONG_BODY: &str = "Invalid encryption key.";
 const WRONG_KEY: &str = "definitely-not-the-right-key";
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn seed_user(username: &str, password: &str) {
-    let mut store = UserStore::new().expect("initialise user store");
-    let hashed = hash(password, DEFAULT_COST).expect("hash password");
-    match store.create_user(username, &hashed) {
-        Ok(CreateOutcome::Created) | Ok(CreateOutcome::AlreadyExists) => {}
-        Err(err) => panic!("failed to create test user: {err}"),
-    }
-}
 
 /// Log in and return the session-only cookie plus a page CSRF token.
 ///
@@ -124,9 +101,7 @@ async fn login_session(app: &axum::Router, username: &str, password: &str) -> (S
         .await
         .expect("home body");
     let home_html = std::str::from_utf8(&home_body).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     (session_cookie, csrf_token)
@@ -178,14 +153,14 @@ fn assert_json_error(
 #[tokio::test]
 async fn direct_endpoints_missing_key_return_unlock_401() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_boundary_missing";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -298,14 +273,14 @@ async fn direct_endpoints_missing_key_return_unlock_401() {
 #[tokio::test]
 async fn direct_endpoints_wrong_key_return_invalid_401() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_boundary_wrong";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -422,14 +397,14 @@ async fn direct_endpoints_wrong_key_return_invalid_401() {
 #[tokio::test]
 async fn chat_missing_and_wrong_key_return_raw_401_not_saved_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_boundary_chat";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -491,14 +466,14 @@ async fn chat_missing_and_wrong_key_return_raw_401_not_saved_turn() {
 #[tokio::test]
 async fn regenerate_missing_and_wrong_key_return_raw_401_not_saved_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_boundary_regen";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -568,14 +543,14 @@ async fn regenerate_missing_and_wrong_key_return_raw_401_not_saved_turn() {
 #[tokio::test]
 async fn missing_verifier_stays_missing_with_correct_key() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_boundary_no_enroll";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -622,7 +597,7 @@ async fn missing_verifier_stays_missing_with_correct_key() {
 #[tokio::test]
 async fn store_unavailable_maps_to_500_json_and_records_error() {
     // Store failures count as server errors; rejected credentials do not.
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _ = chatbot_server::test_instrumentation::take_error_count();
 
     let (status, axum::Json(body)) =
@@ -644,7 +619,7 @@ async fn store_unavailable_maps_to_500_json_and_records_error() {
 
 #[tokio::test]
 async fn missing_and_invalid_map_to_401_without_recording_error() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _ = chatbot_server::test_instrumentation::take_error_count();
 
     let (status, axum::Json(body)) =

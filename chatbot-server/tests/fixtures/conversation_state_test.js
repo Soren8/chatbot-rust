@@ -189,6 +189,17 @@ function freshIdentity(version, setId) {
   assert.equal(created, 0, 'idle interrupt must not create a controller');
 }
 
+// Generating reflects request activity, not whether a controller object exists.
+{
+  const t = C.createChatRequestTracker(() => null);
+  const s = t.begin();
+  assert.equal(t.isGenerating(), true, 'an active request without a controller still generates');
+  assert.equal(t.signal(), null);
+  t.finish(s);
+  assert.equal(t.isGenerating(), false);
+  assert.equal(C.createHistoryWindow().getPageSize(), 40, 'history pages default to 40 turns');
+}
+
 // Abort-throw parity: begin/quiet swallow like the original try/catch;
 // user stop and voice interrupt let it throw with nothing yet cleared.
 {

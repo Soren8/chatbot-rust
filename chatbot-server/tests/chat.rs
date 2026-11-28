@@ -2,7 +2,6 @@ use std::{
     env,
     fs::File,
     io::Write,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -15,21 +14,10 @@ use chatbot_core::{
     user_store::UserStore,
 };
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn update_session_cookie<B>(cookie_slot: &mut Option<String>, response: &Response<B>) {
     if let Some(raw) = response
@@ -43,7 +31,7 @@ fn update_session_cookie<B>(cookie_slot: &mut Option<String>, response: &Respons
 
 #[tokio::test]
 async fn chat_endpoint_returns_stubbed_stream() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     // Initialize a tracing subscriber that captures logs into an in-memory
     // buffer so we can assert no internal server errors are logged during
     // the test. We avoid calling `common::init_tracing()` here because it
@@ -111,9 +99,7 @@ async fn chat_endpoint_returns_stubbed_stream() {
         .await
         .expect("read home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token in page");
 
     let payload = json!({
@@ -233,7 +219,7 @@ async fn chat_endpoint_returns_stubbed_stream() {
 #[tokio::test]
 async fn chat_stream_persists_history_for_logged_in_user() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -336,9 +322,7 @@ async fn chat_stream_persists_history_for_logged_in_user() {
         .await
         .expect("read home body");
     let home_text = std::str::from_utf8(&home_body).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_text)
         .expect("csrf token in page");
 
     env::set_var(

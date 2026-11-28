@@ -9,7 +9,7 @@ use std::env;
 mod common;
 
 #[tokio::test]
-async fn test_csp_headers() {
+async fn home_csp_is_first_party_and_requires_trusted_types() {
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     

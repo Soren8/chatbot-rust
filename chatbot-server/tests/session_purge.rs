@@ -1,16 +1,11 @@
 use chatbot_core::session::{self, SessionPurgeStats};
-use std::{env, sync::Mutex, sync::OnceLock};
+use std::env;
 
 mod common;
 
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 #[tokio::test]
 async fn purge_expired_sessions_keeps_active_chat_sessions() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
 
     let config = r#"

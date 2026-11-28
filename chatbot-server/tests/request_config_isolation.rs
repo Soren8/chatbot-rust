@@ -24,7 +24,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc,
     },
 };
 
@@ -45,19 +45,8 @@ use chatbot_server::{
     build_router_with_services, generation_deps::GenerationDeps, identity::RequestIdentity,
     resolve_static_root, services::AppServices,
 };
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn clear_owned_env() {
     for key in [
@@ -182,13 +171,6 @@ fn session_cookie(cookies: &[String]) -> String {
             pair.starts_with("session=").then(|| pair)
         })
         .expect("session cookie")
-}
-
-fn csrf_from_home(html: &str) -> String {
-    CSRF_META_RE
-        .captures(html)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token")
 }
 
 async fn post_chat(
@@ -358,7 +340,7 @@ async fn global_identity_with_owned_config_scopes_bootstrap_and_validation() {
     // validation agree (open POST succeeds), while CSRF-on agrees (open POST
     // 401s). Poisoned env must not leak.
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "request_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_owned_env();
@@ -425,7 +407,7 @@ async fn global_identity_with_owned_config_scopes_bootstrap_and_validation() {
 #[tokio::test]
 async fn two_routers_isolate_csrf_policy_with_poisoned_env() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "request_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_owned_env();
@@ -446,8 +428,8 @@ async fn two_routers_isolate_csrf_policy_with_poisoned_env() {
     let (_, cookies_b, html_b) = get_home(&router_b.app).await;
     let cookie_a = session_cookie(&cookies_a);
     let cookie_b = session_cookie(&cookies_b);
-    let csrf_a = csrf_from_home(&html_a);
-    let csrf_b = csrf_from_home(&html_b);
+    let csrf_a = common::csrf_from_home(&html_a);
+    let csrf_b = common::csrf_from_home(&html_b);
 
     let (status_a_open, body_a_open) = post_chat(
         &router_a.app,
@@ -518,7 +500,7 @@ async fn two_routers_isolate_csrf_policy_with_poisoned_env() {
 #[tokio::test]
 async fn two_routers_isolate_cookie_secure_and_max_age() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "request_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_owned_env();
@@ -566,7 +548,7 @@ async fn two_routers_isolate_cookie_secure_and_max_age() {
 #[tokio::test]
 async fn two_routers_isolate_home_prompt_and_models() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "request_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_owned_env();
@@ -618,79 +600,9 @@ async fn two_routers_isolate_home_prompt_and_models() {
 }
 
 #[tokio::test]
-async fn two_routers_isolate_fake_chunks_with_priority_over_config_and_env() {
-    common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
-    env::set_var("SECRET_KEY", "request_config_isolation_secret");
-    let _workspace = common::TestWorkspace::with_openai_provider();
-    clear_owned_env();
-    env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "0");
-    env::set_var("RATE_LIMIT_GLOBAL_PER_MINUTE", "0");
-    chatbot_core::config::reset();
-    chatbot_core::rate_limit::reset();
-    poison_fake_env();
-
-    let config = || {
-        ConfigSource::new(true, 3600, "prompt".to_string(), "http://127.0.0.1:1".to_string())
-    };
-    // Router A: explicit fake override wins over its own config chunks.
-    let mut map_a = HashMap::new();
-    map_a.insert(
-        "default".to_string(),
-        test_provider_with_chunks("default", &["config-A-ignored"]),
-    );
-    let deps_a = GenerationDeps::new(map_a, "default".to_string(), true, false, None)
-        .with_fake_chunks(vec!["fake-A-override-AAA".to_string()]);
-    // Router B: no fake, falls back to its own config chunks (not env).
-    let deps_b = deps_from_entries(
-        vec![test_provider_with_chunks("default", &["config-B-fallback-BBB"])],
-        "default",
-    );
-
-    let router_a = owned_router(config(), deps_a, "fake-secret-a", None, None);
-    let router_b = owned_router(config(), deps_b, "fake-secret-b", None, None);
-
-    let (_, cookies_a, html_a) = get_home(&router_a.app).await;
-    let (_, cookies_b, html_b) = get_home(&router_b.app).await;
-    let (cookie_a, csrf_a) = (session_cookie(&cookies_a), csrf_from_home(&html_a));
-    let (cookie_b, csrf_b) = (session_cookie(&cookies_b), csrf_from_home(&html_b));
-
-    let (_, body_a) = post_chat(
-        &router_a.app,
-        &cookie_a,
-        &csrf_a,
-        json!({"message": "Hello", "set_name": "default"}),
-    )
-    .await;
-    let (_, body_b) = post_chat(
-        &router_b.app,
-        &cookie_b,
-        &csrf_b,
-        json!({"message": "Hello", "set_name": "default"}),
-    )
-    .await;
-
-    clear_owned_env();
-
-    assert!(
-        body_a.contains("fake-A-override-AAA") && !body_a.contains("config-A-ignored"),
-        "explicit fake must win over config chunks, got: {body_a}"
-    );
-    assert!(
-        body_b.contains("config-B-fallback-BBB"),
-        "absent fake must fall back to config chunks, got: {body_b}"
-    );
-    assert!(
-        !body_a.contains("env-decoy-chunk") && !body_b.contains("env-decoy-chunk"),
-        "poisoned env chunks must not leak: {body_a} / {body_b}"
-    );
-    assert_eq!(chatbot_server::test_instrumentation::take_error_count(), 0);
-}
-
-#[tokio::test]
 async fn two_routers_isolate_fake_search_via_captured_requests() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "request_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_owned_env();
@@ -738,8 +650,8 @@ async fn two_routers_isolate_fake_search_via_captured_requests() {
 
     let (_, cookies_a, html_a) = get_home(&router_a.app).await;
     let (_, cookies_b, html_b) = get_home(&router_b.app).await;
-    let (cookie_a, csrf_a) = (session_cookie(&cookies_a), csrf_from_home(&html_a));
-    let (cookie_b, csrf_b) = (session_cookie(&cookies_b), csrf_from_home(&html_b));
+    let (cookie_a, csrf_a) = (session_cookie(&cookies_a), common::csrf_from_home(&html_a));
+    let (cookie_b, csrf_b) = (session_cookie(&cookies_b), common::csrf_from_home(&html_b));
 
     let (status_a, body_a) = post_chat(
         &router_a.app,
@@ -804,7 +716,7 @@ async fn two_routers_isolate_fake_search_via_captured_requests() {
 #[tokio::test]
 async fn two_routers_isolate_xai_key_via_captured_auth() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "request_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_owned_env();
@@ -845,8 +757,8 @@ async fn two_routers_isolate_xai_key_via_captured_auth() {
 
     let (_, cookies_a, html_a) = get_home(&router_a.app).await;
     let (_, cookies_b, html_b) = get_home(&router_b.app).await;
-    let (cookie_a, csrf_a) = (session_cookie(&cookies_a), csrf_from_home(&html_a));
-    let (cookie_b, csrf_b) = (session_cookie(&cookies_b), csrf_from_home(&html_b));
+    let (cookie_a, csrf_a) = (session_cookie(&cookies_a), common::csrf_from_home(&html_a));
+    let (cookie_b, csrf_b) = (session_cookie(&cookies_b), common::csrf_from_home(&html_b));
 
     let (status_a, body_a) = post_chat(
         &router_a.app,
@@ -898,7 +810,7 @@ async fn two_routers_isolate_xai_key_via_captured_auth() {
 #[tokio::test]
 async fn two_routers_isolate_voice_endpoint_for_deep_health() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "request_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_owned_env();

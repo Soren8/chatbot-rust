@@ -9,7 +9,7 @@
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use axum::{
@@ -30,51 +30,10 @@ use chatbot_server::{
 use chatbot_server::{
     http_error::map_session_operation_err, test_instrumentation::take_error_count,
 };
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-async fn guest_session(app: &axum::Router) -> (String, String) {
-    let home = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-    assert_eq!(home.status(), StatusCode::OK);
-    let cookie = home
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(common::extract_cookie)
-        .expect("session cookie");
-    let body = to_bytes(home.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let html = std::str::from_utf8(&body).expect("home utf8");
-    let csrf = CSRF_META_RE
-        .captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token meta");
-    (cookie, csrf)
-}
 
 async fn read_raw(response: Response) -> (StatusCode, String, String) {
     let status = response.status();
@@ -111,13 +70,6 @@ fn session_pair(response: &axum::http::Response<Body>) -> String {
         .map(common::extract_cookie)
         .find(|pair| pair.starts_with("session="))
         .expect("session cookie present")
-}
-
-fn csrf_from_home(html: &str) -> String {
-    CSRF_META_RE
-        .captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("home csrf token present")
 }
 
 fn seed_global_user(username: &str, password: &str) {
@@ -244,13 +196,13 @@ async fn login_scoped(app: &axum::Router, username: &str, password: &str) -> (St
     let home_body = to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
     (cookie, csrf)
 }
 
 #[test]
 fn missing_and_invalid_map_to_401_without_counter() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _ = take_error_count();
 
     let (status, body) = mapper_body(&SessionOperationError::MissingEncryptionKey);
@@ -277,7 +229,7 @@ fn missing_and_invalid_map_to_401_without_counter() {
 
 #[test]
 fn misuse_maps_to_raw400_with_body_field() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _ = take_error_count();
 
     let (status, body) = mapper_body(&SessionOperationError::AuthenticatedBootstrapMisuse);
@@ -292,7 +244,7 @@ fn misuse_maps_to_raw400_with_body_field() {
 
 #[test]
 fn store_and_history_map_to_500_with_single_counter() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     let _ = take_error_count();
 
     let (status, body) = mapper_body(&SessionOperationError::UserStoreUnavailable);
@@ -348,11 +300,11 @@ fn session_messages_match_original_strings() {
 #[tokio::test]
 async fn guest_custom_set_returns_raw401_not_saved_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let response = app
         .clone()
@@ -392,11 +344,11 @@ async fn guest_custom_set_returns_raw401_not_saved_turn() {
 #[tokio::test]
 async fn guest_custom_set_regenerate_returns_raw401() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let response = app
         .clone()
@@ -433,7 +385,7 @@ async fn guest_custom_set_regenerate_returns_raw401() {
 #[tokio::test]
 async fn scoped_unusable_account_root_chat_returns_500_and_counts_once() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();

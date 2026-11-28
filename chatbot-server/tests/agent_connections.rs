@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
-    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -44,15 +44,24 @@ fn policy() -> ExternalConnectionsConfig {
     }.validate().unwrap()
 }
 
+const SANDBOX: usize = 0;
+const CHECKS: usize = 1;
+const OTHER_CHECKS: usize = 2;
+
 struct Setup {
     _workspace: common::TestWorkspace,
     app: Router,
     identity: Arc<HttpSessionStore>,
+    ports: [u16; 3],
+    listeners: Mutex<[Option<TcpListener>; 3]>,
 }
 
 impl Setup {
     fn new() -> Self {
         std::env::set_var("SECRET_KEY", "agent-integration-test-secret");
+        let listeners = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let ports = listeners.each_ref().map(|listener| listener.local_addr().unwrap().port());
+        let [sandbox, checks, other_checks] = ports;
         let config = format!(r#"
 llms:
   - provider_name: default
@@ -66,17 +75,17 @@ external_connections:
   allow_public_https: true
   targets:
     - id: sandbox
-      base_url: http://127.0.0.1:14096/agent
+      base_url: http://127.0.0.1:{sandbox}/agent
       allowed_users: [{ALICE}]
       allowed_ips: [127.0.0.1]
       allow_tunneled_http: true
     - id: check-fixture
-      base_url: http://127.0.0.1:14097/agent
+      base_url: http://127.0.0.1:{checks}/agent
       allowed_users: [{CAROL}]
       allowed_ips: [127.0.0.1]
       allow_tunneled_http: true
     - id: other-check-fixture
-      base_url: http://127.0.0.1:14098/agent
+      base_url: http://127.0.0.1:{other_checks}/agent
       allowed_users: [{BOB}]
       allowed_ips: [127.0.0.1]
       allow_tunneled_http: true
@@ -96,8 +105,17 @@ external_connections:
         let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(identity.clone(), true))
             .with_chat_service(chat).with_account_service(accounts).with_connection_service(connections.clone());
         let app = build_router_with_services(resolve_static_root(), services);
-        Self { _workspace: workspace, app, identity }
+        Self { _workspace: workspace, app, identity, ports, listeners: Mutex::new(listeners.map(Some)) }
     }
+
+    fn url(&self, target: usize) -> String { format!("http://127.0.0.1:{}/agent", self.ports[target]) }
+
+    fn listener(&self, target: usize) -> TcpListener {
+        self.listeners.lock().unwrap()[target].take().expect("target listener already taken")
+    }
+
+    /// Leaves the target port with nothing listening.
+    fn close(&self, target: usize) { drop(self.listener(target)); }
 
     fn actor(&self, username: &str, secret: &str) -> Actor {
         let login = self.identity.finalize_login(None, username, true).unwrap();
@@ -139,11 +157,6 @@ fn assert_error(result: &(StatusCode, Value), status: StatusCode, error: &str) {
     assert_eq!(result.1["error"], error);
 }
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn change_policy(setup: &Setup, edit: impl FnOnce(String) -> String) {
     let file = setup._workspace.path().join(".config.yml");
     fs::write(&file, edit(fs::read_to_string(&file).unwrap())).unwrap();
@@ -152,7 +165,7 @@ fn change_policy(setup: &Setup, edit: impl FnOnce(String) -> String) {
 
 #[tokio::test]
 async fn home_connections_capability_matches_account_policy() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let alice = setup.actor(ALICE, KEY_A);
     let unknown = setup.actor("not_allowed", KEY_A);
@@ -172,13 +185,13 @@ async fn home_connections_capability_matches_account_policy() {
 
 #[tokio::test]
 async fn live_target_and_feature_revocation_override_previous_success() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let alice = setup.actor(ALICE, KEY_A);
-    let url = "http://127.0.0.1:14096/agent";
-    let first = setup.create(&alice, url).await;
-    let second = setup.create(&alice, url).await;
-    let listener = TcpListener::bind("127.0.0.1:14096").unwrap();
+    let url = setup.url(SANDBOX);
+    let first = setup.create(&alice, &url).await;
+    let second = setup.create(&alice, &url).await;
+    let listener = setup.listener(SANDBOX);
     let server = fake_health(listener, "/agent/global/health", "b3BlbmNvZGU6ZHVtbXktcGFzc3dvcmQ=", 200,
         br#"{"healthy":true,"version":"old-success"}"#.to_vec(), Duration::ZERO, None);
     assert_eq!(setup.call(Some(&alice), Method::POST, &format!("{}/check", path(&first)), json!({"expected_revision":1})).await.0, StatusCode::OK);
@@ -206,7 +219,7 @@ async fn live_target_and_feature_revocation_override_previous_success() {
 
 #[tokio::test]
 async fn owned_http_crud_isolation_privacy_and_csrf() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let alice = setup.actor(ALICE, KEY_A);
     let bob = setup.actor(BOB, KEY_B);
@@ -248,7 +261,7 @@ async fn owned_http_crud_isolation_privacy_and_csrf() {
 
 #[tokio::test]
 async fn http_revision_rotation_policy_and_input_boundaries() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let alice = setup.actor(ALICE, KEY_A);
     let a = setup.create(&alice, "https://example.com:443/agent").await;
@@ -381,11 +394,11 @@ fn fake_health(listener: TcpListener, expected_path: &'static str, expected_auth
 
 #[tokio::test]
 async fn real_http_check_sends_basic_only_and_never_echoes_password() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let alice = setup.actor(ALICE, KEY_A);
-    let connection = setup.create(&alice, "http://127.0.0.1:14096/agent").await;
-    let listener = TcpListener::bind("127.0.0.1:14096").unwrap();
+    let connection = setup.create(&alice, &setup.url(SANDBOX)).await;
+    let listener = setup.listener(SANDBOX);
     let server = fake_health(listener, "/agent/global/health", "b3BlbmNvZGU6ZHVtbXktcGFzc3dvcmQ=", 200,
         br#"{"healthy":true,"version":"1.2.3"}"#.to_vec(), Duration::ZERO, None);
     let (status, result) = setup.call(Some(&alice), Method::POST, &format!("{}/check", path(&connection)), json!({"expected_revision":1})).await;
@@ -406,12 +419,12 @@ async fn real_http_check_sends_basic_only_and_never_echoes_password() {
 
 #[tokio::test]
 async fn deletion_while_remote_check_runs_cannot_publish_stale_health() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let alice = setup.actor(ALICE, KEY_A);
-    let connection = setup.create(&alice, "http://127.0.0.1:14096/agent").await;
+    let connection = setup.create(&alice, &setup.url(SANDBOX)).await;
     let (tx, rx) = std::sync::mpsc::channel();
-    let server = fake_health(TcpListener::bind("127.0.0.1:14096").unwrap(), "/agent/global/health",
+    let server = fake_health(setup.listener(SANDBOX), "/agent/global/health",
         "b3BlbmNvZGU6ZHVtbXktcGFzc3dvcmQ=", 200,
         br#"{"healthy":true,"version":"stale"}"#.to_vec(), Duration::from_millis(250), Some(tx));
     let app = setup.app.clone();
@@ -435,12 +448,11 @@ async fn deletion_while_remote_check_runs_cannot_publish_stale_health() {
 
 #[tokio::test]
 async fn offline_check_is_bounded_and_home_still_works() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let alice = setup.actor(ALICE, KEY_A);
-    let connection = setup.create(&alice, "http://127.0.0.1:14096/agent").await;
-    let unused = TcpListener::bind("127.0.0.1:14096").unwrap();
-    drop(unused);
+    let connection = setup.create(&alice, &setup.url(SANDBOX)).await;
+    setup.close(SANDBOX);
     let result = setup.call(Some(&alice), Method::POST, &format!("{}/check", path(&connection)), json!({"expected_revision":1})).await;
     assert_error(&result, StatusCode::BAD_GATEWAY, "agent_unavailable");
     let (status, list) = setup.call(Some(&alice), Method::GET, "/agent_connections", Value::Null).await;
@@ -523,7 +535,7 @@ fn invalid_tls_peer_does_not_downgrade_or_reveal_credentials() {
 #[test]
 fn ambient_proxy_is_ignored_for_pinned_health_connection() {
     use agent_egress::{HealthTransport, Transport};
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     struct Restore(Vec<(&'static str, Option<String>)>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -552,11 +564,11 @@ fn ambient_proxy_is_ignored_for_pinned_health_connection() {
 
 #[tokio::test]
 async fn check_slots_and_six_per_minute_are_per_account() {
-    let _guard = serial();
+    let _guard = chatbot_test_support::test_lock();
     let setup = Setup::new();
     let carol = setup.actor(CAROL, KEY_C);
-    let connection = setup.create(&carol, "http://127.0.0.1:14097/agent").await;
-    let listener = TcpListener::bind("127.0.0.1:14097").unwrap();
+    let connection = setup.create(&carol, &setup.url(CHECKS)).await;
+    let listener = setup.listener(CHECKS);
     let (tx, rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
@@ -605,7 +617,8 @@ async fn check_slots_and_six_per_minute_are_per_account() {
     assert_error(&setup.call(Some(&carol), Method::POST, &check_path, json!({"expected_revision":1})).await,
         StatusCode::TOO_MANY_REQUESTS, "agent_check_rate_limited");
     let bob = setup.actor(BOB, KEY_B);
-    let other = setup.create(&bob, "http://127.0.0.1:14098/agent").await;
+    let other = setup.create(&bob, &setup.url(OTHER_CHECKS)).await;
+    setup.close(OTHER_CHECKS);
     assert_error(&setup.call(Some(&bob), Method::POST, &format!("{}/check", path(&other)), json!({"expected_revision":1})).await,
         StatusCode::BAD_GATEWAY, "agent_unavailable");
 }

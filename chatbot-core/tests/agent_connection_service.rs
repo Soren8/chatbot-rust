@@ -1,11 +1,4 @@
-// Until the conductor installs the lib.rs export, exercise the production module directly.
-mod account_service { pub use chatbot_core::account_service::*; }
-mod enc_key { pub use chatbot_core::enc_key::*; }
-mod names { pub use chatbot_core::names::*; }
-#[path = "../src/agent_connections.rs"]
-mod agent_connections;
-
-use agent_connections::{ConnectionError, ConnectionInput, ConnectionPatch, ConnectionService};
+use chatbot_core::agent_connections::{ConnectionError, ConnectionInput, ConnectionPatch, ConnectionService};
 use chatbot_core::account_service::AccountService;
 use chatbot_core::enc_key::EncryptionKey;
 use redb::{Database, ReadableTable, TableDefinition};

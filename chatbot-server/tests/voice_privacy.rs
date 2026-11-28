@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::{env, fs, net::SocketAddr, sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex, OnceLock}};
+use std::{env, fs, net::SocketAddr, sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex}};
 
 use axum::{body::{to_bytes, Body}, http::{header, Method, Request, StatusCode}, routing::post, Router};
 use bcrypt::{hash, DEFAULT_COST};
@@ -28,15 +28,9 @@ impl<S: tracing::Subscriber> Layer<S> for PauseBeforeTtsInsertion {
     }
 }
 
-fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|err| err.into_inner())
-}
-
 fn home_csrf(html: &[u8]) -> String {
     let html = std::str::from_utf8(html).unwrap();
-    regex::Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#)
-        .unwrap().captures(html).unwrap()[1].to_owned()
+    chatbot_test_support::extract_meta_csrf_token(html).unwrap()
 }
 
 struct Session { cookie: String, csrf: String, key: String }
@@ -205,7 +199,7 @@ async fn setup_with_voice_level(address: SocketAddr, voice_level: &str) -> (Test
 
 #[tokio::test]
 async fn standard_set_can_use_standard_stt_and_tts_with_upstream_synthesis() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, stt_hits, tts_hits, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, second, _, set_id, version) = setup_with_voice_level(addr, "standard").await;
     let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"standard"})).await;
@@ -233,7 +227,7 @@ async fn standard_set_can_use_standard_stt_and_tts_with_upstream_synthesis() {
 
 #[tokio::test]
 async fn standard_set_denies_non_private_stt_and_tts_without_upstream() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, stt_hits, tts_hits, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, second, _, set_id, version) = setup(addr).await;
     let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"standard"})).await;
@@ -257,7 +251,7 @@ async fn standard_set_denies_non_private_stt_and_tts_without_upstream() {
 
 #[tokio::test]
 async fn private_set_denies_standard_stt_and_tts_without_upstream() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, stt_hits, tts_hits, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, _, _, set_id, _) = setup_with_voice_level(addr, "standard").await;
 
@@ -278,7 +272,7 @@ async fn private_set_denies_standard_stt_and_tts_without_upstream() {
 
 #[tokio::test]
 async fn stt_bound_non_private_allows_both_field_orders_but_private_denies_without_upstream() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, stt_hits, _, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, second, _, set_id, version) = setup(addr).await;
     let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"non_private"})).await;
@@ -300,7 +294,7 @@ async fn stt_bound_non_private_allows_both_field_orders_but_private_denies_witho
 
 #[tokio::test]
 async fn stt_legacy_hint_and_guest_set_rejection_never_contact_upstream() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, hits, _, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, _, visitor, set_id, _) = setup(addr).await;
     let (status, denied) = stt(&app, &first, None, false).await;
@@ -315,7 +309,7 @@ async fn stt_legacy_hint_and_guest_set_rejection_never_contact_upstream() {
 
 #[tokio::test]
 async fn queued_non_private_tts_token_is_invalidated_before_private_switch_can_synthesize() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, _, hits, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, second, _, set_id, version) = setup(addr).await;
     let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"non_private"})).await;
@@ -335,7 +329,7 @@ async fn queued_non_private_tts_token_is_invalidated_before_private_switch_can_s
 
 #[tokio::test]
 async fn private_switch_between_tts_eligibility_and_token_insertion_never_synthesizes() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, _, hits, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, second, _, set_id, version) = setup(addr).await;
     let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"non_private"})).await;
@@ -382,7 +376,7 @@ async fn private_switch_between_tts_eligibility_and_token_insertion_never_synthe
 
 #[tokio::test]
 async fn active_tts_synthesis_blocks_mode_change_until_completion() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, hits, started, release, shutdown, server) = paused_tts_stub().await;
     let (_workspace, app, first, second, _, set_id, version) = setup(addr).await;
     let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"non_private"})).await;
@@ -421,7 +415,7 @@ async fn active_tts_synthesis_blocks_mode_change_until_completion() {
 
 #[tokio::test]
 async fn tts_backend_config_change_between_post_and_get_fails_closed() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (original, _, original_hits, original_shutdown, original_server) = voice_stub().await;
     let (replacement, _, replacement_hits, replacement_shutdown, replacement_server) = voice_stub().await;
     let (workspace, app, first, second, _, set_id, version) = setup(original).await;
@@ -451,7 +445,7 @@ async fn tts_backend_config_change_between_post_and_get_fails_closed() {
 
 #[tokio::test]
 async fn tts_legacy_hint_and_guest_set_rejection_never_issue_tokens_or_synthesize() {
-    let _guard = test_lock();
+    let _guard = chatbot_test_support::test_lock();
     let (addr, _, hits, shutdown, server) = voice_stub().await;
     let (_workspace, app, first, _, visitor, set_id, _) = setup(addr).await;
     let (status, denied) = json_post(&app, &first, "/tts", json!({"text":"old client"})).await;

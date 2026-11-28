@@ -7,7 +7,7 @@ import static org.junit.Assert.assertTrue;
 import com.chatbot.app.car.CarVoicePolicy;
 import org.junit.Test;
 
-/** Android Auto voice failure modes: pure CarVoicePolicy decisions, and VoiceScreen wiring pinned by source. */
+/** Android Auto voice failure modes: pure CarVoicePolicy capture, turn-queue and drain decisions. */
 public final class CarVoiceFailureModesTest {
     @Test
     public void carVoicePolicyBoundsCaptureTurnsAndDrain() {
@@ -39,24 +39,5 @@ public final class CarVoiceFailureModesTest {
         assertEquals("blocking writes already played beyond the buffer",
                 21845, CarVoicePolicy.drainMs(10L * 1024 * 1024, 1024 * 1024, 24000));
         assertEquals("nothing written drains nothing", 0, CarVoicePolicy.drainMs(0, 1024 * 1024, 24000));
-    }
-
-    @Test
-    public void carVoiceScreenWiresPolicyAndReleasesThreads() {
-        String screen = SourceFiles.read("android/app/src/main/java/com/chatbot/app/car/VoiceScreen.java");
-        assertTrue("capture loop must read a local recorder reference, not the field main nulls",
-                screen.contains("AudioRecord record = audioRecord;") && !screen.contains("audioRecord.read("));
-        assertTrue("capture loop must stop on read errors and back off with bounded logging",
-                screen.contains("CarVoicePolicy.CaptureReads.STOP")
-                        && screen.contains("CarVoicePolicy.CaptureReads.BACK_OFF")
-                        && screen.contains("logIdle()"));
-        assertTrue("utterances during an in-flight turn must go through the single-pending slot",
-                screen.contains("turns.offer(pcm)") && screen.contains("turns.finish()"));
-        assertTrue("TTS drain must wait only for audio still buffered",
-                screen.contains("CarVoicePolicy.drainMs(") && !screen.contains("Math.min(durationMs, 30000)"));
-        assertTrue("screen destroy must stop capture and shut down both executors",
-                screen.contains("public void onDestroy(")
-                        && screen.contains("executor.shutdown()")
-                        && screen.contains("captureExecutor.shutdown()"));
     }
 }

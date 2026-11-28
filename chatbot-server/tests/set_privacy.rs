@@ -6,19 +6,13 @@ use axum::{
 };
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_server::{build_router, resolve_static_root};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
 
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf meta regex")
-});
-
 #[tokio::test]
-async fn set_names_leak_repro() {
+async fn set_names_stay_encrypted_on_disk_and_chat_by_display_name_works() {
     common::init_tracing();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -124,9 +118,7 @@ async fn set_names_leak_repro() {
         .await
         .expect("read home body");
     let home_html = std::str::from_utf8(&home_body).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     let enc_key = common::derive_encryption_key_header(username, password);

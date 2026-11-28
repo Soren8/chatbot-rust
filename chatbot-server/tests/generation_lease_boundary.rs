@@ -15,7 +15,6 @@ mod common;
 use std::{
     env,
     fs,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -26,19 +25,8 @@ use axum::{
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_server::resolve_static_root;
 use futures_util::StreamExt;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
@@ -151,9 +139,7 @@ async fn login_user(app: &Router, username: &str, password: &str) -> AuthCtx {
     let home_body = axum::body::to_bytes(home.into_body(), 512 * 1024)
         .await
         .unwrap();
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).unwrap())
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).unwrap())
         .expect("csrf meta");
     let enc_key = common::derive_encryption_key_header(username, password);
     AuthCtx {
@@ -255,7 +241,7 @@ async fn assert_lock_released(app: &Router, auth: &AuthCtx) {
 #[tokio::test]
 async fn chat_success_persists_pair_and_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -299,7 +285,7 @@ async fn chat_success_persists_pair_and_releases_lock() {
 #[tokio::test]
 async fn chat_provider_error_persists_nothing_and_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -348,7 +334,7 @@ async fn chat_provider_error_persists_nothing_and_releases_lock() {
 #[tokio::test]
 async fn chat_cancel_before_first_poll_releases_without_persisting() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -393,7 +379,7 @@ async fn chat_cancel_before_first_poll_releases_without_persisting() {
 #[tokio::test]
 async fn chat_cancel_midstream_persists_partial_and_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -442,7 +428,7 @@ async fn chat_cancel_midstream_persists_partial_and_releases_lock() {
 #[tokio::test]
 async fn chat_cancel_after_poll_before_first_chunk_persists_empty_partial() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -508,7 +494,7 @@ async fn chat_cancel_after_poll_before_first_chunk_persists_empty_partial() {
 #[tokio::test]
 async fn chat_unknown_model_saves_error_turn_without_holding_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -583,7 +569,7 @@ async fn chat_unknown_model_saves_error_turn_without_holding_lock() {
 #[tokio::test]
 async fn regenerate_success_persists_replacement_and_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -642,7 +628,7 @@ async fn regenerate_success_persists_replacement_and_releases_lock() {
 #[tokio::test]
 async fn regenerate_cancel_midstream_persists_partial_replacement() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "generation_lease_secret");
     let workspace = common::TestWorkspace::with_openai_provider();

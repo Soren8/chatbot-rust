@@ -1,9 +1,6 @@
 //! Production rate-limiter integration tests.
 
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
+use std::env;
 
 use axum::{
     body::{to_bytes, Body},
@@ -15,11 +12,6 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn enable_tight_per_user_limit() {
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -67,9 +59,7 @@ async fn bootstrap_cookie(app: &axum::Router) -> String {
 
 #[tokio::test]
 async fn per_user_rate_limit_returns_429_with_retry_after() {
-    let _guard = test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     enable_tight_per_user_limit();
     let _restore = DisabledLimitsOnDrop;
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -138,9 +128,7 @@ async fn per_user_rate_limit_returns_429_with_retry_after() {
 
 #[tokio::test]
 async fn health_is_not_rate_limited() {
-    let _guard = test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     enable_tight_per_user_limit();
     let _restore = DisabledLimitsOnDrop;
     let _workspace = common::TestWorkspace::with_openai_provider();

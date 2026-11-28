@@ -12,13 +12,7 @@ use chatbot_server::{
     resolve_static_root,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Mutex, OnceLock};
 use tower::ServiceExt;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn extensions_with_loopback() -> Extensions {
     let mut extensions = Extensions::new();
@@ -211,7 +205,7 @@ async fn session_cookie(app: &axum::Router) -> String {
 
 #[tokio::test]
 async fn route_csrf_difference_chat_requires_token_while_client_logs_accepts_session() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     chatbot_test_support::init_tracing();
     let _workspace = chatbot_test_support::TestWorkspace::with_config(&test_config());
     let app = build_router(resolve_static_root());
@@ -258,7 +252,7 @@ async fn route_csrf_difference_chat_requires_token_while_client_logs_accepts_ses
 
 #[tokio::test]
 async fn client_logs_rejects_presented_invalid_csrf() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     chatbot_test_support::init_tracing();
     let _workspace = chatbot_test_support::TestWorkspace::with_config(&test_config());
     let app = build_router(resolve_static_root());

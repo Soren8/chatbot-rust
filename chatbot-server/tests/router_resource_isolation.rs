@@ -10,7 +10,7 @@ use std::{
     env,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc,
     },
 };
 
@@ -27,23 +27,11 @@ use chatbot_server::{
     resolve_static_root,
     services::AppServices,
 };
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn disable_rate_limits() {
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "0");
@@ -82,13 +70,6 @@ fn session_pair(response: &axum::http::Response<Body>) -> String {
         .expect("session cookie present")
 }
 
-fn csrf_from_home(html: &str) -> String {
-    let re = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).expect("csrf regex");
-    re.captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("home csrf token present")
-}
-
 async fn home_session(app: &Router) -> (String, String) {
     let response = app
         .clone()
@@ -101,7 +82,7 @@ async fn home_session(app: &Router) -> (String, String) {
         .await
         .expect("read home");
     let html = std::str::from_utf8(&body).expect("utf8 home");
-    (cookie, csrf_from_home(html))
+    (cookie, common::csrf_from_home(html))
 }
 
 async fn post_tts(app: &Router, cookie: &str, csrf: &str, text: &str) -> (StatusCode, Option<String>) {
@@ -246,7 +227,7 @@ async fn spawn_voice_stub(
 #[tokio::test]
 async fn owned_routers_do_not_replay_or_cancel_each_others_tts_tokens() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     disable_rate_limits();
 
@@ -360,7 +341,7 @@ stt:
 #[tokio::test]
 async fn owned_routers_keep_per_client_rate_counters_independent() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "2");
@@ -404,7 +385,7 @@ async fn owned_routers_keep_per_client_rate_counters_independent() {
 #[tokio::test]
 async fn owned_routers_keep_global_rate_counters_independent() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "0");
@@ -449,7 +430,7 @@ async fn owned_routers_keep_global_rate_counters_independent() {
 #[tokio::test]
 async fn compat_identity_routers_still_share_global_rate_counters() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "2");

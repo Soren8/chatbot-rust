@@ -1,15 +1,8 @@
-//! MOD-009-B regression: desktop playback cancellation owns settlement/disposal.
-//!
-//! Behavioral coverage through the REAL owned desktop clip pipeline
-//! (`static/tts-playback.js`) composed with the REAL voice lifecycle
-//! (`static/voice-lifecycle.js`), voice-text splitter, conversation tracker
-//! and per-message source over fake audio/fetch/timers: midclip stop settles
-//! the active clip and disposes queue subscriptions/observers/timers with no
-//! later events; replacement playback keeps order with stale sessions silent;
-//! clip and sentence retry/backoff cancellation clears pending work without
-//! error UI. Chat stop/replacement adapters compose the explicit path; order,
-//! retry bounds, shared desktop/native source semantics and the native dual
-//! barge-in invariant are preserved.
+//! Desktop playback cancellation through the real desktop playback controller
+//! (`static/tts-playback.js`) and voice lifecycle over fake audio/fetch/timers:
+//! every stop path settles the active clip and disposes queue timers,
+//! observers and subscriptions with no later work, and a replacement play
+//! keeps its own order while the stopped session stays silent.
 
 use std::path::Path;
 use std::process::Command;
@@ -28,108 +21,63 @@ fn run_scenario(scenario: &str) {
         .expect("test image must provide the JS behavior-test runtime");
     assert!(
         run.status.success(),
-        "JS desktop playback cancellation ({scenario}): {}",
+        "desktop playback cancellation ({scenario}):\n{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
 }
 
 #[test]
-fn desktop_midclip_stop_settles_clip_and_disposes_queue() {
-    run_scenario("midclip");
+fn controller_stop_midclip_settles_clip_and_disposes_queue() {
+    run_scenario("controller-stop-midclip");
 }
 
 #[test]
-fn desktop_replacement_play_keeps_order_with_stale_silent() {
+fn controller_stop_all_midclip_settles_clip_and_disposes_queue() {
+    run_scenario("controller-stop-all-midclip");
+}
+
+#[test]
+fn direct_lifecycle_stop_midclip_settles_registered_clip() {
+    run_scenario("lifecycle-stop-midclip");
+}
+
+#[test]
+fn stop_during_clip_retry_backoff_clears_without_later_work() {
+    run_scenario("clip-retry");
+}
+
+#[test]
+fn stop_during_sentence_retry_backoff_clears_without_later_work() {
+    run_scenario("sentence-retry");
+}
+
+#[test]
+fn direct_lifecycle_stop_clears_sentence_retry_immediately() {
+    run_scenario("lifecycle-stop-sentence-retry");
+}
+
+#[test]
+fn direct_lifecycle_stop_clears_idle_poll_immediately() {
+    run_scenario("lifecycle-stop-idle-poll");
+}
+
+#[test]
+fn stop_during_fixed_list_retry_clears_without_later_work() {
+    run_scenario("fixed-list-retry");
+}
+
+#[test]
+fn replacement_play_keeps_order_with_stopped_session_silent() {
     run_scenario("replacement");
 }
 
 #[test]
-fn desktop_clip_retry_backoff_cancellation_clears_without_later_work() {
-    run_scenario("clipretry");
+fn immediate_replacement_only_plays_the_new_message() {
+    run_scenario("immediate-replacement");
 }
 
 #[test]
-fn desktop_sentence_retry_backoff_cancellation_clears_without_later_work() {
-    run_scenario("sentenceretry");
-}
-
-/// Wiring: the explicit session cancellation settles the active clip and
-/// disposes queue-owned subscriptions/observers/timers, composed through the
-/// actual chat stop/replacement adapters. Asserts real adapter composition,
-/// not helper booleans alone.
-#[test]
-fn desktop_cancellation_wiring_through_actual_chat_adapters() {
-    let playback = include_str!("../../../static/tts-playback.js");
-    let lifecycle = include_str!("../../../static/voice-lifecycle.js");
-    let chat = include_str!("../../../static/chat.js");
-    for marker in [
-        "cancelSession",
-        "activeClips",
-        "retryTimer",
-        "silent",
-        "registerClipCanceller",
-        "unregisterClipCanceller",
-    ] {
-        assert!(
-            playback.contains(marker),
-            "owned clip pipeline must expose explicit session cancellation; missing: {marker}"
-        );
-    }
-    for marker in ["cancelled", "teardownObserver", "cancel", "dispose"] {
-        assert!(
-            playback.contains(marker),
-            "owned queues must expose a disposal handle clearing subscriptions/observers/timers; missing: {marker}"
-        );
-    }
-    assert!(
-        playback.contains("clearTimeout"),
-        "owned clip/queue retries must clear pending backoff timers on cancellation"
-    );
-    for marker in [
-        "registerDesktopClipCanceller",
-        "unregisterDesktopClipCanceller",
-        "cancelDesktopClips",
-    ] {
-        assert!(
-            lifecycle.contains(marker),
-            "voice lifecycle must own clip-cancellation registration invoked on stop; missing: {marker}"
-        );
-    }
-    assert!(
-        lifecycle.contains("cancelDesktopClips()"),
-        "lifecycle desktop stop must settle active clips before clearing handlers"
-    );
-    for entry in [
-        "function stopCurrentDesktopTts(",
-        "function stopAllTtsPlayback(",
-        "function playMessageBodyTts(",
-        "function playFixedSentenceList(",
-    ] {
-        assert!(
-            chat.contains(entry),
-            "chat must keep its playback adapter; missing: {entry}"
-        );
-    }
-    assert!(
-        chat.contains("cancelSession") || chat.contains("cancelAllClips"),
-        "chat desktop stop adapters must compose pipeline session cancellation"
-    );
-    assert!(
-        chat.contains("activeDesktopTtsQueue")
-            || chat.contains("activeDesktopQueue")
-            || chat.contains("desktopQueueHandle"),
-        "chat must track the active desktop queue disposal handle across stop/replacement"
-    );
-    assert!(
-        chat.contains("registerClipCanceller") || chat.contains("registerDesktopClipCanceller"),
-        "chat must wire pipeline clip registration to the lifecycle owner"
-    );
-    assert!(
-        !playback.contains("window.") && !playback.contains("document."),
-        "the owned playback unit must not touch window/document; DOM arrives via explicit callbacks"
-    );
-    assert!(
-        !lifecycle.contains("window.") && !lifecycle.contains("document."),
-        "the shared lifecycle must not touch window/document"
-    );
+fn expired_clip_token_readmits_with_same_sentence_identity() {
+    run_scenario("expired-token-readmission");
 }

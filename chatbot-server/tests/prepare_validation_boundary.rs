@@ -1,7 +1,4 @@
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
+use std::env;
 
 use axum::{
     body::{to_bytes, Body},
@@ -9,51 +6,10 @@ use axum::{
     response::Response,
 };
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-async fn guest_session(app: &axum::Router) -> (String, String) {
-    let home = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-    assert_eq!(home.status(), StatusCode::OK);
-    let cookie = home
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(common::extract_cookie)
-        .expect("session cookie");
-    let body = to_bytes(home.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let html = std::str::from_utf8(&body).expect("home utf8");
-    let csrf = CSRF_META_RE
-        .captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token meta");
-    (cookie, csrf)
-}
 
 async fn post_chat(
     app: &axum::Router,
@@ -137,11 +93,11 @@ fn assert_saved_turn(status: StatusCode, content_type: &str, text: &str, expecte
 #[tokio::test]
 async fn chat_empty_message_returns_raw400() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_chat(
@@ -159,11 +115,11 @@ async fn chat_empty_message_returns_raw400() {
 #[tokio::test]
 async fn regenerate_empty_message_returns_raw400() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_regenerate(
@@ -181,11 +137,11 @@ async fn regenerate_empty_message_returns_raw400() {
 #[tokio::test]
 async fn chat_invalid_set_name_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_chat(
@@ -203,11 +159,11 @@ async fn chat_invalid_set_name_saved_as_chat_turn() {
 #[tokio::test]
 async fn chat_invalid_set_id_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_chat(
@@ -225,11 +181,11 @@ async fn chat_invalid_set_id_saved_as_chat_turn() {
 #[tokio::test]
 async fn regenerate_invalid_set_name_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_regenerate(
@@ -247,11 +203,11 @@ async fn regenerate_invalid_set_name_saved_as_chat_turn() {
 #[tokio::test]
 async fn regenerate_invalid_set_id_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, text) = read_raw(
         post_regenerate(
@@ -267,7 +223,7 @@ async fn regenerate_invalid_set_id_saved_as_chat_turn() {
 }
 
 async fn guest_session_with_history(app: &axum::Router) -> (String, String) {
-    let (cookie, csrf) = guest_session(app).await;
+    let (cookie, csrf) = common::guest_session(app).await;
     env::set_var(
         "CHATBOT_TEST_OPENAI_CHUNKS",
         serde_json::to_string(&vec!["seed chunk".to_string()]).expect("chunk json"),
@@ -290,7 +246,7 @@ async fn guest_session_with_history(app: &axum::Router) -> (String, String) {
 #[tokio::test]
 async fn regenerate_pair_index_out_of_range_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -312,7 +268,7 @@ async fn regenerate_pair_index_out_of_range_saved_as_chat_turn() {
 #[tokio::test]
 async fn regenerate_missing_pair_index_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -339,7 +295,7 @@ async fn regenerate_missing_pair_index_saved_as_chat_turn() {
 #[tokio::test]
 async fn regenerate_postlock_validation_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -387,7 +343,7 @@ async fn regenerate_postlock_validation_releases_lock() {
 #[tokio::test]
 async fn chat_lookup_unknown_set_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
 
@@ -489,9 +445,7 @@ async fn chat_lookup_unknown_set_saved_as_chat_turn() {
     let home_body = to_bytes(home.into_body(), 256 * 1024)
         .await
         .expect("home body");
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).expect("home utf8"))
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).expect("home utf8"))
         .expect("csrf token meta");
 
     let enc_key = common::derive_encryption_key_header(USERNAME, PASSWORD);

@@ -1104,20 +1104,35 @@ async function scenarioVoiceSttReplay() {
   });
   const box = w.ctx;
   box.activitySync.request = sync.request;
-  Object.assign(box, {
-    vadSttInProgress: false, nativeMicBridge: null, voiceModeSessionGeneration: 1,
-    voiceSttAbortController: null, lastVoiceSpeechEndedAt: 0, lastVoiceUtteranceStartedAt: 1,
-    voiceModeVAD: null, NativeAudio: { NATIVE_MIC_SAMPLE_RATE: 16000,
-      encodeAudioForStt: async () => ({ blob: { size: 100 }, filename: 'capture.wav' }) },
-    FormData: class { append() {} }, isLiveVoiceBinding: () => true,
-    appendVoiceSetId() {}, reportVoice() {}, reportVoiceThrottled() {}, nativeLog() {},
-    reinitializeVAD: async () => {}, shouldAmendLastVoiceTurn: () => false
-  });
   w.window.voiceModeActive = true;
-  box.voiceLifecycle.hasActiveVoiceSession = () => false;
   vm.runInContext(loadSlice('async function fetchVoiceRetry(url, buildOptions, attempts) {', 'function withCsrf(headers) {'), box);
-  vm.runInContext(loadSlice('  function submitVoiceUtterance(text, timing, binding) {', '  // Pause/resume VAD when page is hidden'), box);
-  await vm.runInContext('handleSpeechEnd(new Float32Array([0.1]), {})', box);
+  const staticDir = require('node:path').dirname(chatPath);
+  const VoiceMode = require(require('node:path').join(staticDir, 'voice-mode.js'));
+  const voiceText = require(require('node:path').join(staticDir, 'voice-text.js'));
+  const voiceMode = VoiceMode.createVoiceMode({
+    isActive: () => true,
+    isLiveVoiceBinding: () => true,
+    getSttAbort: () => null,
+    now: () => 1000,
+    nativeAudio: { NATIVE_MIC_SAMPLE_RATE: 16000,
+      encodeAudioForStt: async () => ({ blob: { size: 100 }, filename: 'capture.wav' }) },
+    postVoiceSttXhr: (url, build) => box.postVoiceSttXhr(url, build),
+    createFormData: () => ({ append() {} }),
+    appendVoiceSetId() {},
+    withCsrf: headers => headers,
+    reportVoice() {}, reportVoiceThrottled() {}, log() {},
+    appendMessage: (text, className) => w.appended.push({ text, className }),
+    setTimeout: () => 0,
+    lastUserMessage: () => null,
+    chatRequests: { isGenerating: () => false },
+    isSendButtonGenerating: () => false,
+    voiceLifecycle: { hasActiveVoiceSession: () => false },
+    voiceText,
+    setUserInput: text => { w.userInput._val = text; },
+    sendMessage: options => vm.runInContext('sendMessage', box)(options),
+    scrollToBottom() {},
+  });
+  await voiceMode.handleSpeechEnd(new Float32Array([0.1]), {});
   await flush();
   assert.equal(uploads, 2, 'lost transcript response is replayed: ' + JSON.stringify(w.appended));
   assert.ok(keys[0]);

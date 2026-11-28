@@ -30,15 +30,30 @@ public class FileLogger {
         if (context == null) {
             return;
         }
+        File dir;
+        try {
+            dir = context.getExternalFilesDir(null);
+            if (dir == null) {
+                dir = context.getFilesDir();
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to initialize FileLogger", t);
+            return;
+        }
+        if (dir == null) {
+            return;
+        }
+        useDirectory(dir);
+    }
+
+    /** Writes to {@code <dir>/logs/chatbot_auto.log}; null stops file logging (ring only). */
+    static void useDirectory(File dir) {
         synchronized (lock) {
+            if (dir == null) {
+                logFile = null;
+                return;
+            }
             try {
-                File dir = context.getExternalFilesDir(null);
-                if (dir == null) {
-                    dir = context.getFilesDir();
-                }
-                if (dir == null) {
-                    return;
-                }
                 File logsDir = new File(dir, "logs");
                 if (!logsDir.exists()) {
                     logsDir.mkdirs();

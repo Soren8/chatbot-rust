@@ -124,8 +124,74 @@
     };
   }
 
+  // Per-message sources keyed by AI message host. bind() finishes any prior
+  // source on the host so replaced sessions do not leak; retarget() restarts
+  // the bound source (binding one if absent); lookup() of an unbound host
+  // returns a finished, silent source; publish()/finish() on an unbound host
+  // do nothing.
+  function createMessageSourceRegistry(deps) {
+    var sources = new WeakMap();
+
+    function create(boundSeq) {
+      return createMessageSource(deps.sourceDeps(boundSeq));
+    }
+
+    function get(host) {
+      return (host && sources.get(host)) || null;
+    }
+
+    function bind(host, site) {
+      site = site || {};
+      var prev = get(host);
+      if (prev) prev.finish();
+      var source = create(site.boundSeq != null ? site.boundSeq : null);
+      source.voiceBinding = deps.captureVoiceBinding();
+      source.publish({ original: site.original || '', fallbackVisible: site.visible || '' });
+      if (site.finished) source.finish();
+      if (host) sources.set(host, source);
+      return source;
+    }
+
+    function retarget(host, seq) {
+      var source = get(host);
+      if (!source) return bind(host, { original: '', visible: '', boundSeq: seq });
+      source.retarget(seq, { original: '', fallbackVisible: '' });
+      source.voiceBinding = deps.captureVoiceBinding();
+      return source;
+    }
+
+    function lookup(host) {
+      var source = get(host);
+      if (source) return source;
+      var silent = create(null);
+      silent.finish();
+      return silent;
+    }
+
+    function publish(host, original, visible) {
+      var source = get(host);
+      if (source) source.publish({ original: original || '', fallbackVisible: visible || '' });
+    }
+
+    function finish(host) {
+      var source = get(host);
+      if (source) source.finish();
+      return source;
+    }
+
+    return {
+      get: get,
+      bind: bind,
+      retarget: retarget,
+      lookup: lookup,
+      publish: publish,
+      finish: finish
+    };
+  }
+
   return {
     projectSpeakableText: projectSpeakableText,
-    createMessageSource: createMessageSource
+    createMessageSource: createMessageSource,
+    createMessageSourceRegistry: createMessageSourceRegistry
   };
 }));

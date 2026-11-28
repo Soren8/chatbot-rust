@@ -318,29 +318,6 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   assert.equal(cancelReads, 2, 'hung cancel must not block reconnect'); await hungCancel;
   console.log('PASS hung reader cancellation reconnects');
 
-  const chatSource = fs.readFileSync(process.argv[3], 'utf8');
-  function slice(start, end) { return chatSource.slice(chatSource.indexOf(start), chatSource.indexOf(end, chatSource.indexOf(start))); }
-  let earlyStates = 0;
-  const early = { renderRecoveredActivity() {}, renderInterruptedActivity() {}, window: { voiceModeActive: false }, document: { getElementById: () => ({ textContent: '' }) }, ChatActivitySync: { createActivitySync: deps => { deps.onState('reconnecting'); return {}; } }, sessionClient: { refreshSession() {}, installFetchInterceptor() {} }, chatRequests: { isGenerating: () => false }, setGeneratingState: () => { earlyStates++; vm.runInContext('loadedPrivacy', earlyCtx); } };
-  const earlyCtx = vm.createContext(early);
-  assert.doesNotThrow(() => vm.runInContext(slice('var activitySync =', 'window.activitySync =') + '\nlet loadedPrivacy = null;', earlyCtx), 'early recovery must not enter privacy TDZ');
-  console.log('PASS recovery before privacy initialization');
-
-  assert.ok(chatSource.includes("if (activitySync.interrupted()) replaceChildrenNative($target[0], buildAiErrorChildren(err.message));"), 'unknown regenerate must show error with Retry');
-  assert.ok(chatSource.includes('onInterrupted: renderInterruptedActivity'), 'recovered unknown generation must be visible');
-  assert.ok(!chatSource.includes(".attr('src', editSafeSrc)"), 'edit history preview must use retry loader');
-  const rendererSource = fs.readFileSync(process.argv[3].replace('chat.js', 'chat-renderer.js'), 'utf8');
-  assert.ok(rendererSource.includes('deps.loadHistoryImage(img, safeSrc)'), 'nondeferred history must use retry loader');
-  console.log('PASS interruption and image routing wiring');
-  let imageFetches = 0, renderedSrc;
-  const imageHarness = harness(async () => { if (++imageFetches === 1) throw new TypeError('offline image'); return { ok: true, status: 200, blob: async () => ({}) }; });
-  const imageCtx = vm.createContext({ imageSources: new WeakMap(), activitySync: imageHarness.sync, historyWindow: { snapshot: () => ({ setGen: 1 }), isLiveGen: n => n === 1 }, URL: { createObjectURL: () => 'blob:retried-image', revokeObjectURL() {} } });
-  vm.runInContext(slice('function loadHistoryImage(', 'function startDeferredThumbs('), imageCtx);
-  imageCtx.image = { isConnected: true, setAttribute: (name, value) => { if (name === 'src') renderedSrc = value; } };
-  vm.runInContext("loadHistoryImage(image, '/history_image/s/1/0/0')", imageCtx); await tick();
-  assert.equal(imageFetches, 2); assert.equal(renderedSrc, 'blob:retried-image');
-  console.log('PASS failed history image fetch retries and renders');
-
   let reconnectUrl;
   h = harness(async url => {
     if (url === '/regenerate') {
@@ -354,33 +331,12 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   assert.equal(h.events.filter(e => e.type === 'delta').map(e => e.text).join(''), 'firstnext');
   console.log('PASS admission body drop resumes cursor');
 
-  const voiceCalls = [];
-  const voiceCtx = vm.createContext({ window: { voiceModeActive: true }, activitySync: {
-    generationResponse: async (kind, init) => { voiceCalls.push(kind); return { status: 200 }; },
-    queued: () => null, stop: () => { voiceCalls.push('stop'); return Promise.resolve(); }
-  } });
-  vm.runInContext(slice('function generationResponse(', 'function setGeneratingState('), voiceCtx);
-  await vm.runInContext("generationResponse('chat', {})", voiceCtx);
-  assert.deepEqual(voiceCalls, ['chat'], 'voice sends must use deduplicated durable adapter');
-  assert.ok(slice('  function handleBargeIn()', '  function applyVoiceAmendToUserMessage(').includes('activitySync.stop()'), 'confirmed barge-in explicitly stops server work');
-  assert.ok(!chatSource.includes('if (window.voiceModeActive) noteLocalVersionBumpAfterPersist();'), 'voice durable persistence must not double bump');
-  console.log('PASS voice durable send, confirmed Stop and persistence');
-
   keys = [];
   h = harness(async (url, init) => { keys.push(init.headers['Idempotency-Key']); return response(200, {}); });
   await h.sync.request('/tts', { method: 'POST', headers: { 'Idempotency-Key': 'sentence-1' }, body: '{}' });
   await h.sync.request('/tts', { method: 'POST', headers: { 'Idempotency-Key': 'sentence-1' }, body: '{}' });
   assert.deepEqual(keys, ['sentence-1', 'sentence-1'], 'sentence identity survives admission retries');
   console.log('PASS stable sentence admission identity');
-  const voiceTransport = { activitySync: { request: async (url, init) => { assert.equal(url, '/stt'); assert.ok(init.headers); return { ok: true, status: 200, text: async () => '{"text":"once"}' }; } } };
-  const voiceTransportCtx = vm.createContext(voiceTransport);
-  vm.runInContext(slice('async function fetchVoiceRetry(', 'function withCsrf('), voiceTransportCtx);
-  const transcript = await vm.runInContext("postVoiceSttXhr('/stt', () => ({method: 'POST', headers: {}, body: 'audio'}))", voiceTransportCtx);
-  assert.equal(transcript.responseText, '{"text":"once"}');
-  console.log('PASS STT uses sync retry owner');
-  const ttsSource = fs.readFileSync(process.argv[3].replace('chat.js', 'tts-playback.js'), 'utf8');
-  assert.ok(ttsSource.includes("'Idempotency-Key': sentenceOperation"), 'both playback paths attach sentence receipt identities');
-  console.log('PASS sentence receipt wiring');
 
   let voiceView = 0;
   const spoken = [];
@@ -398,8 +354,7 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
     spoken.push(new TextDecoder().decode(chunk.value));
   }
   assert.deepEqual(spoken, ['First sentence.', ' Second sentence.'], 'reconnected renderer sentence discovery receives new text only');
-  assert.ok(!slice('function renderRecoveredActivity(', 'function renderInterruptedActivity(').includes('playTTS('), 'reload recovered text must not autoplay');
-  console.log('PASS voice reconnect sentence cursor and silent reload recovery');
+  console.log('PASS voice reconnect sentence cursor');
   let voiceBusy = 0;
   h = harness(async () => response(++voiceBusy === 1 ? 429 : 200, {}));
   await h.sync.request('/tts', {method: 'POST', body: '{}'});

@@ -8,6 +8,7 @@
 
 mod common;
 
+use tower::ServiceExt;
 use std::{
     env,
     net::SocketAddr,
@@ -23,13 +24,11 @@ use axum::{
     Router,
 };
 use chatbot_server::{build_router, resolve_static_root};
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use tower::ServiceExt;
 
 fn openai_config(base_url: &str) -> String {
     // Test-only classification: the local loopback mock retains nothing.
@@ -134,10 +133,7 @@ async fn guest_session(app: &Router) -> (String, String) {
     let body = to_bytes(response.into_body(), 256 * 1024)
         .await
         .expect("home body");
-    let csrf = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#)
-        .expect("csrf regex")
-        .captures(std::str::from_utf8(&body).expect("utf8"))
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&body).expect("utf8"))
         .expect("csrf token");
     (cookie, csrf)
 }

@@ -8,32 +8,23 @@ use chatbot_core::{
 };
 use chatbot_server::idempotency::{operation_request, replay, InFlightOperations};
 use serde_json::json;
-use std::sync::{Arc, Mutex, OnceLock};
-use once_cell::sync::Lazy;
-use regex::Regex;
+use std::sync::Arc;
 use axum::{body::Body, http::{header, Method, Request}};
 use chatbot_server::{build_router, resolve_static_root};
 use tower::ServiceExt;
 
 mod common;
 
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).unwrap());
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 #[tokio::test]
 async fn stt_rejects_invalid_idempotency_keys_over_http() {
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     std::env::set_var("SECRET_KEY", "operation_receipt_transport_secret");
     let app = build_router(resolve_static_root());
     let home = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
     let cookie = common::extract_cookie(home.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap());
     let bytes = to_bytes(home.into_body(), 256 * 1024).await.unwrap();
-    let csrf = CSRF_META_RE.captures(std::str::from_utf8(&bytes).unwrap()).unwrap()[1].to_owned();
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&bytes).unwrap()).unwrap();
     let keys = vec![String::new(), "short".to_owned(), "a".repeat(129), "invalid/key-value".to_owned()];
     for key in keys {
         let form = "--boundary\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"voice.webm\"\r\nContent-Type: audio/webm\r\n\r\naudio\r\n--boundary--\r\n";

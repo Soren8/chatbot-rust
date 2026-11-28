@@ -9,16 +9,10 @@ use std::env;
 
 mod common;
 
-use std::sync::{Mutex, OnceLock};
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 #[tokio::test]
 async fn expired_session_on_custom_set_returns_unauthorized() {
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     
     // Config with csrf: false to match user report

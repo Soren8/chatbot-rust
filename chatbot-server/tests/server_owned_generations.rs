@@ -3,7 +3,7 @@ mod common;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,13 +23,6 @@ use chatbot_server::{
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
 
 struct Fixture {
     app: Router,
@@ -166,7 +159,7 @@ async fn events(f: &Fixture, id: &str, after: u64) -> Vec<Value> {
 
 #[tokio::test]
 async fn header_free_chat_and_regenerate_keep_legacy_disconnect_stop() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let f = fixture(100, Duration::from_secs(1800)).await;
     for route in ["/chat", "/regenerate"] {
@@ -193,7 +186,7 @@ async fn header_free_chat_and_regenerate_keep_legacy_disconnect_stop() {
 
 #[tokio::test]
 async fn disconnect_replay_two_subscribers_and_saved_turn() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let f = fixture(30, Duration::from_secs(1800)).await;
     let id = admit(&f).await;
@@ -241,7 +234,7 @@ async fn disconnect_replay_two_subscribers_and_saved_turn() {
 
 #[tokio::test]
 async fn stop_partial_reservation_idempotency_and_ownership() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let f = fixture(200, Duration::from_secs(1800)).await;
     let response = call(
@@ -347,7 +340,7 @@ async fn stop_partial_reservation_idempotency_and_ownership() {
 
 #[tokio::test]
 async fn stop_before_worker_poll_saves_empty_turn() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let f = fixture(1000, Duration::from_secs(1800)).await;
     let id = admit(&f).await;
@@ -372,7 +365,7 @@ async fn stop_before_worker_poll_saves_empty_turn() {
 async fn authenticated_privacy_regenerate_and_set_reservation() {
     const FERNET_KEY: &str = "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s=";
 
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let workspace = common::TestWorkspace::with_openai_provider();
     let identity =
         RequestIdentity::with_store_and_csrf(Arc::new(HttpSessionStore::new(3600)), true);
@@ -597,7 +590,7 @@ async fn legacy_search_fallback_rejection_does_not_persist_inline_prompt() {
         enc_key::EncryptionKey,
     };
 
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().to_path_buf();
     let key = EncryptionKey::from_header_value("test-encryption-key-material").unwrap();
@@ -731,7 +724,7 @@ async fn legacy_search_fallback_rejection_does_not_persist_inline_prompt() {
 
 #[tokio::test]
 async fn invalid_admission_never_saves_legacy_error_turn() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let f = fixture(0, Duration::from_secs(1800)).await;
     let mut payload = send();
@@ -749,7 +742,7 @@ async fn invalid_admission_never_saves_legacy_error_turn() {
 
 #[tokio::test]
 async fn blocked_provider_connection_is_worker_owned_and_deadline_bounded() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -835,7 +828,7 @@ async fn blocked_provider_connection_is_worker_owned_and_deadline_bounded() {
 
 #[tokio::test]
 async fn thinking_events_are_distinct_from_answer_and_saved_without_thoughts() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let identity =
         RequestIdentity::with_store_and_csrf(Arc::new(HttpSessionStore::new(3600)), true);
@@ -900,7 +893,7 @@ async fn thinking_events_are_distinct_from_answer_and_saved_without_thoughts() {
 
 #[tokio::test]
 async fn receipts_replay_stop_and_rejected_admission_without_reexecution() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let f = fixture(1000, Duration::from_secs(1800)).await;
     let mut invalid = send();
@@ -919,7 +912,7 @@ async fn receipts_replay_stop_and_rejected_admission_without_reexecution() {
 
 #[tokio::test]
 async fn activity_and_conflicts_use_canonical_set_identity() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let workspace = common::TestWorkspace::with_openai_provider();
     let identity = RequestIdentity::with_store_and_csrf(Arc::new(HttpSessionStore::new(3600)), true);
     let home = identity.prepare_home_context(None).unwrap();
@@ -953,7 +946,7 @@ async fn activity_and_conflicts_use_canonical_set_identity() {
 
 #[tokio::test]
 async fn idle_heartbeat_and_injected_deadline_settle_without_view() {
-    let _lock = lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = common::TestWorkspace::with_openai_provider();
     let f = fixture(1000, Duration::from_millis(50)).await;
     let id = admit(&f).await;

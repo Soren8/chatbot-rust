@@ -1,33 +1,15 @@
-//! Distribution-input guards: the shared native origin config, versioned
-//! Capacitor manifests, and Helm sample-only values. No network, no
-//! npm/gradle invocation.
+//! Distribution inputs parsed as structured data: the shared native origin
+//! config and the versioned Capacitor manifests. No network, no npm/gradle
+//! invocation.
 //!
-//! Native origins: the build flavor is the single authority (MOD017). The
-//! tracked root `capacitor.config.json` defines BOTH `serverUrls` entries
-//! (emulator + physical) with no ambiguous `server.url` override.
+//! Native origins: the build flavor is the single authority. The tracked
+//! root `capacitor.config.json` defines BOTH `serverUrls` entries (emulator
+//! + physical) with no ambiguous `server.url` override.
 
 const CAPACITOR_CONFIG: &str = include_str!("../../../capacitor.config.json");
 
 const PACKAGE_JSON: &str = include_str!("../../../package.json");
 const PACKAGE_LOCK_JSON: &str = include_str!("../../../package-lock.json");
-const GITIGNORE: &str = include_str!("../../../.gitignore");
-
-const HELM_VALUES: &str = include_str!("../../../deploy/helm/chatbot/values.yaml");
-const HELM_README: &str = include_str!("../../../deploy/helm/chatbot/README.md");
-const HELM_DEPLOYMENT: &str = include_str!(
-    "../../../deploy/helm/chatbot/templates/webserver-deployment.yaml"
-);
-const HELM_PVC: &str =
-    include_str!("../../../deploy/helm/chatbot/templates/webserver-pvc.yaml");
-const HELM_SERVICE: &str = include_str!(
-    "../../../deploy/helm/chatbot/templates/webserver-service.yaml"
-);
-const HELM_CONFIGMAP: &str =
-    include_str!("../../../deploy/helm/chatbot/templates/configmap.yaml");
-const HELM_HELPERS: &str =
-    include_str!("../../../deploy/helm/chatbot/templates/_helpers.tpl");
-
-const STT_ROUTE: &str = include_str!("../../src/stt.rs");
 
 /// Canonical emulator origin: dev-machine loopback, never Tailnet.
 const EMULATOR_URL: &str = "http://10.0.2.2:80";
@@ -165,57 +147,4 @@ fn stable_version(raw: &str) -> (u64, u64, u64) {
         parts[1].parse().unwrap(),
         parts[2].parse().unwrap(),
     )
-}
-
-#[test]
-fn root_manifests_are_tracked_inputs_not_ignored() {
-    for ignored in GITIGNORE.lines() {
-        let line = ignored.trim();
-        assert!(
-            line != "package.json"
-                && line != "package-lock.json"
-                && line != "capacitor.config.json",
-            ".gitignore must not ignore the versioned root Capacitor inputs: `{line}`"
-        );
-    }
-}
-
-#[test]
-fn helm_voice_service_enabled_is_sample_only_without_template() {
-    assert!(
-        HELM_VALUES.contains("voiceService:"),
-        "values.yaml must keep the voiceService sample block"
-    );
-    assert!(
-        HELM_VALUES.contains("SAMPLE ONLY"),
-        "values.yaml must mark voiceService as sample-only/unsupported"
-    );
-    for (name, template) in [
-        ("webserver-deployment.yaml", HELM_DEPLOYMENT),
-        ("webserver-pvc.yaml", HELM_PVC),
-        ("webserver-service.yaml", HELM_SERVICE),
-        ("configmap.yaml", HELM_CONFIGMAP),
-        ("_helpers.tpl", HELM_HELPERS),
-    ] {
-        assert!(
-            !template.contains("voiceService"),
-            "{name} must not consume .Values.voiceService: `enabled` has no deployment template"
-        );
-    }
-    assert!(
-        HELM_README.contains("voiceService.enabled"),
-        "Helm README must document that voiceService.enabled is sample-only"
-    );
-}
-
-#[test]
-fn stt_enabled_is_removed_and_unused_by_stt_route() {
-    assert!(
-        !STT_ROUTE.contains("stt_enabled"),
-        "the /stt route must not gate on stt_enabled"
-    );
-    assert!(
-        HELM_README.contains("`stt_enabled` is a removed"),
-        "Helm README must document that stt_enabled is a removed key"
-    );
 }

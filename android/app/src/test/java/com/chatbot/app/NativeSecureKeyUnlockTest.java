@@ -1,101 +1,17 @@
 package com.chatbot.app;
 
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertTrue;
-
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.Test;
 
+/**
+ * The shipped NativeSecureKeyPlugin compiled with JVM fakes for Capacitor,
+ * biometrics, CookieManager and AndroidKeyStore, driven through seal,
+ * fail-closed unlock, account-scoped injection, purge and clear.
+ */
 public class NativeSecureKeyUnlockTest {
     private static final String SECURE_KEY_PLUGIN_PATH =
             "android/app/src/main/java/com/chatbot/app/NativeSecureKey/NativeSecureKeyPlugin.java";
-    private static final String MAIN_ACTIVITY_PATH =
-            "android/app/src/main/java/com/chatbot/app/MainActivity.java";
-
-    private static String unlockSection(String plugin) {
-        return SourceFiles.between(plugin,
-                "public void unlockCachedLogin(PluginCall call)", "@PluginMethod");
-    }
-
-    @Test
-    public void nativeCachedKeyIsNotExposedToPageJs() {
-        String plugin = SourceFiles.read(SECURE_KEY_PLUGIN_PATH);
-        assertFalse("NativeSecureKey must not export getKey through the Capacitor bridge",
-                plugin.contains("public void getKey(PluginCall"));
-        assertTrue("cached or unwrapped keys must not be returned to page JS",
-                !plugin.contains("result.put(\"key\", cached)")
-                        && !plugin.contains("result.put(\"key\", key)"));
-        String unlock = unlockSection(plugin);
-        String injection = SourceFiles.between(plugin,
-                "private void setCookieValues(", "private void expireCookies(");
-        assertTrue("cached login must acknowledge injection of the selected account's cookies",
-                unlock.contains("CredentialCookies.injectCookieValue(name, rememberVal)")
-                        && unlock.contains("CredentialCookies.injectCookieValue(name, encKeyVal)")
-                        && unlock.contains("setCookieValues(cm, serverUrl, cookieValues")
-                        && injection.contains("cm.setCookie(origin, cookie, one)")
-                        && injection.contains("cm.flush()"));
-        assertFalse("cached login must not return the unwrapped key to page JS",
-                unlock.contains("result.put(\"key\""));
-    }
-
-    @Test
-    public void nativeCachedLoginFailsClosedWithoutAuthenticationGate() {
-        String plugin = SourceFiles.read(SECURE_KEY_PLUGIN_PATH);
-        String main = SourceFiles.read(MAIN_ACTIVITY_PATH);
-        String unlock = unlockSection(plugin);
-        assertTrue("cached login must reject rather than decrypt without a prompt",
-                unlock.contains("if (!canPromptForBiometric()) {")
-                        && unlock.contains("call.reject(\"biometric or device credential unlock unavailable\")"));
-        assertFalse("wrapping key creation must not fall back to a non-auth-bound key",
-                plugin.contains("generateWrapKey(false)"));
-        assertTrue("platform availability result must pass through the executed pure decision",
-                plugin.contains("NativeUnlockGate.canPrompt(")
-                        && plugin.contains("biometricManager.canAuthenticate(authenticators), BiometricManager.BIOMETRIC_SUCCESS"));
-        assertTrue("cold native entry must hide WebView content when jar or sealed credentials exist",
-                main.contains("NativeUnlockGate.shouldLockEntry(")
-                        && main.contains("setVisibility(View.INVISIBLE)")
-                        && main.contains("VoiceModeForegroundSession.get().isConfirmed()"));
-        String onCreate = SourceFiles.between(main,
-                "protected void onCreate(Bundle savedInstanceState)", "private void installOfflineErrorHandler()");
-        int hide = onCreate.indexOf("hideProtectedWebView()");
-        assertTrue("cold gate must hide before first Activity draw", hide >= 0);
-        int prompt = onCreate.indexOf("lockApp()");
-        assertTrue("cold gate must prompt after hiding", prompt >= 0);
-        assertTrue("authenticated WebView must be hidden before showing the unlock prompt", hide < prompt);
-        assertTrue("lock state and resume age must survive same-process Activity recreation even without a saved Bundle",
-                onCreate.contains("PREF_NATIVE_UNLOCK_REQUIRED")
-                        && onCreate.contains("getBoolean(PREF_NATIVE_UNLOCK_REQUIRED, false)")
-                        && onCreate.contains("getLong(PREF_NATIVE_BACKGROUND_ELAPSED, 0)"));
-        assertFalse("resume timestamp restoration must not depend on a non-null Android saved Bundle",
-                onCreate.contains("if (savedInstanceState != null)"));
-        int restore = onCreate.indexOf("getLong(PREF_NATIVE_BACKGROUND_ELAPSED, 0)");
-        int superCreate = onCreate.indexOf("super.onCreate(savedInstanceState)");
-        assertTrue("persisted resume age must be evaluated before Capacitor creates the first page",
-                restore >= 0 && superCreate >= 0 && restore < superCreate);
-        String load = SourceFiles.between(main,
-                "protected void load() {", "@Override\n    public void onStart()");
-        int invisible = load.indexOf("webView.setVisibility(View.INVISIBLE)");
-        int superLoad = load.indexOf("super.load();");
-        assertTrue("cold entry must hide the WebView before BridgeActivity starts its navigation",
-                invisible >= 0 && superLoad >= 0 && invisible < superLoad);
-        assertTrue("cold gate must recognize origin-scoped sealed credentials after cookie purge",
-                plugin.contains("public static boolean hasSealedCredentials(Context context)")
-                        && main.contains("NativeSecureKeyPlugin.hasSealedCredentials(this)"));
-        String seal = SourceFiles.between(plugin,
-                "public void sealCachedCredentials(PluginCall call)", "@PluginMethod");
-        assertTrue("sealing active credentials must preserve the live request cookies",
-                seal.contains("result.put(\"cookiesPurged\", false)")
-                        && !seal.contains("purgeCachedCookies") && !seal.contains("setCookie("));
-        assertTrue("login-page credential purge must acknowledge CookieManager failures",
-                plugin.contains("failed to purge cached credentials")
-                        && plugin.contains("accepted == null || !accepted"));
-        assertTrue("cached unlock must inject account-scoped values without clobbering generic cookies",
-                plugin.contains("injectCookieValue(name, rememberVal)")
-                        && plugin.contains("injectCookieValue(name, encKeyVal)")
-                        && !plugin.contains("injectCookieValue(\"remember\"")
-                        && !plugin.contains("injectCookieValue(\"enc_key\""));
-    }
 
     @Test
     public void nativeUnlockControlFlowRunsOnShippedJava() {
@@ -106,6 +22,7 @@ public class NativeSecureKeyUnlockTest {
                 "android/app/src/main/java/com/chatbot/app/util/ServerUrlResolver.java",
                 "android/app/src/main/java/com/chatbot/app/util/ServerUrlSetting.java",
                 "android/app/src/main/java/com/chatbot/app/util/ServerUrlSettingStore.java",
+                "android/app/src/main/java/com/chatbot/app/util/ServerUrlSelection.java",
                 "android/app/src/main/java/com/chatbot/app/util/NativeUnlockGate.java",
                 SECURE_KEY_PLUGIN_PATH,
                 "android/app/src/main/java/com/chatbot/app/NativeSecureKey/CredentialCookies.java",

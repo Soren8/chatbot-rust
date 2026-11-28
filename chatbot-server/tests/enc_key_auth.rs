@@ -1,39 +1,16 @@
 use std::{
     env, fs,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
-use bcrypt::{hash, DEFAULT_COST};
-use chatbot_core::user_store::{CreateOutcome, UserStore};
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn seed_user(username: &str, password: &str) {
-    let mut store = UserStore::new().expect("initialise user store");
-    let hashed = hash(password, DEFAULT_COST).expect("hash password");
-    match store.create_user(username, &hashed) {
-        Ok(CreateOutcome::Created) | Ok(CreateOutcome::AlreadyExists) => {}
-        Err(err) => panic!("failed to create test user: {err}"),
-    }
-}
 
 async fn login_session(
     app: &axum::Router,
@@ -125,9 +102,7 @@ async fn login_session(
         .await
         .expect("home body");
     let home_html = std::str::from_utf8(&home_body).expect("home utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     (session_cookie, csrf_token)
@@ -136,14 +111,14 @@ async fn login_session(
 #[tokio::test]
 async fn authenticated_load_set_without_enc_key_returns_unauthorized() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_key_user";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -174,14 +149,14 @@ async fn authenticated_load_set_without_enc_key_returns_unauthorized() {
 #[tokio::test]
 async fn authenticated_load_set_with_wrong_enc_key_returns_unauthorized() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_key_user2";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -213,14 +188,14 @@ async fn authenticated_load_set_with_wrong_enc_key_returns_unauthorized() {
 #[tokio::test]
 async fn missing_verifier_does_not_enroll_from_data_request() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_key_no_enroll";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -264,14 +239,14 @@ async fn missing_verifier_does_not_enroll_from_data_request() {
 #[tokio::test]
 async fn legacy_binary_verifier_still_validates_and_migrates() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_key_legacy_kv";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -327,14 +302,14 @@ async fn legacy_binary_verifier_still_validates_and_migrates() {
 #[tokio::test]
 async fn expired_verifier_json_still_validates() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_key_expired_json";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let (session_cookie, csrf_token) = login_session(&app, username, password).await;
@@ -397,14 +372,14 @@ fn cookie_pair(set_cookie: &str) -> String {
 #[tokio::test]
 async fn login_sets_httponly_enc_key_cookie() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_cookie_user";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let login_page = app
@@ -465,14 +440,14 @@ async fn login_sets_httponly_enc_key_cookie() {
 #[tokio::test]
 async fn load_set_accepts_enc_key_cookie_without_header() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_cookie_load";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let login_page = app
@@ -545,9 +520,7 @@ async fn load_set_accepts_enc_key_cookie_without_header() {
         .await
         .expect("home body");
     let home_html = std::str::from_utf8(&home_body).expect("utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     let response = app
@@ -582,14 +555,14 @@ async fn load_set_accepts_enc_key_cookie_without_header() {
 #[tokio::test]
 async fn load_set_accepts_account_enc_key_cookie_without_last_used() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
 
     let username = "enc_acct_load";
     let password = "Sup3rS3cret!";
-    seed_user(username, password);
+    common::seed_user(username, password);
 
     let (app, _services) = common::workspace_router(resolve_static_root());
     let login_page = app
@@ -662,9 +635,7 @@ async fn load_set_accepts_account_enc_key_cookie_without_last_used() {
         .await
         .expect("home body");
     let home_html = std::str::from_utf8(&home_body).expect("utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf token meta");
 
     let response = app

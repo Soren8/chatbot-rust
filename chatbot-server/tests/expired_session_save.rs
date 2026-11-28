@@ -10,7 +10,8 @@ use std::env;
 mod common;
 
 #[tokio::test]
-async fn save_memory_checks_expected_auth() {
+async fn update_memory_rejects_guest_session_claiming_login() {
+    let _guard = common::test_lock();
     common::init_tracing();
     // Disable CSRF to simulate the "fail silently" scenario where an invalid session
     // is automatically converted to a guest session without being blocked by CSRF checks.
@@ -26,8 +27,6 @@ async fn save_memory_checks_expected_auth() {
     let invalid_cookie = "session=INVALID_SESSION_ID";
 
     // Scenario 1: User expects to be logged in (logged_in: true), but session is invalid (guest).
-    // Before fix: Returns 200 OK (saved to guest).
-    // After fix: Should return 401 Unauthorized.
     let response = app
         .clone()
         .oneshot(
@@ -53,7 +52,8 @@ async fn save_memory_checks_expected_auth() {
 }
 
 #[tokio::test]
-async fn save_system_prompt_checks_expected_auth() {
+async fn update_system_prompt_rejects_guest_session_claiming_login() {
+    let _guard = common::test_lock();
     common::init_tracing();
     env::set_var("SECRET_KEY", "integration_test_secret");
     env::set_var("CSRF", "off");

@@ -9,10 +9,11 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 mod common;
 
-struct Fixture { _root: common::TestWorkspace, app: Router, identity: Arc<HttpSessionStore> }
+struct Fixture { _root: common::TestWorkspace, app: Router, identity: Arc<HttpSessionStore>, _lock: std::sync::MutexGuard<'static, ()> }
 impl Fixture {
     fn new() -> Self { Self::with_clock(Arc::new(Clock(AtomicU64::new(1)))) }
     fn with_clock(clock: Arc<dyn ReceiptClock>) -> Self {
+        let lock = common::test_lock();
         std::env::set_var("SECRET_KEY", "connection-receipt-fixture-secret");
         let root = common::TestWorkspace::with_config(r#"
 llms:
@@ -32,7 +33,7 @@ external_connections:
         let identity = Arc::new(HttpSessionStore::new(3600));
         let chat = ChatService::with_storage_and_accounts(Arc::new(ChatSessionStore::new(3600, "helpful".into())), root.path().to_path_buf(), accounts.clone());
         let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(identity.clone(), true)).with_chat_service(chat).with_account_service(accounts).with_connection_service(connections).with_connection_receipt_clock(clock);
-        Self { app: build_router_with_services(resolve_static_root(), services), identity, _root: root }
+        Self { app: build_router_with_services(resolve_static_root(), services), identity, _root: root, _lock: lock }
     }
     fn actor(&self, user: &str) -> (String, String) {
         let login = self.identity.finalize_login(None, user, true).unwrap();

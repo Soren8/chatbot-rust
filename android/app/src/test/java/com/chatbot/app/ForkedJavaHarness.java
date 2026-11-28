@@ -88,10 +88,25 @@ final class ForkedJavaHarness {
 
     private static void exec(String label, List<String> command) throws IOException, InterruptedException {
         Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-        String output = readAll(process.getInputStream());
-        int exit = process.waitFor();
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        Thread reader = new Thread(() -> {
+            try {
+                captured.write(readAll(process.getInputStream()).getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+            }
+        }, label + "-output");
+        reader.start();
+        if (!process.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            reader.join(5000);
+            throw new AssertionError(label + " timed out after 120 s:\n"
+                    + new String(captured.toByteArray(), StandardCharsets.UTF_8));
+        }
+        reader.join();
+        int exit = process.exitValue();
         if (exit != 0) {
-            throw new AssertionError(label + " exited " + exit + ":\n" + output);
+            throw new AssertionError(label + " exited " + exit + ":\n"
+                    + new String(captured.toByteArray(), StandardCharsets.UTF_8));
         }
     }
 

@@ -5,7 +5,6 @@
 
 use std::{
     env, fs,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -18,21 +17,10 @@ use chatbot_core::{
     history::{PrepareCapture, SetVersion},
 };
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 struct AuthCtx {
     cookie: String,
@@ -122,9 +110,7 @@ async fn login_user(
     }
     let home_body = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
     let home_html = std::str::from_utf8(&home_body).unwrap();
-    let csrf = CSRF_META_RE
-        .captures(home_html)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(home_html)
         .expect("csrf meta");
 
     let enc_key = common::derive_encryption_key_header(username, password);
@@ -414,7 +400,7 @@ fn enc_key_obj(auth: &AuthCtx) -> EncryptionKey {
 #[tokio::test]
 async fn get_sets_returns_set_id_and_version_contract() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "contract_user", "C0ntract!");
@@ -449,7 +435,7 @@ async fn get_sets_returns_set_id_and_version_contract() {
 #[tokio::test]
 async fn delete_set_version_conflict_returns_409() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "conflict_user", "C0nflict!");
@@ -525,7 +511,7 @@ async fn delete_set_version_conflict_returns_409() {
 #[tokio::test]
 async fn multi_set_chat_does_not_clobber_other_set() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "multiset_user", "Mult1set!");
@@ -570,7 +556,7 @@ async fn multi_set_chat_does_not_clobber_other_set() {
 #[tokio::test]
 async fn regenerate_prepare_without_finalize_keeps_durable_history() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "regen_abort_user", "Reg3nAbort!");
@@ -638,7 +624,7 @@ async fn regenerate_prepare_without_finalize_keeps_durable_history() {
 #[tokio::test]
 async fn regenerate_pair_index_equal_len_creates_joined_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "voice_amend_user", "V0iceAmend!");
@@ -696,7 +682,7 @@ async fn regenerate_pair_index_equal_len_creates_joined_turn() {
 #[tokio::test]
 async fn regenerate_replaces_pair_keeps_later_messages() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "regen_keep_user", "Reg3nKeep!");
@@ -752,7 +738,7 @@ async fn regenerate_replaces_pair_keeps_later_messages() {
 #[tokio::test]
 async fn chat_advances_version_stale_followup_mutations_conflict() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "chat_ver_user", "ChatVer1!");
@@ -837,7 +823,7 @@ async fn chat_advances_version_stale_followup_mutations_conflict() {
 #[tokio::test]
 async fn regenerate_advances_version_stale_followup_mutations_conflict() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "regen_ver_user", "Reg3nVer!");
@@ -938,7 +924,7 @@ async fn regenerate_advances_version_stale_followup_mutations_conflict() {
 #[tokio::test]
 async fn version_refresh_via_get_sets_allows_delete_and_reset_after_streams() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "ver_refresh_user", "VerRefr1!");
@@ -1010,7 +996,7 @@ async fn version_refresh_via_get_sets_allows_delete_and_reset_after_streams() {
 #[tokio::test]
 async fn mutations_require_encryption_key() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "encgate_user", "EncGate1!");
@@ -1096,7 +1082,7 @@ async fn mutations_require_encryption_key() {
 #[tokio::test]
 async fn guest_chat_does_not_touch_redb_user_store() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     let (app, _services) = common::workspace_router(resolve_static_root());
@@ -1120,9 +1106,7 @@ async fn guest_chat_does_not_touch_redb_user_store() {
         .map(common::extract_cookie)
         .expect("cookie");
     let home_body = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).unwrap())
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).unwrap())
         .expect("csrf");
 
     env::set_var("CHATBOT_TEST_OPENAI_CHUNKS", r#"["guest-chunk"]"#);
@@ -1175,7 +1159,7 @@ async fn guest_chat_does_not_touch_redb_user_store() {
 #[tokio::test]
 async fn stale_chat_capture_conflict_surfaces_error_chunk() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "stale_cap_user", "StaleCap1!");
@@ -1236,7 +1220,7 @@ async fn stale_chat_capture_conflict_surfaces_error_chunk() {
 #[tokio::test]
 async fn delete_message_content_mismatch_and_out_of_range() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "delmsg_user", "DelMsg1!");
@@ -1326,7 +1310,7 @@ async fn delete_message_content_mismatch_and_out_of_range() {
 #[tokio::test]
 async fn sequential_deletes_from_front_use_returned_version() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "seq_del_user", "SeqDel1!");
@@ -1382,7 +1366,7 @@ async fn sequential_deletes_from_front_use_returned_version() {
 #[tokio::test]
 async fn stale_pair_index_after_delete_is_content_mismatch_not_version_conflict() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "stale_idx_user", "StaleIdx1!");
@@ -1463,7 +1447,7 @@ async fn stale_pair_index_after_delete_is_content_mismatch_not_version_conflict(
 #[tokio::test]
 async fn reset_chat_clears_only_named_set() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "reset_iso_user", "ResetIso1!");
@@ -1503,7 +1487,7 @@ async fn reset_chat_clears_only_named_set() {
 #[tokio::test]
 async fn provider_stream_error_does_not_persist_chat() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "stream_err_user", "StreamErr1!");
@@ -1552,7 +1536,7 @@ async fn provider_stream_error_does_not_persist_chat() {
 #[tokio::test]
 async fn provider_stream_error_chain_reaches_client() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "stream_chain_user", "StreamChain1!");
@@ -1615,7 +1599,7 @@ async fn provider_stream_error_chain_reaches_client() {
 #[tokio::test]
 async fn mutating_other_set_does_not_pollute_session_cache() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "cache_iso_user", "CacheIso1!");
@@ -1669,7 +1653,7 @@ async fn mutating_other_set_does_not_pollute_session_cache() {
 #[tokio::test]
 async fn chat_and_regenerate_prefer_set_id_over_name() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "setid_chat_user", "SetIdChat1!");
@@ -1743,7 +1727,7 @@ async fn chat_and_regenerate_prefer_set_id_over_name() {
 #[tokio::test]
 async fn rename_set_rejects_duplicate_display_name() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     seed_user(workspace.path(), "rename_dup_user", "RenameDup1!");

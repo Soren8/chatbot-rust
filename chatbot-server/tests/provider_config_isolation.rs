@@ -46,10 +46,7 @@ mod common;
 use std::{
     env, fs,
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -60,8 +57,6 @@ use axum::{
 };
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -72,15 +67,6 @@ use chatbot_server::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn clear_generation_env() {
     env::remove_var("BRAVE_API_KEY");
@@ -192,36 +178,6 @@ llms:
     context_size: 4096
 "#
     )
-}
-
-async fn guest_session(app: &Router) -> (String, String) {
-    let home_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-
-    let set_cookie = home_response
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .expect("session cookie")
-        .to_owned();
-    let body_bytes = to_bytes(home_response.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf_token = CSRF_META_RE
-        .captures(body_text)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token");
-    (common::extract_cookie(&set_cookie), csrf_token)
 }
 
 async fn post_chat(
@@ -395,9 +351,7 @@ async fn login_user(app: &Router, username: &str, password: &str) -> AuthCtx {
         cookie = common::extract_cookie(v);
     }
     let home_body = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).unwrap())
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).unwrap())
         .expect("csrf meta");
     let enc_key = common::derive_encryption_key_header(username, password);
     AuthCtx {
@@ -479,14 +433,14 @@ async fn spawn_openai_mock(
 #[tokio::test]
 async fn chat_omitted_model_uses_first_provider_by_default() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, body) = post_chat(
         &app,
@@ -518,14 +472,14 @@ async fn chat_omitted_model_uses_first_provider_by_default() {
 #[tokio::test]
 async fn chat_empty_model_uses_first_provider_by_default() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, _, body) = post_chat(
         &app,
@@ -553,14 +507,14 @@ async fn chat_empty_model_uses_first_provider_by_default() {
 #[tokio::test]
 async fn chat_explicit_second_model_uses_second_provider() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, _, body) = post_chat(
         &app,
@@ -588,14 +542,14 @@ async fn chat_explicit_second_model_uses_second_provider() {
 #[tokio::test]
 async fn chat_omitted_model_uses_default_llm_when_configured() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_WITH_DEFAULT_LLM_CONFIG);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, _, body) = post_chat(
         &app,
@@ -623,14 +577,14 @@ async fn chat_omitted_model_uses_default_llm_when_configured() {
 #[tokio::test]
 async fn regenerate_omitted_model_uses_first_provider_by_default() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_config(TWO_PROVIDER_CONFIG);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (chat_status, _, _) = post_chat(
         &app,
@@ -668,14 +622,14 @@ async fn regenerate_omitted_model_uses_first_provider_by_default() {
 #[tokio::test]
 async fn chat_unknown_model_empty_message_returns_direct400() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, body) = post_chat(
         &app,
@@ -701,14 +655,14 @@ async fn chat_unknown_model_empty_message_returns_direct400() {
 #[tokio::test]
 async fn regenerate_unknown_model_whitespace_returns_direct400() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, body) = post_regenerate(
         &app,
@@ -734,7 +688,7 @@ async fn regenerate_unknown_model_whitespace_returns_direct400() {
 #[tokio::test]
 async fn regenerate_unknown_model_nonempty_saves_error_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -794,7 +748,7 @@ async fn regenerate_unknown_model_nonempty_saves_error_turn() {
 #[tokio::test]
 async fn chat_unsupported_provider_nonempty_saves_error_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
@@ -854,14 +808,14 @@ async fn chat_unsupported_provider_nonempty_saves_error_turn() {
 #[tokio::test]
 async fn chat_unsupported_provider_empty_returns_direct400() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, body) = post_chat(
         &app,
@@ -887,7 +841,7 @@ async fn chat_unsupported_provider_empty_returns_direct400() {
 #[tokio::test]
 async fn regenerate_unsupported_provider_nonempty_saves_error_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
@@ -946,14 +900,14 @@ async fn regenerate_unsupported_provider_nonempty_saves_error_turn() {
 #[tokio::test]
 async fn regenerate_unsupported_provider_whitespace_returns_direct400() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_config(STUB_MIXED_CONFIG);
     clear_generation_env();
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (status, content_type, body) = post_regenerate(
         &app,
@@ -979,7 +933,7 @@ async fn regenerate_unsupported_provider_whitespace_returns_direct400() {
 #[tokio::test]
 async fn chat_save_thoughts_default_preserves_think_in_history() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -1020,7 +974,7 @@ async fn chat_save_thoughts_default_preserves_think_in_history() {
 #[tokio::test]
 async fn chat_save_thoughts_false_strips_think_on_persist_but_streams_raw() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -1065,7 +1019,7 @@ async fn chat_save_thoughts_false_strips_think_on_persist_but_streams_raw() {
 #[tokio::test]
 async fn chat_save_thoughts_config_false_strips_by_default() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let workspace = common::TestWorkspace::with_config(SAVE_FALSE_CONFIG);
@@ -1101,7 +1055,7 @@ async fn chat_save_thoughts_config_false_strips_by_default() {
 #[tokio::test]
 async fn chat_save_thoughts_true_overrides_config_false() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let workspace = common::TestWorkspace::with_config(SAVE_FALSE_CONFIG);
@@ -1137,7 +1091,7 @@ async fn chat_save_thoughts_true_overrides_config_false() {
 #[tokio::test]
 async fn chat_send_thoughts_default_strips_think_upstream() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     let (captured, hits) = fresh_capture();
     let seed_delta = "first answer <think>secret-plan</think> tail";
@@ -1150,7 +1104,7 @@ async fn chat_send_thoughts_default_strips_think_upstream() {
     let _workspace = common::TestWorkspace::with_config(&openai_mock_config(&base_url));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (first_status, _, _) = post_chat(
         &app,
@@ -1200,7 +1154,7 @@ async fn chat_send_thoughts_default_strips_think_upstream() {
 #[tokio::test]
 async fn chat_send_thoughts_true_preserves_think_upstream() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     let (captured, hits) = fresh_capture();
     let seed_delta = "first answer <think>secret-plan</think> tail";
@@ -1213,7 +1167,7 @@ async fn chat_send_thoughts_true_preserves_think_upstream() {
     let _workspace = common::TestWorkspace::with_config(&openai_mock_config(&base_url));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (first_status, _, _) = post_chat(
         &app,
@@ -1259,7 +1213,7 @@ async fn chat_send_thoughts_true_preserves_think_upstream() {
 #[tokio::test]
 async fn chat_send_thoughts_config_true_preserves_by_default() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     let (captured, hits) = fresh_capture();
     let seed_delta = "first answer <think>secret-plan</think> tail";
@@ -1273,7 +1227,7 @@ async fn chat_send_thoughts_config_true_preserves_by_default() {
         common::TestWorkspace::with_config(&openai_mock_config_with_send_true(&base_url));
 
     let (app, _services) = common::workspace_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let (first_status, _, _) = post_chat(
         &app,
@@ -1388,7 +1342,7 @@ fn isolated_router(deps: GenerationDeps) -> Router {
 #[tokio::test]
 async fn two_routers_isolate_provider_maps_and_default_selection() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -1417,8 +1371,8 @@ async fn two_routers_isolate_provider_maps_and_default_selection() {
     );
     let app_a = isolated_router(deps_a);
     let app_b = isolated_router(deps_b);
-    let (cookie_a, csrf_a) = guest_session(&app_a).await;
-    let (cookie_b, csrf_b) = guest_session(&app_b).await;
+    let (cookie_a, csrf_a) = common::guest_session(&app_a).await;
+    let (cookie_b, csrf_b) = common::guest_session(&app_b).await;
 
     let (_, _, body_a_default) = post_chat(
         &app_a,
@@ -1553,7 +1507,7 @@ async fn two_routers_isolate_provider_maps_and_default_selection() {
 #[tokio::test]
 async fn two_routers_isolate_brave_eligibility() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "provider_config_isolation_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
@@ -1593,8 +1547,8 @@ async fn two_routers_isolate_brave_eligibility() {
     );
     env::set_var("CHATBOT_TEST_BRAVE_RESULTS", "ambient-decoy-results");
 
-    let (cookie_a, csrf_a) = guest_session(&app_a).await;
-    let (cookie_b, csrf_b) = guest_session(&app_b).await;
+    let (cookie_a, csrf_a) = common::guest_session(&app_a).await;
+    let (cookie_b, csrf_b) = common::guest_session(&app_b).await;
 
     let (status_a, _, body_a) = post_chat(
         &app_a,
@@ -1641,7 +1595,7 @@ async fn two_routers_isolate_brave_eligibility() {
 #[tokio::test]
 async fn two_routers_isolate_save_thought_defaults() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     let seed_delta = "first answer <think>secret-plan</think> tail";
     let (captured_a, hits_a) = fresh_capture();
@@ -1661,8 +1615,8 @@ async fn two_routers_isolate_save_thought_defaults() {
     let deps_b = deps_from_list(vec![mock_provider(&url_b)], "default", false, true, None);
     let app_a = isolated_router(deps_a);
     let app_b = isolated_router(deps_b);
-    let (cookie_a, csrf_a) = guest_session(&app_a).await;
-    let (cookie_b, csrf_b) = guest_session(&app_b).await;
+    let (cookie_a, csrf_a) = common::guest_session(&app_a).await;
+    let (cookie_b, csrf_b) = common::guest_session(&app_b).await;
 
     let (first_a, _, _) = post_chat(
         &app_a,
@@ -1740,7 +1694,7 @@ async fn two_routers_isolate_save_thought_defaults() {
 #[tokio::test]
 async fn two_routers_isolate_send_thought_defaults() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = chatbot_test_support::test_lock();
 
     let seed_delta = "first answer <think>secret-plan</think> tail";
     let (captured_a, hits_a) = fresh_capture();
@@ -1760,8 +1714,8 @@ async fn two_routers_isolate_send_thought_defaults() {
     let deps_b = deps_from_list(vec![mock_provider(&url_b)], "default", true, false, None);
     let app_a = isolated_router(deps_a);
     let app_b = isolated_router(deps_b);
-    let (cookie_a, csrf_a) = guest_session(&app_a).await;
-    let (cookie_b, csrf_b) = guest_session(&app_b).await;
+    let (cookie_a, csrf_a) = common::guest_session(&app_a).await;
+    let (cookie_b, csrf_b) = common::guest_session(&app_b).await;
 
     let (first_a, _, _) = post_chat(
         &app_a,

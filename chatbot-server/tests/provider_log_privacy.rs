@@ -7,8 +7,6 @@ use chatbot_server::{build_router, resolve_static_root};
 use serde_json::json;
 use tower::ServiceExt;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-
 #[derive(Clone)]
 struct Logs(Arc<Mutex<Vec<u8>>>);
 
@@ -44,8 +42,7 @@ async fn chat(base: &str, provider: &str, message: &str, search: bool) -> String
     let home = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
     let cookie = common::extract_cookie(home.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap());
     let html = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
-    let csrf = regex::Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#)
-        .unwrap().captures(std::str::from_utf8(&html).unwrap()).unwrap()[1].to_string();
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&html).unwrap()).unwrap();
     let payload = json!({"message": message, "set_name": "default", "model_name": "default", "web_search": search});
     let response = app.oneshot(Request::builder().method("POST").uri("/chat")
         .header(header::COOKIE, cookie).header("X-CSRF-Token", csrf)
@@ -56,8 +53,8 @@ async fn chat(base: &str, provider: &str, message: &str, search: bool) -> String
 }
 
 #[tokio::test]
-async fn sec006_upstream_content_never_enters_logs() {
-    let _lock = TEST_LOCK.lock().unwrap();
+async fn upstream_content_never_enters_logs() {
+    let _lock = chatbot_test_support::test_lock();
     let logs = Logs(Arc::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG)
         .with_ansi(false).with_writer(logs.clone()).finish();
@@ -93,8 +90,8 @@ async fn sec006_upstream_content_never_enters_logs() {
 }
 
 #[tokio::test]
-async fn sec012_in_band_sse_error_does_not_echo_private_content() {
-    let _lock = TEST_LOCK.lock().unwrap();
+async fn in_band_sse_error_does_not_echo_private_content() {
+    let _lock = chatbot_test_support::test_lock();
     let logs = Logs(Arc::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG)
         .with_ansi(false).with_writer(logs.clone()).finish();
@@ -130,8 +127,8 @@ async fn sec012_in_band_sse_error_does_not_echo_private_content() {
 }
 
 #[tokio::test]
-async fn sec006_search_query_never_enters_logs() {
-    let _lock = TEST_LOCK.lock().unwrap();
+async fn search_query_never_enters_logs() {
+    let _lock = chatbot_test_support::test_lock();
     let logs = Logs(Arc::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG)
         .with_ansi(false).with_writer(logs.clone()).finish();

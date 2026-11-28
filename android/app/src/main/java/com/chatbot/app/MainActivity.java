@@ -34,17 +34,21 @@ import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 
+import java.util.Arrays;
 import java.util.concurrent.Executor;
 
 import com.chatbot.app.Logger.LoggerPlugin;
 import com.chatbot.app.NativeVoiceTtsPlugin;
 import com.chatbot.app.audio.VoiceModeForegroundSession;
+import com.chatbot.app.util.AppLock;
+import com.chatbot.app.util.ChainedCrashHandler;
 import com.chatbot.app.util.ClientLogReporter;
 import com.chatbot.app.util.FileLogger;
 import com.chatbot.app.util.IapSignIn;
 import com.chatbot.app.util.NativeUnlockGate;
 import com.chatbot.app.util.ServerUiStyle;
 import com.chatbot.app.util.ServerUrlSettingStore;
+import com.chatbot.app.util.SignInRouter;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.CapConfig;
@@ -56,8 +60,7 @@ public class MainActivity extends BridgeActivity {
     private static final String PREF_NATIVE_UNLOCK_REQUIRED = "native_unlock_required";
     private static boolean processHasStartedActivity = false;
     private static final int SETTINGS_REQUEST = 4071;
-    private long backgroundedAt = 0;
-    private boolean isLocked = false;
+    private final AppLock appLock = new AppLock(new LockPrefs(), new LockAuthenticator(), new LockUi());
     private boolean entryLocked = false;
     private FrameLayout lockOverlay = null;
     private FrameLayout offlineOverlay = null;
@@ -72,18 +75,14 @@ public class MainActivity extends BridgeActivity {
         boolean confirmedBackgroundVoice = VoiceModeForegroundSession.get().isConfirmed();
         long persistedBackgroundAt = getPreferences(MODE_PRIVATE)
                 .getLong(PREF_NATIVE_BACKGROUND_ELAPSED, 0);
-        long restoredBackgroundAge = NativeUnlockGate.elapsedSinceBackground(
-                persistedBackgroundAt, SystemClock.elapsedRealtime());
-        boolean resumeMustLock = NativeUnlockGate.shouldLockResume(isUserLoggedIn(),
-                restoredBackgroundAge, RESUME_LOCK_GRACE_MS, confirmedBackgroundVoice);
-        entryLocked = NativeUnlockGate.shouldLockEntry(previouslyLocked,
-                !processHasStartedActivity, confirmedBackgroundVoice,
-                hasCredentialState) || resumeMustLock;
+        entryLocked = AppLock.shouldLockEntry(previouslyLocked, !processHasStartedActivity,
+                confirmedBackgroundVoice, hasCredentialState, isUserLoggedIn(),
+                persistedBackgroundAt, SystemClock.elapsedRealtime(), RESUME_LOCK_GRACE_MS);
         processHasStartedActivity = true;
         // Restore independently of Bundle presence: an in-process Activity
         // recreation without saved state must not erase the resume age.
-        backgroundedAt = getPreferences(MODE_PRIVATE)
-                .getLong(PREF_NATIVE_BACKGROUND_ELAPSED, 0);
+        appLock.restoreBackgroundedAt(getPreferences(MODE_PRIVATE)
+                .getLong(PREF_NATIVE_BACKGROUND_ELAPSED, 0));
         FileLogger.init(getApplicationContext());
         ClientLogReporter.init(getApplicationContext());
         installCrashReporter();
@@ -127,8 +126,9 @@ public class MainActivity extends BridgeActivity {
         getBridge().setWebViewClient(new BridgeWebViewClient(getBridge()) {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                if (request != null && request.isForMainFrame() && request.getUrl() != null
-                        && isSignInStart(request.getUrl().toString())) {
+                if (request != null && request.getUrl() != null
+                        && SignInRouter.interceptStart(request.isForMainFrame(),
+                                resolveServerUrl(), request.getUrl().toString())) {
                     startSignIn(request.getUrl().toString());
                     return true;
                 }
@@ -182,20 +182,10 @@ public class MainActivity extends BridgeActivity {
     private void installCrashReporter() {
         final Thread.UncaughtExceptionHandler previous =
                 Thread.getDefaultUncaughtExceptionHandler();
-        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
-            try {
-                FileLogger.log(TAG, "uncaught exception on thread "
-                        + (thread != null ? thread.getName() : "unknown"), throwable);
-            } catch (Throwable ignored) {
-            }
-            try {
-                ClientLogReporter.reportCrash(thread, throwable);
-            } catch (Throwable ignored) {
-            }
-            if (previous != null) {
-                previous.uncaughtException(thread, throwable);
-            }
-        });
+        Thread.setDefaultUncaughtExceptionHandler(new ChainedCrashHandler(Arrays.asList(
+                (thread, throwable) -> FileLogger.log(TAG, "uncaught exception on thread "
+                        + (thread != null ? thread.getName() : "unknown"), throwable),
+                ClientLogReporter::reportCrash), previous));
     }
 
     @Override
@@ -262,9 +252,7 @@ public class MainActivity extends BridgeActivity {
         updateWindowSecurity(false);
         keepVoiceWebViewRunning();
         if (!isFinishing()) {
-            backgroundedAt = SystemClock.elapsedRealtime();
-            getPreferences(MODE_PRIVATE).edit()
-                    .putLong(PREF_NATIVE_BACKGROUND_ELAPSED, backgroundedAt).apply();
+            appLock.onBackgrounded(SystemClock.elapsedRealtime());
         }
     }
 
@@ -282,21 +270,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void checkResumeLock() {
-        if (backgroundedAt > 0) {
-            long elapsed = NativeUnlockGate.elapsedSinceBackground(
-                    backgroundedAt, SystemClock.elapsedRealtime());
-            if (elapsed >= RESUME_LOCK_GRACE_MS) {
-                // Security gate: only a platform-confirmed foreground service
-                // bypasses the lock. A merely requested (unconfirmed) session
-                // must not skip biometric unlock.
-                if (NativeUnlockGate.shouldLockResume(isUserLoggedIn(), elapsed,
-                        RESUME_LOCK_GRACE_MS, VoiceModeForegroundSession.get().isConfirmed())) {
-                    lockApp();
-                    return;
-                }
-            }
-            backgroundedAt = 0;
-            getPreferences(MODE_PRIVATE).edit().remove(PREF_NATIVE_BACKGROUND_ELAPSED).apply();
+        // Security gate: only a platform-confirmed foreground service
+        // bypasses the lock. A merely requested (unconfirmed) session must
+        // not skip biometric unlock.
+        if (appLock.shouldLockOnResume(SystemClock.elapsedRealtime(), RESUME_LOCK_GRACE_MS,
+                this::isUserLoggedIn, () -> VoiceModeForegroundSession.get().isConfirmed())) {
+            lockApp();
         }
     }
 
@@ -309,10 +288,6 @@ public class MainActivity extends BridgeActivity {
             Log.w(TAG, "server selection resolve failed, using flavor resource", e);
             return ServerUrlSettingStore.flavorDefault(this);
         }
-    }
-
-    private boolean isSignInStart(String url) {
-        return IapSignIn.isStartUrl(resolveServerUrl(), url);
     }
 
     /**
@@ -356,15 +331,18 @@ public class MainActivity extends BridgeActivity {
         }
         String serverUrl = resolveServerUrl();
         String callbackUrl = intent.getData().toString();
-        if (!IapSignIn.isCallbackUrl(serverUrl, callbackUrl)) {
-            return;
+        switch (SignInRouter.routeCallback(serverUrl, callbackUrl,
+                () -> IapSignInFlow.consumePending(this))) {
+            case NO_PENDING:
+                FileLogger.log(TAG, "sign-in callback ignored: no fresh pending sign-in");
+                return;
+            case COMPLETE:
+                IapSignInFlow.complete(serverUrl, callbackUrl,
+                        next -> runOnUiThread(() -> finishSignIn(next)));
+                return;
+            default:
+                return;
         }
-        if (!IapSignInFlow.consumePending(this)) {
-            FileLogger.log(TAG, "sign-in callback ignored: no fresh pending sign-in");
-            return;
-        }
-        IapSignInFlow.complete(serverUrl, callbackUrl,
-                next -> runOnUiThread(() -> finishSignIn(next)));
     }
 
     private void finishSignIn(String next) {
@@ -535,8 +513,7 @@ public class MainActivity extends BridgeActivity {
     private void updateProxyServerButton() {
         boolean offlineShown = offlineOverlay != null
                 && offlineOverlay.getVisibility() == View.VISIBLE;
-        boolean show = onProxyPage && !isLocked && !offlineShown;
-        if (!show) {
+        if (!SignInRouter.showProxyServerButton(onProxyPage, appLock.isLocked(), offlineShown)) {
             if (proxyServerButton != null) {
                 proxyServerButton.setVisibility(View.GONE);
             }
@@ -589,18 +566,8 @@ public class MainActivity extends BridgeActivity {
     private boolean isUserLoggedIn() {
         try {
             String serverUrl = resolveServerUrl();
-            String cookieHeader = CookieManager.getInstance().getCookie(serverUrl);
-            if (cookieHeader != null) {
-                for (String part : cookieHeader.split(";")) {
-                    String trimmed = part.trim();
-                    if ((trimmed.startsWith("remember=") && trimmed.length() > "remember=".length())
-                            || trimmed.startsWith("remember-")
-                            || (trimmed.startsWith("enc_key=") && trimmed.length() > "enc_key=".length())
-                            || trimmed.startsWith("enc_key-")) {
-                        return true;
-                    }
-                }
-            }
+            return AppLock.isLoggedInCookieHeader(
+                    CookieManager.getInstance().getCookie(serverUrl));
         } catch (Exception e) {
             Log.w(TAG, "isUserLoggedIn check failed", e);
         }
@@ -621,11 +588,9 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void lockApp() {
-        if (isLocked) {
+        if (!appLock.lock()) {
             return;
         }
-        isLocked = true;
-        getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_NATIVE_UNLOCK_REQUIRED, true).apply();
         runOnUiThread(() -> {
             updateWindowSecurity(hasWindowFocus());
             updateProxyServerButton();
@@ -633,7 +598,7 @@ public class MainActivity extends BridgeActivity {
             if (lockOverlay != null) {
                 lockOverlay.setVisibility(View.VISIBLE);
             }
-            promptResumeUnlock();
+            appLock.requestUnlock();
         });
     }
 
@@ -683,99 +648,132 @@ public class MainActivity extends BridgeActivity {
 
         Button unlockBtn = new Button(this);
         unlockBtn.setText("Unlock");
-        unlockBtn.setOnClickListener(v -> promptResumeUnlock());
+        unlockBtn.setOnClickListener(v -> appLock.requestUnlock());
         layout.addView(unlockBtn);
 
         Button switchBtn = new Button(this);
         switchBtn.setText("Switch Account");
-        switchBtn.setOnClickListener(v -> promptResumeUnlock(() -> {
-            unlockApp();
-            if (getBridge() != null && getBridge().getWebView() != null) {
-                getBridge().getWebView().loadUrl(resolveServerUrl() + "/login");
-            }
-        }));
+        switchBtn.setOnClickListener(v -> appLock.requestSwitchAccount());
         layout.addView(switchBtn);
 
         lockOverlay.addView(layout);
         root.addView(lockOverlay);
     }
 
-    private void promptResumeUnlock() {
-        promptResumeUnlock(this::unlockApp);
+    /** Persisted lock markers in the Activity preferences. */
+    private final class LockPrefs implements AppLock.Store {
+        @Override
+        public void saveLocked() {
+            getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_NATIVE_UNLOCK_REQUIRED, true).apply();
+        }
+
+        @Override
+        public void saveUnlocked() {
+            getPreferences(MODE_PRIVATE).edit()
+                    .remove(PREF_NATIVE_BACKGROUND_ELAPSED)
+                    .putBoolean(PREF_NATIVE_UNLOCK_REQUIRED, false)
+                    .apply();
+        }
+
+        @Override
+        public void saveBackgroundedAt(long elapsedRealtime) {
+            getPreferences(MODE_PRIVATE).edit()
+                    .putLong(PREF_NATIVE_BACKGROUND_ELAPSED, elapsedRealtime).apply();
+        }
+
+        @Override
+        public void clearBackgroundedAt() {
+            getPreferences(MODE_PRIVATE).edit().remove(PREF_NATIVE_BACKGROUND_ELAPSED).apply();
+        }
     }
 
-    private void promptResumeUnlock(Runnable onSuccess) {
-        BiometricManager biometricManager = BiometricManager.from(this);
-        int authenticators;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG
-                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK
-                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-        } else {
-            authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK;
+    /** Biometric or device-credential prompt for the lock overlay. */
+    private final class LockAuthenticator implements AppLock.Authenticator {
+        @Override
+        public boolean available() {
+            int authenticators;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG
+                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK
+                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+            } else {
+                authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK;
+            }
+            if (!NativeUnlockGate.canPrompt(BiometricManager.from(MainActivity.this)
+                    .canAuthenticate(authenticators), BiometricManager.BIOMETRIC_SUCCESS)) {
+                Log.w(TAG, "resume unlock unavailable; session remains locked (tap Unlock to retry)");
+                return false;
+            }
+            return true;
         }
-        if (!NativeUnlockGate.canPrompt(
-                biometricManager.canAuthenticate(authenticators), BiometricManager.BIOMETRIC_SUCCESS)) {
-            Log.w(TAG, "resume unlock unavailable; session remains locked (tap Unlock to retry)");
-            return;
-        }
-        Executor executor = ContextCompat.getMainExecutor(this);
-        BiometricPrompt prompt = new BiometricPrompt(
-                this,
-                executor,
-                new BiometricPrompt.AuthenticationCallback() {
-                    @Override
-                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
-                        onSuccess.run();
-                    }
 
-                    @Override
-                    public void onAuthenticationError(int errorCode, CharSequence errString) {
-                        Log.w(TAG, "resume unlock error: " + errString);
-                    }
+        @Override
+        public void authenticate(AppLock.Outcome outcome) {
+            Executor executor = ContextCompat.getMainExecutor(MainActivity.this);
+            BiometricPrompt prompt = new BiometricPrompt(
+                    MainActivity.this,
+                    executor,
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                            outcome.onSucceeded();
+                        }
 
-                    @Override
-                    public void onAuthenticationFailed() {
-                    }
-                }
-        );
+                        @Override
+                        public void onAuthenticationError(int errorCode, CharSequence errString) {
+                            Log.w(TAG, "resume unlock error: " + errString);
+                            outcome.onError();
+                        }
 
-        BiometricPrompt.PromptInfo.Builder builder = new BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Unlock Chatbot")
-                .setSubtitle("Confirm with fingerprint or device PIN");
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            builder.setAllowedAuthenticators(
-                    BiometricManager.Authenticators.BIOMETRIC_STRONG
-                            | BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                        @Override
+                        public void onAuthenticationFailed() {
+                            outcome.onFailed();
+                        }
+                    }
             );
-        } else {
-            builder.setDeviceCredentialAllowed(true);
+
+            BiometricPrompt.PromptInfo.Builder builder = new BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Unlock Chatbot")
+                    .setSubtitle("Confirm with fingerprint or device PIN");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                | BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                );
+            } else {
+                builder.setDeviceCredentialAllowed(true);
+            }
+            prompt.authenticate(builder.build());
         }
-        prompt.authenticate(builder.build());
     }
 
-    private void unlockApp() {
-        isLocked = false;
-        backgroundedAt = 0;
-        getPreferences(MODE_PRIVATE).edit()
-                .remove(PREF_NATIVE_BACKGROUND_ELAPSED)
-                .putBoolean(PREF_NATIVE_UNLOCK_REQUIRED, false)
-                .apply();
-        if (lockOverlay != null) {
-            lockOverlay.setVisibility(View.GONE);
+    /** View effects of an authenticated unlock. */
+    private final class LockUi implements AppLock.Ui {
+        @Override
+        public void showUnlocked() {
+            if (lockOverlay != null) {
+                lockOverlay.setVisibility(View.GONE);
+            }
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().setVisibility(View.VISIBLE);
+            }
+            updateProxyServerButton();
+            updateWindowSecurity(hasWindowFocus());
         }
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            getBridge().getWebView().setVisibility(View.VISIBLE);
+
+        @Override
+        public void openLogin() {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().loadUrl(resolveServerUrl() + "/login");
+            }
         }
-        updateProxyServerButton();
-        updateWindowSecurity(hasWindowFocus());
     }
 
     private void updateWindowSecurity(boolean hasFocus) {
         runOnUiThread(() -> {
-            if (isLocked || !hasFocus) {
+            if (appLock.requiresSecureWindow(hasFocus)) {
                 getWindow().setFlags(
                     WindowManager.LayoutParams.FLAG_SECURE,
                     WindowManager.LayoutParams.FLAG_SECURE

@@ -2,7 +2,6 @@ use std::{
     env,
     fs::File,
     io::Write,
-    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -15,21 +14,10 @@ use chatbot_core::{
     user_store::UserStore,
 };
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::json;
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn update_session_cookie<B>(cookie_slot: &mut Option<String>, response: &Response<B>) {
     if let Some(raw) = response
@@ -44,7 +32,7 @@ fn update_session_cookie<B>(cookie_slot: &mut Option<String>, response: &Respons
 #[tokio::test]
 async fn edit_message_via_regenerate_endpoint() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -127,9 +115,7 @@ async fn edit_message_via_regenerate_endpoint() {
 
     let home_body = to_bytes(home_response.into_body(), 256 * 1024).await.unwrap();
     let home_text = std::str::from_utf8(&home_body).unwrap();
-    let csrf_token = CSRF_META_RE
-        .captures(home_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_text)
         .expect("csrf token in page");
 
     let enc_key = common::derive_encryption_key_header(USERNAME, PASSWORD);
@@ -224,7 +210,7 @@ async fn edit_message_via_regenerate_endpoint() {
 #[tokio::test]
 async fn stop_mid_generation_then_edit_last_message_succeeds() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
 
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
@@ -308,9 +294,7 @@ async fn stop_mid_generation_then_edit_last_message_succeeds() {
         .await
         .unwrap();
     let home_text = std::str::from_utf8(&home_body).unwrap();
-    let csrf_token = CSRF_META_RE
-        .captures(home_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(home_text)
         .expect("csrf token in page");
 
     let enc_key = common::derive_encryption_key_header(USERNAME, PASSWORD);

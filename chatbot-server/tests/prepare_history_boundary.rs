@@ -6,10 +6,7 @@
 //! system prompt is oversized it saves the invalid-input message as a turn.
 //! Prepare-path `NotFound` stays a 400 (unlike the general history 404).
 
-use std::{
-    env,
-    sync::{Mutex, OnceLock},
-};
+use std::env;
 
 use axum::{
     body::{to_bytes, Body},
@@ -21,21 +18,10 @@ use chatbot_server::{
     http_error::map_prepare_history_err, test_instrumentation::take_error_count,
 };
 use chatbot_server::resolve_static_root;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
-
-static CSRF_META_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 fn write_user(workspace: &common::TestWorkspace, username: &str, password: &str) {
     let hashed = bcrypt::hash(password, bcrypt::DEFAULT_COST).expect("hash password");
@@ -136,9 +122,7 @@ async fn login_user(
     let home_body = to_bytes(home.into_body(), 256 * 1024)
         .await
         .expect("home body");
-    let csrf = CSRF_META_RE
-        .captures(std::str::from_utf8(&home_body).expect("home utf8"))
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(std::str::from_utf8(&home_body).expect("home utf8"))
         .expect("csrf token meta");
 
     let enc_key = common::derive_encryption_key_header(username, password);
@@ -220,7 +204,7 @@ fn assert_saved_turn(status: StatusCode, content_type: &str, text: &str, expecte
 #[tokio::test]
 async fn chat_missing_set_saved_as_chat_turn_and_releases_lock() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     write_user(&workspace, "hist_missing_chat", "HistM1ssing!");
@@ -267,7 +251,7 @@ async fn chat_missing_set_saved_as_chat_turn_and_releases_lock() {
 #[tokio::test]
 async fn regenerate_missing_set_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     write_user(&workspace, "hist_missing_regen", "HistM1ssing!");
@@ -291,7 +275,7 @@ async fn regenerate_missing_set_saved_as_chat_turn() {
 #[tokio::test]
 async fn chat_wrong_key_returns_raw401() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     write_user(&workspace, "hist_wrong_key", "HistM1ssing!");
@@ -321,7 +305,7 @@ async fn chat_wrong_key_returns_raw401() {
 #[tokio::test]
 async fn chat_oversized_system_prompt_saved_as_chat_turn() {
     common::init_tracing();
-    let _guard = test_mutex().lock().unwrap();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     write_user(&workspace, "hist_big_prompt", "HistM1ssing!");

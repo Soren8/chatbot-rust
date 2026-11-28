@@ -61,11 +61,8 @@ async fn create_saved_set(app: &axum::Router, username: &str, key: &str) {
         .unwrap();
     let home_body = to_bytes(home.into_body(), 512 * 1024).await.unwrap();
     let home_html = std::str::from_utf8(&home_body).unwrap();
-    let csrf = regex::Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#)
-        .unwrap()
-        .captures(home_html)
-        .and_then(|captures| captures.get(1).map(|value| value.as_str()))
-        .expect("home CSRF token");
+    let csrf = chatbot_test_support::extract_meta_csrf_token(home_html).expect("home CSRF token");
+    let csrf = csrf.as_str();
     let created = app
         .clone()
         .oneshot(

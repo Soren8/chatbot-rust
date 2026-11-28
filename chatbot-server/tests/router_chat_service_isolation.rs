@@ -12,7 +12,7 @@
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use axum::{
@@ -31,23 +31,11 @@ use chatbot_server::{
     build_router_with_services, identity::RequestIdentity, resolve_static_root,
     services::AppServices,
 };
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
 
 mod common;
-
-fn test_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    test_mutex()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn disable_rate_limits() {
     env::set_var("RATE_LIMIT_PER_USER_PER_MINUTE", "0");
@@ -81,13 +69,6 @@ fn session_pair(response: &axum::http::Response<Body>) -> String {
         .map(common::extract_cookie)
         .find(|pair| pair.starts_with("session="))
         .expect("session cookie present")
-}
-
-fn csrf_from_home(html: &str) -> String {
-    let re = Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).expect("csrf regex");
-    re.captures(html)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("home csrf token present")
 }
 
 struct OwnedSetup {
@@ -225,7 +206,7 @@ async fn login_owned(app: &Router, username: &str, password: &str) -> (String, S
     let home_body = axum::body::to_bytes(home.into_body(), 512 * 1024)
         .await
         .expect("read home");
-    let csrf = csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
+    let csrf = common::csrf_from_home(std::str::from_utf8(&home_body).expect("utf8"));
     (cookie, csrf)
 }
 
@@ -352,7 +333,7 @@ async fn post_regenerate(
 #[tokio::test]
 async fn owned_routers_isolate_chat_history_for_same_username() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -475,7 +456,7 @@ async fn owned_routers_isolate_chat_history_for_same_username() {
 #[tokio::test]
 async fn owned_routers_isolate_memory_reset_and_regenerate() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -614,7 +595,7 @@ async fn owned_routers_isolate_memory_reset_and_regenerate() {
 #[tokio::test]
 async fn scoped_saved_error_turn_persists_only_correct_owner() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -718,7 +699,7 @@ async fn scoped_saved_error_turn_persists_only_correct_owner() {
 #[tokio::test]
 async fn owned_chat_cancel_before_first_poll_releases_without_persisting() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
     let _workspace = common::TestWorkspace::with_openai_provider();
     disable_rate_limits();
@@ -793,7 +774,7 @@ async fn owned_chat_cancel_before_first_poll_releases_without_persisting() {
 #[tokio::test]
 async fn owned_services_purge_leaves_global_chat_uninitialized() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
 
     {
         env::set_var("SECRET_KEY", "integration_test_secret");
@@ -895,7 +876,7 @@ async fn get_deep_health(app: &Router) -> (StatusCode, Value) {
 #[tokio::test]
 async fn owned_deep_health_uses_scoped_history_with_stub_voice() {
     common::init_tracing();
-    let _guard = lock_tests();
+    let _guard = chatbot_test_support::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
 
     let (addr, shutdown, handle) = spawn_health_stub().await;

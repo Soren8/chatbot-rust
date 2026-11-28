@@ -236,6 +236,40 @@ function makeRenderer(overrides) {
       'data:image/png;base64,aGk=');
   });
 
+  check('lightbox sources are rebuilt from validated segments, not passed through', () => {
+    const { renderer } = makeRenderer({});
+    assert.equal(
+      renderer.sanitizeLightboxSrc('https://chat/history_image/abc/1/2/3?size=thumb#x'),
+      '/history_image/abc/1/2/3?size=thumb');
+    assert.equal(renderer.sanitizeLightboxSrc('/history_image/a%22b/1/2/3'), null);
+    assert.equal(renderer.sanitizeLightboxSrc('/history_image/abc/1/2/3/4'), null);
+    assert.equal(renderer.sanitizeLightboxSrc('/history_image/abc/1/2/3?size=thumb&x=1'), null);
+    assert.equal(renderer.sanitizeLightboxSrc('javascript:alert(1)'), null);
+  });
+
+  check('message edit text excludes the image payload and saving reattaches it', () => {
+    const png = 'data:image/png;base64,' + 'A'.repeat(4096);
+    const parsed = Renderer.parseUserMessageContent('Describe this\n[IMAGE:' + png + ']');
+    assert.deepEqual(parsed, { text: 'Describe this', imageSrc: png, deferred: false, hasImage: true });
+    assert.equal(Renderer.composeUserMessageContent('Describe it again', parsed.imageSrc, parsed.hasImage),
+      'Describe it again\n[IMAGE:' + png + ']');
+    assert.equal(Renderer.composeUserMessageContent('', parsed.imageSrc, true), '[IMAGE:' + png + ']');
+  });
+
+  check('stored-image placeholders survive an edit without inlining a source', () => {
+    const lazy = Renderer.parseUserMessageContent('hi [IMAGE:]');
+    assert.deepEqual(lazy, { text: 'hi', imageSrc: null, deferred: true, hasImage: true });
+    assert.equal(Renderer.composeUserMessageContent('edited', null, lazy.hasImage), 'edited\n[IMAGE:]');
+    assert.equal(Renderer.composeUserMessageContent('edited', '/history_image/s/1/0/0', false), 'edited\n[IMAGE:]');
+    const gone = Renderer.parseUserMessageContent('[IMAGE:unavailable] text');
+    assert.equal(gone.deferred, false, 'an unavailable image is not fetched');
+    assert.equal(gone.text, 'text');
+    const hostile = Renderer.parseUserMessageContent('x [IMAGE:javascript:alert(1)]');
+    assert.equal(hostile.imageSrc, null);
+    assert.equal(Renderer.composeUserMessageContent('plain', 'javascript:alert(1)', false), 'plain');
+    assert.deepEqual(Renderer.parseUserMessageContent(null), { text: '', imageSrc: null, deferred: false, hasImage: false });
+  });
+
   check('formatAiMessage escapes thinking and visible text via the real decoder', () => {
     const { renderer } = makeRenderer({});
     const out = renderer.formatAiMessage('<think>plan <b>x</b></think>Hello <script>y</script>');

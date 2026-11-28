@@ -2,6 +2,7 @@
 
 mod common;
 
+use tower::ServiceExt;
 use std::{
     env, fs,
     net::SocketAddr,
@@ -20,29 +21,14 @@ use bcrypt::{hash, DEFAULT_COST};
 use chatbot_core::user_store::{CreateOutcome, UserStore};
 use chatbot_server::{build_router, resolve_static_root};
 use chatbot_test_support::TestWorkspace;
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::{
     net::TcpListener,
     sync::{oneshot, Mutex as AsyncMutex},
 };
-use tower::ServiceExt;
-
-static TTS_TEST_MUTEX: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
-
-static META_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<meta name=\"csrf-token\" content=\"([^\"]+)\""#).expect("csrf regex")
-});
 
 const KOKORO_DEFAULT_VOICE: &str = "af_heart";
 const VOICE_SERVICE_SAMPLE_RATE: &str = "24000";
-
-fn tts_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    TTS_TEST_MUTEX
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn kokoro_test_config(voice_host: &str, voice_port: u16) -> String {
     format!(
@@ -144,36 +130,6 @@ fn begin_remote_workspace(tts_host: &str, tts_port: u16) -> TestWorkspace {
     TestWorkspace::with_config(&remote_test_config(tts_host, tts_port))
 }
 
-async fn guest_session(app: &axum::Router) -> (String, String) {
-    let home_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("GET /");
-
-    let set_cookie = home_response
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .expect("session cookie")
-        .to_owned();
-    let body_bytes = axum::body::to_bytes(home_response.into_body(), 256 * 1024)
-        .await
-        .expect("home body");
-    let body_text = std::str::from_utf8(&body_bytes).expect("utf8");
-    let csrf_token = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        .expect("csrf token");
-    (common::extract_cookie(&set_cookie), csrf_token)
-}
-
 fn seed_user(username: &str, password: &str) {
     let mut store = UserStore::new().expect("user store");
     let hashed = hash(password, DEFAULT_COST).expect("hash");
@@ -264,9 +220,7 @@ async fn login_session(app: &axum::Router, username: &str, password: &str) -> (S
         .await
         .unwrap();
     let body_text = std::str::from_utf8(&body).unwrap();
-    let csrf = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf meta token after login");
     (cookie_header, csrf)
 }
@@ -377,7 +331,7 @@ async fn spawn_voice_stub(router: Router) -> (SocketAddr, oneshot::Sender<()>, J
 #[tokio::test]
 async fn kokoro_tts_returns_wav_audio_and_allows_retry_after_transport_failure() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     let pcm = Arc::new(vec![0_u8, 1, 2, 3]);
@@ -414,9 +368,7 @@ async fn kokoro_tts_returns_wav_audio_and_allows_retry_after_transport_failure()
         .await
         .expect("read home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("home utf8");
-    let csrf_token = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token in page");
 
     let cookie_value = common::extract_cookie(&set_cookie);
@@ -594,7 +546,7 @@ async fn kokoro_tts_returns_wav_audio_and_allows_retry_after_transport_failure()
 #[tokio::test]
 async fn kokoro_tts_returns_error_when_service_fails() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let router = kokoro_error_router();
     let (addr, shutdown, handle) = spawn_voice_stub(router).await;
@@ -626,9 +578,7 @@ async fn kokoro_tts_returns_error_when_service_fails() {
         .await
         .expect("read home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("home utf8");
-    let csrf_token = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token in page");
 
     let cookie_value = common::extract_cookie(&set_cookie);
@@ -715,7 +665,7 @@ async fn kokoro_tts_returns_error_when_service_fails() {
 #[tokio::test]
 async fn remote_tts_returns_clean_error_when_provider_fails() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let router = Router::new().route(
         "/api/v1/audio/speech",
@@ -735,7 +685,7 @@ async fn remote_tts_returns_clean_error_when_provider_fails() {
 
     let static_root = resolve_static_root();
     let app = build_router(static_root);
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let tts_response = app
         .clone()
@@ -791,7 +741,7 @@ async fn remote_tts_returns_clean_error_when_provider_fails() {
 #[tokio::test]
 async fn empty_after_sanitize_streams_silence_instead_of_failing_the_sentence() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     // A 500 here was deterministic (marker-only sentences sanitize to empty),
     // so the client retry storm could never fix it and each such sentence
@@ -806,7 +756,7 @@ async fn empty_after_sanitize_streams_silence_instead_of_failing_the_sentence() 
 
     let static_root = resolve_static_root();
     let app = build_router(static_root);
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     for text in ["    ", "---", "***"] {
         let response = app
@@ -875,11 +825,11 @@ async fn empty_after_sanitize_streams_silence_instead_of_failing_the_sentence() 
 #[tokio::test]
 async fn tts_access_authenticated_rejects_guest() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let _workspace = begin_kokoro_workspace_with_access("127.0.0.1", 65535, "authenticated");
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let response = app
         .oneshot(
@@ -908,7 +858,7 @@ async fn tts_access_authenticated_rejects_guest() {
 #[tokio::test]
 async fn tts_access_premium_rejects_free_user() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let _workspace = begin_kokoro_workspace_with_access("127.0.0.1", 65535, "premium");
     let app = build_router(resolve_static_root());
@@ -943,7 +893,7 @@ async fn tts_access_premium_rejects_free_user() {
 #[tokio::test]
 async fn tts_access_premium_allows_premium_user() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     let pcm = Arc::new(vec![0_u8, 1, 2, 3]);
@@ -1003,7 +953,7 @@ async fn tts_access_premium_allows_premium_user() {
 
 #[tokio::test]
 async fn authenticated_legacy_tts_requires_valid_user_key() {
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = begin_kokoro_workspace("127.0.0.1", 65535);
     let app = build_router(resolve_static_root());
     seed_user("legacytts", "password123");
@@ -1033,7 +983,7 @@ async fn authenticated_legacy_tts_requires_valid_user_key() {
 #[tokio::test]
 async fn unauthenticated_api_tts_routes_are_gone() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = begin_kokoro_workspace("127.0.0.1", 65535);
     let app = build_router(resolve_static_root());
 
@@ -1063,7 +1013,7 @@ async fn unauthenticated_api_tts_routes_are_gone() {
 #[tokio::test]
 async fn kokoro_strips_markdown_formatting() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     let pcm = Arc::new(vec![0_u8; 100]);
@@ -1098,9 +1048,7 @@ async fn kokoro_strips_markdown_formatting() {
         .await
         .expect("read home body");
     let body_text = std::str::from_utf8(&body_bytes).expect("home utf8");
-    let csrf_token = META_TOKEN_RE
-        .captures(body_text)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+    let csrf_token = chatbot_test_support::extract_meta_csrf_token(body_text)
         .expect("csrf token in page");
 
     let cookie_value = common::extract_cookie(&set_cookie);
@@ -1188,7 +1136,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
 /// share a thread and the capture stays isolated from parallel tests.
 #[tokio::test]
 async fn http_5xx_responses_log_error_level_with_request_context() {
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let subscriber = tracing_subscriber::fmt()
@@ -1203,7 +1151,7 @@ async fn http_5xx_responses_log_error_level_with_request_context() {
     let _workspace = begin_kokoro_workspace(&addr.ip().to_string(), addr.port());
 
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let ok_response = app
         .clone()
@@ -1297,7 +1245,7 @@ async fn http_5xx_responses_log_error_level_with_request_context() {
 #[tokio::test]
 async fn remote_tts_sends_bearer_and_falls_back_to_configured_rate() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     let pcm = Arc::new(vec![0_u8; 960]);
@@ -1307,7 +1255,7 @@ async fn remote_tts_sends_bearer_and_falls_back_to_configured_rate() {
     let _workspace = begin_remote_workspace(&addr.ip().to_string(), addr.port());
 
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let tts_response = app
         .clone()
@@ -1397,10 +1345,10 @@ fn slow_kokoro_voice_router(pcm: Arc<Vec<u8>>) -> Router {
 
 #[tokio::test]
 async fn tts_admission_reuses_valid_token_and_rejects_changed_sentence() {
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
     let _workspace = begin_kokoro_workspace("127.0.0.1", 1);
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
     let mut token = None;
     for text in ["One sentence.", "One sentence.", "Different sentence."] {
         let response = app.clone().oneshot(
@@ -1423,14 +1371,14 @@ async fn tts_admission_reuses_valid_token_and_rejects_changed_sentence() {
 
 #[tokio::test]
 async fn tts_replays_all_four_native_download_attempts_without_resynthesis() {
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
     let captured = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
     let (addr, shutdown, handle) = spawn_voice_stub(kokoro_voice_router(
         captured.clone(), Arc::new(vec![0_u8; 4800]),
     )).await;
     let _workspace = begin_kokoro_workspace(&addr.ip().to_string(), addr.port());
     let app = build_router(resolve_static_root());
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
     let response = app.clone().oneshot(
         Request::builder().method(Method::POST).uri("/tts")
             .header(header::CONTENT_TYPE, "application/json")
@@ -1468,7 +1416,7 @@ async fn tts_replays_all_four_native_download_attempts_without_resynthesis() {
 #[tokio::test]
 async fn kokoro_tts_cancelled_stream_resets_generating_state() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     let pcm = Arc::new(vec![0_u8; 100]);
     let router = slow_kokoro_voice_router(pcm);
@@ -1477,7 +1425,7 @@ async fn kokoro_tts_cancelled_stream_resets_generating_state() {
 
     let static_root = resolve_static_root();
     let app = build_router(static_root);
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let tts_response = app
         .clone()
@@ -1541,7 +1489,7 @@ async fn kokoro_tts_cancelled_stream_resets_generating_state() {
 #[tokio::test]
 async fn kokoro_tts_punctuation_only_chunk_streams_silence() {
     common::init_tracing();
-    let _lock = tts_test_lock();
+    let _lock = chatbot_test_support::test_lock();
 
     // Voice stub errors if called; punctuation-only chunk must never call upstream
     let router = kokoro_error_router();
@@ -1550,7 +1498,7 @@ async fn kokoro_tts_punctuation_only_chunk_streams_silence() {
 
     let static_root = resolve_static_root();
     let app = build_router(static_root);
-    let (cookie, csrf) = guest_session(&app).await;
+    let (cookie, csrf) = common::guest_session(&app).await;
 
     let tts_response = app
         .clone()

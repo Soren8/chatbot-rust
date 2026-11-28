@@ -2,11 +2,13 @@ use chatbot_core::{config, persistence::DataPersistence, rate_limit, user_store:
 use regex::Regex;
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
-    sync::Once,
+    sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError},
 };
 use tempfile::TempDir;
-use tracing_subscriber::EnvFilter;
+use tracing::dispatcher::DefaultGuard;
+use tracing_subscriber::{fmt::MakeWriter, EnvFilter};
 
 static TRACING_INIT: Once = Once::new();
 
@@ -20,9 +22,72 @@ pub fn init_tracing() {
     });
 }
 
+/// Serialises tests that touch process-global state (cwd, env, config).
+/// A panicking test does not poison the lock for the tests after it.
+pub fn test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// INFO-and-above log output captured from the current thread.
+#[derive(Clone, Default)]
+pub struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    pub fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
+}
+
+impl Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Captures INFO+ events emitted on this thread until the guard drops.
+/// Callers must hold `test_lock()` so no other test changes callsite interest
+/// while the capture is active.
+pub fn capture_logs() -> (LogCapture, DefaultGuard) {
+    let logs = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    // Callsites first hit under a subscriber that ignored them cache `never`;
+    // a thread-local subscriber does not reset that on its own.
+    tracing::callsite::rebuild_interest_cache();
+    (logs, guard)
+}
+
 pub fn extract_csrf_token(html: &str) -> Option<String> {
     let re = Regex::new(r#"name="csrf_token" value="([^"]+)""#).unwrap();
     re.captures(html)
+        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+}
+
+/// CSRF token from the home page `<meta name="csrf-token">` tag.
+pub fn extract_meta_csrf_token(html: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"<meta name="csrf-token" content="([^"]+)""#).unwrap())
+        .captures(html)
         .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
 }
 
