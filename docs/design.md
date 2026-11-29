@@ -214,7 +214,7 @@ Optional `Idempotency-Key` operation IDs give fork mutations encrypted, owner-sc
 
 - **Voice Mode** — Default TTS provider is `kokoro`.
   - [x] Silero VAD voice activity detection on **desktop/browser** (`static/deps/vad/`, `chat.js`).
-  - [x] Native handheld Silero VAD — CPU ONNX inference on native 16 kHz PCM; the WebView consumes probability/duration metadata for the shared record-versus-interrupt policy and does not use `AudioContext`. Cough/"hey" must not stop TTS; confident speech must, on Silero confidence alone. See [mobile-apps.md](mobile-apps.md#tts-barge-in-dual-invariant-do-not-oscillate). Android Auto `VoiceScreen` stays RMS.
+  - [x] Native handheld Silero VAD — CPU ONNX inference on native 16 kHz PCM; the WebView consumes probability/duration metadata for the shared record-versus-interrupt policy and does not use `AudioContext`. Barge-in errs toward interrupting. See [mobile-apps.md](mobile-apps.md#tts-barge-in-policy). Android Auto `VoiceScreen` stays RMS.
   - [ ] Whisper Large v3 turbo.
   - [ ] Smart Turn v2 by @trydaily.
   - [x] Kokoro TTS — served by the standalone chatbot-voice repo (OpenAI-compatible `/v1/audio/speech`), the default `tts:` target. Supports per-sentence streaming (`/v1/tts/kokoro/stream`) using a thread→asyncio-queue bridge for true low-latency first audio. Default voice `af_heart`; configurable via `tts.voice`.

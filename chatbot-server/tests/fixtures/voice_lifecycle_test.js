@@ -11,8 +11,6 @@ assert(modPath, 'usage: node voice_lifecycle_test.js <static/voice-lifecycle.js>
 const L = require(modPath);
 
 assert.equal(L.TTS_LISTEN_COOLDOWN_MS, 400, 'cooldown stays 400 ms');
-assert.equal(L.BARGE_IN_FRAMES_DESKTOP, 4, 'barge needs 4 high-confidence frames');
-assert.equal(L.BARGE_IN_SPEECH_PROB, 0.85, 'barge speech prob stays 0.85');
 
 function harness(opts) {
   opts = opts || {};
@@ -137,21 +135,43 @@ function harness(opts) {
   assert.equal(h.owner.isInCooldown(), true, 'voice-mode native finish arms the cooldown');
 }
 
-// Barge frames: three high-confidence frames wait; the fourth fires once.
+// Barge gate: about 100 ms of likely speech interrupts, once.
 {
   const h = harness({ voiceMode: true });
   h.owner.stopDesktopPlayback();
   h.owner.beginDesktopPlayback({ id: 'b' });
-  assert.equal(h.owner.noteFrameProcessed(0.9), false);
-  assert.equal(h.owner.noteFrameProcessed(0.9), false);
-  assert.equal(h.owner.noteFrameProcessed(0.9), false, 'three frames must not barge in');
-  assert.equal(h.owner.noteFrameProcessed(0.9), true, 'fourth high-confidence frame barges in');
-  assert.equal(h.owner.noteFrameProcessed(0.9), false, 'counter resets after firing');
-  assert.equal(h.owner.noteFrameProcessed(0.1), false, 'low prob resets without firing');
-  assert.equal(h.owner.noteFrameProcessed(0.9), false, 'needs four again after a reset');
+  assert.equal(h.owner.noteFrameProcessed(0.6), false);
+  assert.equal(h.owner.noteFrameProcessed(0.6), false, 'two frames must not barge in');
+  assert.equal(h.owner.noteFrameProcessed(0.6), true, 'third likely-speech frame barges in');
+  assert.equal(h.owner.noteFrameProcessed(0.6), false, 'counter resets after firing');
 }
 
-// Idle frames never barge; low/silence resets the counter.
+// Speech over TTS scores unevenly: a dip costs one frame, not the whole count.
+{
+  const h = harness({ voiceMode: true });
+  h.owner.stopDesktopPlayback();
+  h.owner.beginDesktopPlayback({ id: 'dip' });
+  assert.equal(h.owner.noteFrameProcessed(0.7), false);
+  assert.equal(h.owner.noteFrameProcessed(0.7), false);
+  assert.equal(h.owner.noteFrameProcessed(0.3), false, 'a dip does not fire');
+  assert.equal(h.owner.noteFrameProcessed(0.7), false);
+  assert.equal(h.owner.noteFrameProcessed(0.7), true, 'speech resumes counting after a one-frame dip');
+}
+
+// Isolated blips separated by silence never add up.
+{
+  const h = harness({ voiceMode: true });
+  h.owner.stopDesktopPlayback();
+  h.owner.beginDesktopPlayback({ id: 'blip' });
+  for (let i = 0; i < 20; i++) {
+    assert.equal(h.owner.noteFrameProcessed(0.9), false, 'a lone frame must not barge in');
+    assert.equal(h.owner.noteFrameProcessed(0.1), false);
+    assert.equal(h.owner.noteFrameProcessed(0.1), false);
+  }
+  assert.equal(h.owner.noteFrameProcessed(0.5), false, 'the threshold itself is not speech');
+}
+
+// Idle frames never barge; silence drains the counter.
 {
   const h = harness({ voiceMode: false });
   assert.equal(h.owner.noteFrameProcessed(0.99), false, 'idle TTS must not barge in');
@@ -162,7 +182,8 @@ function harness(opts) {
   h.owner.noteFrameProcessed(0.9);
   h.owner.noteFrameProcessed(0.9);
   h.owner.noteFrameProcessed(0.1);
-  assert.deepEqual(h.owner.snapshot().bargeFrames, 0, 'non-speech resets the gate');
+  h.owner.noteFrameProcessed(0.1);
+  assert.deepEqual(h.owner.snapshot().bargeFrames, 0, 'silence drains the gate');
 }
 
 // Desktop and native share one owner; independent owners share nothing.

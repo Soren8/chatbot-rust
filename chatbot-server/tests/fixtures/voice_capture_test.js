@@ -196,29 +196,35 @@ const groups = {
       assert.equal(vad.inSpeech, true, 'speech after the cooldown starts capture');
     }],
 
-    ['short hey records without stopping TTS', () => {
+    ['a short hey interrupts TTS', () => {
       let barges = 0;
       const { vad } = readyVad(true, { onBargeIn: () => { barges++; } });
       feedFresh(vad, 0.8, 6, 1800);
       assert.equal(vad.inSpeech, true);
-      assert.equal(barges, 0);
+      assert.equal(barges, 1);
     }],
 
-    ['confident speech stops TTS on four consecutive frames above 0.85, before silence', () => {
+    ['likely speech stops TTS on the third frame above 0.5, before silence', () => {
       let barges = 0;
       const { vad } = readyVad(true, { onBargeIn: () => { barges++; } });
-      feedFresh(vad, 0.9, 3, 1300);
-      assert.equal(barges, 0, 'three confident frames do not interrupt');
-      feedFresh(vad, 0.9, 1, 1300);
-      assert.equal(barges, 1, 'fourth consecutive confident frame interrupts');
-      assert.equal(vad.inSpeech, true, 'barge-in occurs during capture, before end silence');
+      feedFresh(vad, 0.6, 2, 1300);
+      assert.equal(barges, 0, 'two frames do not interrupt');
+      feedFresh(vad, 0.6, 1, 1300);
+      assert.equal(barges, 1, 'third likely-speech frame interrupts');
     }],
 
-    ['a two-second moderate-confidence cough never stops TTS', () => {
+    ['uneven speech over TTS still interrupts within a few frames', () => {
       let barges = 0;
       const { vad } = readyVad(true, { onBargeIn: () => { barges++; } });
-      feedFresh(vad, 0.7, 62, 20000);
-      assert.equal(barges, 0, 'duration alone must not interrupt; only confidence does');
+      for (const p of [0.7, 0.4, 0.9, 0.6, 0.35, 0.8, 0.7]) feedFresh(vad, p, 1, 1300);
+      assert.equal(barges, 1);
+    }],
+
+    ['sound the model scores below 0.5 never stops TTS', () => {
+      let barges = 0;
+      const { vad } = readyVad(true, { onBargeIn: () => { barges++; } });
+      feedFresh(vad, 0.45, 62, 20000);
+      assert.equal(barges, 0, 'loudness and duration alone must not interrupt');
     }],
 
     ['idle listen records without barging in', () => {
@@ -239,7 +245,7 @@ const groups = {
 
     ['a barge-in handler error propagates to the PCM caller', () => {
       const { vad } = readyVad(true, { onBargeIn: () => { throw new Error('barge handler failed'); } });
-      feedFresh(vad, 0.9, 3, 1300);
+      feedFresh(vad, 0.9, 2, 1300);
       assert.throws(() => feedFresh(vad, 0.9, 1, 1300), /barge handler failed/);
     }],
   ],
@@ -389,15 +395,15 @@ const groups = {
 
     ['desktop barge-in uses the same confidence gate as native', async () => {
       let barges = 0;
-      const cough = await desktopVad(true, { onBargeIn: () => { barges++; } });
-      await cough.feed(0.7, 62);
-      assert.equal(barges, 0, 'a two-second moderate-confidence cough never stops TTS');
+      const noise = await desktopVad(true, { onBargeIn: () => { barges++; } });
+      await noise.feed(0.45, 62);
+      assert.equal(barges, 0, 'sound the model scores below 0.5 never stops TTS');
 
       const talk = await desktopVad(true, { onBargeIn: () => { barges++; } });
-      await talk.feed(0.9, 3);
+      await talk.feed(0.6, 2);
       assert.equal(barges, 0);
-      await talk.feed(0.9, 1);
-      assert.equal(barges, 1, 'fourth consecutive confident frame interrupts');
+      await talk.feed(0.6, 1);
+      assert.equal(barges, 1, 'third likely-speech frame interrupts');
     }],
 
     ['desktop VAD construction failure rejects with the original error', async () => {

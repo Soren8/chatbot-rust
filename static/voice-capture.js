@@ -19,7 +19,7 @@
   // - log/report/reportThrottled: nativeLog / reportVoice /
   //   reportVoiceThrottled adapters (key, windowMs, kind, message order kept)
   // - isVoiceModeActive: () => bool (voice-mode flag adapter)
-  // - onBargeIn: handleBargeIn (stop TTS only on confident speech)
+  // - onBargeIn: handleBargeIn (stop TTS)
   // - onUtteranceEnd: native utterance completion (chat runs STT upload)
   // - onUtteranceStartedAt/captureBinding: utterance start handoff (chat
   //   amend-window state and conversation binding)
@@ -37,8 +37,8 @@
 // Silero utterance gate shared by native and desktop capture. Recording
 // starts after SPEECH_START_MS of >=0.3 frames, follows 0.3/0.25 hysteresis,
 // ends after SPEECH_END_SILENCE_MS of <=0.25 frames, and is rejected under
-// SPEECH_MIN_ACTIVE_MS of speech. Barge-in is the lifecycle's confidence gate
-// (voiceLifecycle.noteFrameProcessed), never an accumulated duration.
+// SPEECH_MIN_ACTIVE_MS of speech. Barge-in is the lifecycle's own gate
+// (voiceLifecycle.noteFrameProcessed).
 function SileroUtteranceGate() {}
 
 SileroUtteranceGate.prototype._initGate = function (host) {
@@ -61,7 +61,7 @@ SileroUtteranceGate.prototype._resetSpeechCounters = function () {
 SileroUtteranceGate.prototype._onSileroFrame = function _onSileroFrame(copy, probability, durationMs) {
   var host = this._host;
   if (host.voiceLifecycle.noteFrameProcessed(probability)) {
-    host.log('VAD', 'barge-in on Silero confidence');
+    host.log('VAD', 'barge-in on Silero speech');
     host.onBargeIn();
   }
   if (this.inSpeech) {

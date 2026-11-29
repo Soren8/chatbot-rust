@@ -854,8 +854,6 @@ var voiceLifecycle = ChatVoiceLifecycle.createVoiceLifecycle({
 });
 // Thresholds are owned; chat keeps read-only aliases.
 const TTS_LISTEN_COOLDOWN_MS = ChatVoiceLifecycle.TTS_LISTEN_COOLDOWN_MS;
-const BARGE_IN_FRAMES_DESKTOP = ChatVoiceLifecycle.BARGE_IN_FRAMES_DESKTOP;
-const BARGE_IN_SPEECH_PROB = ChatVoiceLifecycle.BARGE_IN_SPEECH_PROB;
 /** In-flight desktop voice-mode STT upload; top-level so playTTS can abort it. */
 let voiceSttAbortController = null;
 /** Sentence/clip bounds live in the owned TTS playback unit; chat keeps read-only aliases. */

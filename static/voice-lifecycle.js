@@ -18,8 +18,8 @@
   // clearMessageUi, syncSendButton, isVoiceModeActive, stopNativePlayback.
 
   var TTS_LISTEN_COOLDOWN_MS = 400;
-  var BARGE_IN_FRAMES_DESKTOP = 4;
-  var BARGE_IN_SPEECH_PROB = 0.85;
+  var BARGE_IN_FRAMES = 3;
+  var BARGE_IN_SPEECH_PROB = 0.5;
 
   function createVoiceLifecycle(deps) {
     deps = deps || {};
@@ -303,8 +303,9 @@
       bargeFrames = 0;
     }
 
-    // High-confidence Silero frame gate (0.85 / 4 frames): true once when
-    // barge-in fires (counter reset), false otherwise. Idle frames reset.
+    // Barge-in gate: frames above BARGE_IN_SPEECH_PROB count up, other
+    // frames count down, so uneven speech over TTS still reaches
+    // BARGE_IN_FRAMES. True once when it fires (counter reset).
     function noteFrameProcessed(isSpeechProb) {
       if (!isTtsActive()) {
         bargeFrames = 0;
@@ -312,13 +313,13 @@
       }
       if (isSpeechProb > BARGE_IN_SPEECH_PROB) {
         bargeFrames += 1;
-        if (bargeFrames >= BARGE_IN_FRAMES_DESKTOP) {
+        if (bargeFrames >= BARGE_IN_FRAMES) {
           bargeFrames = 0;
           return true;
         }
         return false;
       }
-      bargeFrames = 0;
+      if (bargeFrames > 0) bargeFrames -= 1;
       return false;
     }
 
@@ -462,7 +463,7 @@
 
   return {
     TTS_LISTEN_COOLDOWN_MS: TTS_LISTEN_COOLDOWN_MS,
-    BARGE_IN_FRAMES_DESKTOP: BARGE_IN_FRAMES_DESKTOP,
+    BARGE_IN_FRAMES: BARGE_IN_FRAMES,
     BARGE_IN_SPEECH_PROB: BARGE_IN_SPEECH_PROB,
     createVoiceLifecycle: createVoiceLifecycle
   };
