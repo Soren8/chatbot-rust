@@ -39,23 +39,47 @@ function play(opts) {
   const state = {
     posts: [], enqueued: [], cancelled: [], beginSessions: 0, listener: null, finished: 0,
     resets: [], clears: 0, sleeps: [], messages: [], nativeStops: 0, jsonReads: 0, bodyCancels: 0,
-    endMarkers: 0,
+    endMarkers: 0, pauses: 0, resumes: 0, nativePaused: false,
   };
+  let bridge = null;
   const lifecycle = lifecycleMod.createVoiceLifecycle({
     now: () => Date.now(), createAudio: () => null, isVoiceModeActive: () => !!opts.voiceMode,
+    stopNativePlayback: () => { bridge.stop(); },
+    pauseNativePlayback: () => (typeof bridge.pause === 'function' ? bridge.pause() : null),
+    resumeNativePlayback: () => bridge.resume(),
   });
   const source = playbackSource.createMessageSource({
     sanitize: text => text, isTrackerGenerating: () => false, isTrackerLive: () => true, boundSeq: null,
   });
   source.publish({ original: (opts.sentences || ['One.']).join(' '), fallbackVisible: '' });
   source.finish();
-  const bridge = {
-    beginSession: async () => { state.beginSessions++; return { generation: state.beginSessions, maxQueuedClips: 4 }; },
+  // Fake follows the plugin contract: pause/resume report whether they acted,
+  // stop and a new session clear the pause.
+  bridge = {
+    beginSession: async () => {
+      state.beginSessions++;
+      state.nativePaused = false;
+      return { generation: state.beginSessions, maxQueuedClips: 4 };
+    },
     addListener: async (name, listener) => { state.listener = listener; return { remove() {} }; },
     enqueue: async url => { state.enqueued.push(url.split('/').pop()); },
     markEndOfQueue: async () => { state.endMarkers++; },
-    stop: async () => { state.nativeStops++; },
+    stop: async () => { state.nativeStops++; state.nativePaused = false; },
   };
+  if (!opts.oldApk) {
+    bridge.pause = async () => {
+      state.pauses++;
+      const paused = state.beginSessions > 0 && state.enqueued.length > 0;
+      if (paused) state.nativePaused = true;
+      return { paused };
+    };
+    bridge.resume = async () => {
+      state.resumes++;
+      const resumed = state.nativePaused;
+      state.nativePaused = false;
+      return { resumed };
+    };
+  }
   let sessionPromise = null;
   const deps = {
     voiceLifecycle: lifecycle,
@@ -215,6 +239,68 @@ const cases = [
     assert.equal(nativeStops, 1, 'the native AudioTrack is stopped');
     assert.equal(lifecycle.isLiveDesktop(desktopSession), false, 'desktop playback is stopped');
     assert.equal(lifecycle.isTtsActive(), false);
+  }],
+  ['barge-in pauses the native session; later sentences still queue; resume plays on', async () => {
+    const p = play({ voiceMode: true, sentences: ['One.', 'Two.', 'Three.'],
+      respond(post, n, state) { if (n === 0) post.resolve(tokenResponse(state, 'tok' + n, false)); } });
+    await flush();
+    p.emit({ type: 'started' });
+    const stopsBefore = p.state.nativeStops;
+    assert.equal(p.lifecycle.pauseForBargeIn(), true);
+    await flush();
+    assert.equal(p.state.pauses, 1);
+    assert.equal(p.state.nativePaused, true, 'the native player is paused, not stopped');
+    assert.equal(p.state.nativeStops, stopsBefore);
+    p.state.posts[1].resolve(tokenResponse(p.state, 'tok1', false));
+    p.state.posts[2].resolve(tokenResponse(p.state, 'tok2', false));
+    await flush();
+    assert.deepEqual(p.state.enqueued, ['tok0', 'tok1', 'tok2'], 'clips keep queueing during the pause');
+    assert.equal(p.lifecycle.isCurrentButton(p.button), true, 'the play button stays live');
+    assert(!p.state.resets.includes(p.button));
+    p.lifecycle.resumeAfterBargeIn();
+    await flush();
+    assert.equal(p.state.resumes, 1);
+    assert.equal(p.state.nativePaused, false);
+    p.emit({ type: 'ended' });
+    assert.equal(p.state.finished, 1, 'the resumed reply ends normally');
+    assert.equal(p.lifecycle.isTtsActive(), false);
+  }],
+  ['a stop while paused stops the native player and resets the button', async () => {
+    const p = play({ voiceMode: true, respond(post, n, state) { post.resolve(tokenResponse(state, 'tok', false)); } });
+    await flush();
+    p.lifecycle.pauseForBargeIn();
+    await flush();
+    p.lifecycle.stopAllPlayback({ preserveListen: true });
+    await flush();
+    assert(p.state.nativeStops >= 1);
+    assert.equal(p.state.nativePaused, false, 'no paused session is left behind');
+    assert(p.state.resets.includes(p.button));
+    assert.equal(p.lifecycle.isTtsActive(), false);
+    p.lifecycle.resumeAfterBargeIn();
+    await flush();
+    assert.equal(p.state.resumes, 0);
+  }],
+  ['an old APK without pause keeps the full stop', async () => {
+    const p = play({ voiceMode: true, oldApk: true,
+      respond(post, n, state) { post.resolve(tokenResponse(state, 'tok', false)); } });
+    await flush();
+    assert.equal(p.lifecycle.pauseForBargeIn(), false, 'the caller falls back to the stop');
+    assert.equal(p.lifecycle.isPausedForBargeIn(), false);
+  }],
+  ['a token renewal during the pause keeps the replacement session paused', async () => {
+    const p = play({ voiceMode: true, respond(post, n, state) { post.resolve(tokenResponse(state, 'tok' + n, false)); } });
+    await flush();
+    p.lifecycle.pauseForBargeIn();
+    await flush();
+    assert.equal(p.state.nativePaused, true);
+    p.emit({ type: 'clipConsumed', url: 'https://chat/tts_stream/tok0', outcome: 'expired' });
+    await flush();
+    assert.equal(p.state.beginSessions, 2, 'the renewal opens a new native session');
+    assert.deepEqual(p.state.enqueued, ['tok0', 'tok1']);
+    assert.equal(p.state.nativePaused, true, 'the replayed clip waits for resume');
+    p.lifecycle.resumeAfterBargeIn();
+    await flush();
+    assert.equal(p.state.nativePaused, false);
   }],
   ['native playback works outside voice mode', async () => {
     const p = play({ voiceMode: false, sentences: ['One.', 'Two.'],

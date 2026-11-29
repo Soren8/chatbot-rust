@@ -48,6 +48,14 @@ public final class NativePluginBridgeContractTest {
     }
 
     @Test
+    public void voiceTtsBridgeLetsPageJsPauseAndResumePlayback() {
+        assertEquals("barge-in pauses TTS and resumes it when the sound was not speech",
+                new TreeSet<>(Set.of("beginSession", "enqueue", "markEndOfQueue", "play", "stop",
+                        "pause", "resume")),
+                bridgeMethods(NativeVoiceTtsPlugin.class));
+    }
+
+    @Test
     public void micPermissionsResumeThroughDeclaredCallbacks() throws Exception {
         CapacitorPlugin plugin = NativeMicPlugin.class.getAnnotation(CapacitorPlugin.class);
         assertNotNull(plugin);

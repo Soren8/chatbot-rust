@@ -41,6 +41,12 @@ function rig(opts) {
   };
   const lifecycle = lifecycleMod.createVoiceLifecycle({
     now: () => s.clock, createAudio: () => null, isVoiceModeActive: () => s.active,
+    stopNativePlayback() { s.native.push('ttsStop'); },
+    pauseNativePlayback: opts.nativePause === null ? null : () => {
+      s.native.push('ttsPause');
+      return opts.nativePause ? opts.nativePause() : Promise.resolve({ paused: true });
+    },
+    resumeNativePlayback() { s.native.push('ttsResume'); return Promise.resolve({ resumed: true }); },
   });
   const chatRequests = conversationState.createChatRequestTracker();
   const nativeMic = opts.native === false ? null : {
@@ -63,7 +69,7 @@ function rig(opts) {
     createNativeBridge(registry, onError) {
       const bridge = {
         registry, onError, started: false, stops: 0, capture: false, completed: false,
-        completedBinding: null, utteranceStartedAt: 0,
+        completedBinding: null, utteranceStartedAt: 0, inSpeech: false, pcmLength: 4000,
         async start() {
           s.native.push('bridgeStart');
           const failure = startFailures.shift();
@@ -73,14 +79,20 @@ function rig(opts) {
         async stop() { bridge.stops++; },
         async reinitialize() {},
         hasSpeechCapture: () => bridge.capture,
-        takeSpeechPcm16() { bridge.capture = false; return new Int16Array(4000); },
+        takeSpeechPcm16() { bridge.capture = false; return new Int16Array(bridge.pcmLength); },
         hasCompletedSpeechCapture: () => bridge.completed,
       };
       s.bridges.push(bridge);
       return bridge;
     },
-    getUserMedia: async () => { throw new Error('desktop capture is not used in this rig'); },
-    createDesktopVAD: async () => { throw new Error('desktop capture is not used in this rig'); },
+    getUserMedia: async () => {
+      if (opts.native !== false) throw new Error('desktop capture is not used in this rig');
+      return { getTracks: () => [] };
+    },
+    createDesktopVAD: async () => {
+      if (opts.native !== false) throw new Error('desktop capture is not used in this rig');
+      return { start: async () => {}, pause() {}, destroy() {} };
+    },
     isActive: () => s.active,
     setActive(on) { s.active = on; },
     getAppData: () => s.appData,
@@ -235,8 +247,9 @@ const sessionCases = [
     assert.deepEqual(r.s.wakeLocks.map(l => l.type), ['screen']);
     r.lifecycle.beginNativePlayback({}, () => {});
     r.voiceMode.handleBargeIn();
-    assert.deepEqual(r.s.stopAlls, [{ preserveListen: true }], 'barge-in stops TTS only');
-    assert.equal(r.lifecycle.isTtsActive(), false);
+    assert.deepEqual(r.s.stopAlls, [], 'barge-in does not stop TTS');
+    assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'barge-in pauses TTS');
+    assert.equal(r.lifecycle.isTtsActive(), true);
     assert(!r.s.native.includes('exitRoute'), 'barge-in keeps the speakerphone route');
     assert.equal(r.s.wakeLocks[0].released, false, 'barge-in keeps the screen awake');
     assert.equal(r.s.active, true);
@@ -347,6 +360,21 @@ async function speak(r, text, opts) {
   } };
 }
 
+// A reply is generating and speaking natively when the barge-in gate fires;
+// `offset` is how long after the previous utterance ended this one started.
+async function bargedRig(offset, opts) {
+  const r = await startedRig(opts);
+  const first = await speak(r, '');
+  await first.respond();
+  r.chatRequests.begin();
+  r.lifecycle.beginNativePlayback({ id: 'reply' }, () => {});
+  r.lifecycle.notePlaybackStarted();
+  r.voiceMode.noteUtteranceStartedAt(r.s.clock + offset);
+  r.voiceMode.handleBargeIn();
+  await flush();
+  return r;
+}
+
 const turnsCases = [
   ['STT uploads the captured utterance with the conversation and logs the measured uplink', async () => {
     const r = await startedRig();
@@ -417,26 +445,203 @@ const turnsCases = [
     assert.deepEqual(r.s.inputs, ['hi']);
     assert.equal(r.s.sent.length, 1);
   }],
-  ['barge-in after the window stops the reply immediately; inside it only TTS stops', async () => {
-    const late = await startedRig();
-    const first = await speak(late, '');
-    await first.respond();
-    late.chatRequests.begin();
-    late.voiceMode.noteUtteranceStartedAt(late.s.clock + 2001);
-    late.voiceMode.handleBargeIn();
-    assert.equal(late.s.finalized, 1, 'speech after the window ends the reply without waiting for STT');
-    assert.equal(late.s.activityStops, 1);
-    assert.deepEqual(late.s.stopAlls, [{ preserveListen: true }]);
-
-    const quick = await startedRig();
-    const again = await speak(quick, '');
-    await again.respond();
-    quick.chatRequests.begin();
-    quick.voiceMode.noteUtteranceStartedAt(quick.s.clock + 1999);
-    quick.voiceMode.handleBargeIn();
+  ['barge-in pauses TTS and keeps the reply; speech after the window then stops TTS and interrupts', async () => {
+    const late = await bargedRig(2001);
+    assert.equal(late.s.finalized, 0, 'the reply is not cancelled on the gate alone');
+    assert.equal(late.s.activityStops, 0, 'the generation keeps running');
+    assert.equal(late.chatRequests.isGenerating(), true);
+    assert.deepEqual(late.s.stopAlls, [], 'TTS is paused, not stopped');
+    assert.equal(late.lifecycle.isPausedForBargeIn(), true);
+    assert(late.s.native.includes('ttsPause'), 'the native player is paused');
+    const turn = await speak(late, 'new topic');
+    await turn.respond();
+    assert.equal(late.s.activityStops, 1, 'confirmed speech stops the generation');
+    assert.equal(late.s.finalized, 1, 'confirmed speech after the window ends the reply');
+    assert.equal(late.chatRequests.isGenerating(), false);
+    assert.deepEqual(late.s.stopAlls, [{ preserveListen: true }], 'one full stop, listening kept open');
+    assert.equal(late.lifecycle.isPausedForBargeIn(), false);
+    assert.equal(late.lifecycle.isTtsActive(), false, 'the paused session is ended, not left paused');
+    assert(late.s.native.indexOf('ttsStop') > late.s.native.indexOf('ttsPause'), 'the native player is stopped');
+    assert(!late.s.native.includes('ttsResume'));
+    assert.deepEqual(late.s.inputs, ['new topic']);
+    assert.equal(late.s.sent.length, 1);
+    assert.equal(late.runTimers(t => t.ms === VoiceMode.VOICE_BARGE_IN_RESUME_MS), 0, 'the resume check is cancelled');
+  }],
+  ['barge-in inside the amend window pauses; the confirmed add-on amends the live turn', async () => {
+    const quick = await bargedRig(1999);
+    assert.equal(quick.s.finalized, 0);
+    assert.equal(quick.s.activityStops, 0);
+    assert.deepEqual(quick.s.stopAlls, []);
+    const turn = await speak(quick, 'and blue');
+    await turn.respond();
+    assert.equal(quick.s.activityStops, 1);
     assert.equal(quick.s.finalized, 0, 'a quick add-on keeps the reply for amending');
-    assert.equal(quick.chatRequests.isGenerating(), true);
-    assert.deepEqual(quick.s.stopAlls, [{ preserveListen: true }]);
+    assert.equal(quick.s.quietAborts, 1, 'the replaced /chat is aborted quietly');
+    assert.deepEqual(quick.s.stopAlls[0], { preserveListen: true });
+    assert.equal(quick.lifecycle.isTtsActive(), false);
+    quick.runTimers(t => t.ms === 350);
+    assert.deepEqual(quick.s.amends, ['and blue']);
+    assert.deepEqual(quick.s.sent, [], 'the live pair regenerates instead of sending');
+  }],
+  ['no utterance shortly after the gate resumes TTS', async () => {
+    const r = await bargedRig(2001);
+    const wait = VoiceMode.VOICE_BARGE_IN_RESUME_MS;
+    assert(wait >= 120 && wait <= 1000, 'the wait covers the 120 ms start gate and stays short: ' + wait);
+    assert.equal(r.runTimers(t => t.ms === wait), 1);
+    await flush();
+    assert.equal(r.lifecycle.isPausedForBargeIn(), false);
+    assert(r.s.native.includes('ttsResume'), 'the native player resumes');
+    assert(!r.s.native.includes('ttsStop'));
+    assert.equal(r.lifecycle.isTtsActive(), true, 'the reply keeps playing');
+    assert.equal(r.s.finalized, 0);
+    assert.equal(r.chatRequests.isGenerating(), true);
+
+    const talking = await bargedRig(2001);
+    talking.s.bridges[0].inSpeech = true;
+    talking.runTimers(t => t.ms === wait);
+    await flush();
+    assert.equal(talking.lifecycle.isPausedForBargeIn(), true, 'an utterance in progress holds the pause');
+  }],
+  ['an utterance rejected as too short resumes TTS', async () => {
+    const r = await bargedRig(2001);
+    const bridge = r.s.bridges[0];
+    bridge.inSpeech = true;
+    r.runTimers(t => t.ms === VoiceMode.VOICE_BARGE_IN_RESUME_MS);
+    bridge.inSpeech = false;
+    r.voiceMode.noteUtteranceRejected();
+    await flush();
+    assert.equal(r.lifecycle.isPausedForBargeIn(), false);
+    assert(r.s.native.includes('ttsResume'));
+    assert.equal(r.s.finalized, 0);
+  }],
+  ['STT skipped as too short resumes TTS', async () => {
+    const r = await bargedRig(2001);
+    r.s.bridges[0].pcmLength = 100;
+    r.s.bridges[0].capture = true;
+    await r.voiceMode.handleSpeechEnd(undefined, binding);
+    await flush();
+    assert.equal(r.s.sttCalls.length, 1, 'only the earlier turn reached STT');
+    assert.equal(r.lifecycle.isPausedForBargeIn(), false);
+    assert(r.s.native.includes('ttsResume'));
+  }],
+  ['empty STT text resumes TTS', async () => {
+    const r = await bargedRig(2001);
+    const turn = await speak(r, '');
+    assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'held while STT is in flight');
+    r.runTimers(t => t.ms === VoiceMode.VOICE_BARGE_IN_RESUME_MS);
+    assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'the timer does not resume over STT in flight');
+    await turn.respond();
+    assert.equal(r.lifecycle.isPausedForBargeIn(), false);
+    assert(r.s.native.includes('ttsResume'));
+    assert.deepEqual(r.s.stopAlls, []);
+    assert.equal(r.s.finalized, 0);
+  }],
+  ['failed or discarded STT resumes TTS', async () => {
+    const failed = await bargedRig(2001);
+    const turn = await speak(failed, '');
+    turn.call.reject(new Error('request failed (502)'));
+    await turn.pending;
+    await flush();
+    assert.equal(failed.lifecycle.isPausedForBargeIn(), false);
+    assert(failed.s.native.includes('ttsResume'));
+
+    const discarded = await bargedRig(2001);
+    const moved = { setId: 'set-A' };
+    const late = await speak(discarded, 'too late', { binding: moved });
+    moved.live = false;
+    await late.respond();
+    assert.deepEqual(discarded.s.sent, []);
+    assert.equal(discarded.lifecycle.isPausedForBargeIn(), false);
+    assert(discarded.s.native.includes('ttsResume'));
+  }],
+  ['a second utterance holds the pause past an empty first result', async () => {
+    const r = await bargedRig(2001);
+    const bridge = r.s.bridges[0];
+    const turn = await speak(r, '');
+    bridge.inSpeech = true;
+    await turn.respond();
+    assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'speech still in progress decides');
+    bridge.inSpeech = false;
+    bridge.capture = true;
+    bridge.completed = true;
+    r.voiceMode.noteUtteranceRejected();
+    assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'a completed utterance waiting for STT decides');
+
+    const queued = await bargedRig(2001);
+    const qb = queued.s.bridges[0];
+    const first = await speak(queued, '');
+    qb.capture = true;
+    qb.completed = true;
+    qb.completedBinding = binding;
+    await first.respond();
+    assert.equal(queued.lifecycle.isPausedForBargeIn(), true, 'queued follow-up utterance holds the pause');
+    qb.completed = false;
+    queued.runTimers(t => t.ms === 0);
+    await flush();
+    const followUp = queued.s.sttCalls[queued.s.sttCalls.length - 1];
+    assert.notEqual(followUp, first.call, 'the follow-up reached STT');
+    followUp.resolve({ status: 200, responseText: JSON.stringify({ text: 'stop please' }) });
+    await flush();
+    assert.equal(queued.lifecycle.isTtsActive(), false, 'the follow-up speech stops TTS');
+    assert.deepEqual(queued.s.inputs, ['stop please']);
+  }],
+  ['desktop: an open utterance holds the pause until its outcome', async () => {
+    const r = await startedRig({ native: false });
+    r.lifecycle.beginDesktopPlayback({ id: 'reply' });
+    r.voiceMode.noteUtteranceStartedAt(r.s.clock);
+    r.voiceMode.handleBargeIn();
+    assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'desktop TTS pauses');
+    r.runTimers(t => t.ms === VoiceMode.VOICE_BARGE_IN_RESUME_MS);
+    assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'the open utterance decides');
+    const pending = r.voiceMode.handleSpeechEnd(new Float32Array(8000), binding);
+    await flush();
+    r.s.sttCalls[0].resolve({ status: 200, responseText: JSON.stringify({ text: '' }) });
+    await pending;
+    assert.equal(r.lifecycle.isPausedForBargeIn(), false, 'empty STT resumes desktop TTS');
+    assert.equal(r.lifecycle.isTtsActive(), true);
+
+    const rejected = await startedRig({ native: false });
+    rejected.lifecycle.beginDesktopPlayback({ id: 'reply' });
+    rejected.voiceMode.noteUtteranceStartedAt(rejected.s.clock);
+    rejected.voiceMode.handleBargeIn();
+    rejected.voiceMode.noteUtteranceRejected();
+    assert.equal(rejected.lifecycle.isPausedForBargeIn(), false, 'a rejected desktop utterance resumes');
+  }],
+  ['an old APK without native pause stops TTS on the gate as before', async () => {
+    const old = await bargedRig(2001, { nativePause: null });
+    assert.deepEqual(old.s.stopAlls, [{ preserveListen: true }]);
+    assert.equal(old.s.activityStops, 1);
+    assert.equal(old.s.finalized, 1, 'outside the window the reply ends at once');
+    assert.equal(old.lifecycle.isPausedForBargeIn(), false);
+
+    const refused = await bargedRig(2001, { nativePause: () => Promise.reject(new Error('not implemented')) });
+    await flush();
+    assert.deepEqual(refused.s.stopAlls, [{ preserveListen: true }], 'a rejected pause falls back to the stop');
+    assert.equal(refused.s.finalized, 1);
+    assert.equal(refused.lifecycle.isTtsActive(), false);
+
+    const idle = await bargedRig(1999, { nativePause: () => Promise.resolve({ paused: false }) });
+    await flush();
+    assert.deepEqual(idle.s.stopAlls, [{ preserveListen: true }], 'nothing paused falls back to the stop');
+    assert.equal(idle.s.finalized, 0, 'inside the window the reply is kept for amending');
+  }],
+  ['stop while paused ends TTS and never resumes it', async () => {
+    const r = await bargedRig(2001);
+    r.voiceMode.stop();
+    assert.equal(r.lifecycle.isPausedForBargeIn(), false);
+    assert.equal(r.lifecycle.isTtsActive(), false);
+    assert(r.s.native.includes('ttsStop'));
+    r.runTimers();
+    await flush();
+    assert(!r.s.native.includes('ttsResume'), 'no resume after voice mode stopped');
+
+    const button = await bargedRig(2001);
+    button.lifecycle.stopAllPlayback();
+    assert.equal(button.lifecycle.isTtsActive(), false, 'the Stop button ends the paused reply');
+    assert.equal(button.lifecycle.isInCooldown(), true, 'manual stop arms the listen cooldown as before');
+    button.runTimers(t => t.ms === VoiceMode.VOICE_BARGE_IN_RESUME_MS);
+    await flush();
+    assert(!button.s.native.includes('ttsResume'), 'the resume check finds nothing to resume');
   }],
   ['an utterance completed during STT is uploaded next; an unfinished one is not', async () => {
     const r = await startedRig();

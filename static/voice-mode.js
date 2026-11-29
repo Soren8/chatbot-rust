@@ -33,6 +33,12 @@
   // finalizeInterruptedReply(), stopActivity().
 
   var VOICE_AMEND_WINDOW_MS = 2000;
+  // After a barge-in pause, resume TTS if no utterance has begun by then.
+  // Speech that fired the gate needs SPEECH_START_MS (120 ms) of >=0.3
+  // scores to begin one; frames between 0.25 and 0.3 neither add nor reset
+  // that evidence, and native PCM reaches the page in bursts, so allow a
+  // dozen 32 ms frames on top. A cough stays a short gap.
+  var VOICE_BARGE_IN_RESUME_MS = 500;
 
   // Release native capture, route and playback left by a replaced document.
   function releaseNativeVoice(nativeMic, nativeTts) {
@@ -60,6 +66,9 @@
     var pendingVoiceAmend = '';
     var voiceAmendTimer = null;
     var pendingVoiceBinding = null;
+    var bargeResumeTimer = null;
+    // Desktop utterance in progress (native reads the bridge's own state).
+    var desktopUtteranceOpen = false;
 
     var registry = {
       isCurrent: function (inst) { return nativeMicBridge === inst; },
@@ -354,6 +363,7 @@
       }
       exitVoiceRoute();
       deps.voiceLifecycle.resetBargeFrames();
+      desktopUtteranceOpen = false;
       lastVoiceSpeechEndedAt = 0;
       lastVoiceUtteranceStartedAt = 0;
       persistWanted(false);
@@ -397,7 +407,8 @@
       deps.syncSendButtonState();
     }
 
-    function handleBargeIn() {
+    // Full barge-in stop, used when TTS cannot be paused (older APK).
+    function stopForBargeIn() {
       deps.stopActivity();
       deps.stopAllTtsPlayback({ preserveListen: true });
       var endedAt = lastVoiceSpeechEndedAt || 0;
@@ -405,6 +416,50 @@
       if (endedAt && (startedAt - endedAt) > VOICE_AMEND_WINDOW_MS) {
         interruptReplyForNewTurn({ ttsAlreadyStopped: true });
       }
+    }
+
+    function clearBargeResumeTimer() {
+      if (bargeResumeTimer) {
+        deps.clearTimeout(bargeResumeTimer);
+        bargeResumeTimer = null;
+      }
+    }
+
+    // The gate pauses TTS; the utterance outcome decides. Confirmed speech
+    // stops it in submitUtterance; anything else resumes it.
+    function handleBargeIn() {
+      if (!deps.voiceLifecycle.pauseForBargeIn(stopForBargeIn)) {
+        stopForBargeIn();
+        return;
+      }
+      deps.reportVoice('VOICE', 'barge-in: TTS paused');
+      clearBargeResumeTimer();
+      bargeResumeTimer = deps.setTimeout(function () {
+        bargeResumeTimer = null;
+        resumeAfterNonSpeech('no utterance');
+      }, VOICE_BARGE_IN_RESUME_MS);
+    }
+
+    function utteranceInProgress() {
+      if (nativeMicBridge) {
+        return !!nativeMicBridge.inSpeech
+          || !!(nativeMicBridge.hasCompletedSpeechCapture && nativeMicBridge.hasCompletedSpeechCapture());
+      }
+      return desktopUtteranceOpen;
+    }
+
+    // Resume only once nothing pending can still turn out to be speech.
+    function resumeAfterNonSpeech(reason) {
+      if (!deps.voiceLifecycle.isPausedForBargeIn()) return;
+      if (utteranceInProgress() || vadSttInProgress) return;
+      clearBargeResumeTimer();
+      deps.voiceLifecycle.resumeAfterBargeIn();
+      deps.reportVoice('VOICE', 'barge-in: TTS resumed (' + reason + ')');
+    }
+
+    function noteUtteranceRejected() {
+      desktopUtteranceOpen = false;
+      resumeAfterNonSpeech('utterance too short');
     }
 
     function queueContinuation(text, binding) {
@@ -460,14 +515,22 @@
       tryRegen(0);
     }
 
+    // True when the text was routed (sent, amended or queued).
     function submitUtterance(text, timing, binding) {
-      if (!deps.isLiveVoiceBinding(binding)) return;
+      if (!deps.isLiveVoiceBinding(binding)) return false;
       text = (text || '').trim();
-      if (!text) return;
+      if (!text) return false;
       timing = timing || {};
       var lastUser = deps.lastUserMessage();
       var generating = deps.chatRequests.isGenerating() || deps.isSendButtonGenerating();
       var ttsActive = deps.voiceLifecycle.hasActiveVoiceSession();
+      // Confirmed speech after a barge-in pause: the stop the gate used to do.
+      var bargePaused = deps.voiceLifecycle.isPausedForBargeIn();
+      if (bargePaused) {
+        clearBargeResumeTimer();
+        deps.stopActivity();
+        deps.stopAllTtsPlayback({ preserveListen: true });
+      }
       if (deps.voiceText.shouldAmendLastVoiceTurn({
         lastUserExists: !!lastUser,
         generating: generating,
@@ -476,18 +539,20 @@
         utteranceStartedAt: timing.utteranceStartedAt
       }, VOICE_AMEND_WINDOW_MS)) {
         queueContinuation(text, binding);
-        return;
+        return true;
       }
       if (generating || ttsActive) {
-        interruptReplyForNewTurn();
+        interruptReplyForNewTurn({ ttsAlreadyStopped: bargePaused });
       }
       deps.setUserInput(text);
       deps.sendMessage();
       deps.scrollToBottom();
+      return true;
     }
 
     async function handleSpeechEnd(vadAudio, binding) {
       binding = binding || (nativeMicBridge && nativeMicBridge.completedBinding);
+      desktopUtteranceOpen = false;
       console.log('[VAD] handleSpeechEnd called, vadSttInProgress=', vadSttInProgress);
       if (vadSttInProgress) {
         // A stuck flag deadlocks voice with the button green; make it visible.
@@ -516,6 +581,7 @@
       if (voiceModeVAD) voiceModeVAD.pause();
 
       var nativeAudio = deps.nativeAudio;
+      var routed = false;
       try {
         var audioPayload;
         if (nativeMicBridge && nativeMicBridge.hasSpeechCapture()) {
@@ -567,7 +633,7 @@
         if (text && deps.isActive()
             && sessionGeneration === voiceModeSessionGeneration && deps.isLiveVoiceBinding(binding)) {
           deps.reportVoice('VOICE', 'STT ok textLen=' + text.length);
-          submitUtterance(text, {
+          routed = submitUtterance(text, {
             lastSpeechEndedAt: prevSpeechEndedAt,
             utteranceStartedAt: utteranceStartedAt
           }, binding);
@@ -587,6 +653,7 @@
       } finally {
         if (sessionGeneration === voiceModeSessionGeneration) {
           vadSttInProgress = false;
+          if (!routed) resumeAfterNonSpeech('no speech in utterance');
         }
         if (deps.isActive() && sessionGeneration === voiceModeSessionGeneration) {
           await reinitializeVAD();
@@ -620,6 +687,7 @@
 
     function noteUtteranceStartedAt(ts) {
       lastVoiceUtteranceStartedAt = ts;
+      desktopUtteranceOpen = true;
     }
 
     function nativeBridge() {
@@ -640,6 +708,7 @@
       handleSpeechEnd: handleSpeechEnd,
       onVisibilityChange: onVisibilityChange,
       noteUtteranceStartedAt: noteUtteranceStartedAt,
+      noteUtteranceRejected: noteUtteranceRejected,
       nativeBridge: nativeBridge,
       isWanted: isWanted,
       persistWanted: persistWanted,
@@ -662,6 +731,7 @@
 
   return {
     VOICE_AMEND_WINDOW_MS: VOICE_AMEND_WINDOW_MS,
+    VOICE_BARGE_IN_RESUME_MS: VOICE_BARGE_IN_RESUME_MS,
     releaseNativeVoice: releaseNativeVoice,
     ensureNativeMicPermission: ensureNativeMicPermission,
     createVoiceMode: createVoiceMode

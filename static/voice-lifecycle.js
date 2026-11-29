@@ -15,7 +15,9 @@
   //
   // Explicit callbacks only (no window/document access):
   // now, createAudio, createAbortController, revokeUrl, resetPlayButton,
-  // clearMessageUi, syncSendButton, isVoiceModeActive, stopNativePlayback.
+  // clearMessageUi, syncSendButton, isVoiceModeActive, stopNativePlayback,
+  // pauseNativePlayback() -> promise {paused} | null when unsupported,
+  // resumeNativePlayback() -> promise {resumed}.
 
   var TTS_LISTEN_COOLDOWN_MS = 400;
   var BARGE_IN_FRAMES = 3;
@@ -41,6 +43,8 @@
     var syncSendButtonFn = (typeof deps.syncSendButton === 'function') ? deps.syncSendButton : function () {};
     var isVoiceModeActiveFn = (typeof deps.isVoiceModeActive === 'function') ? deps.isVoiceModeActive : function () { return false; };
     var stopNativePlaybackFn = (typeof deps.stopNativePlayback === 'function') ? deps.stopNativePlayback : function () {};
+    var pauseNativePlaybackFn = (typeof deps.pauseNativePlayback === 'function') ? deps.pauseNativePlayback : function () { return null; };
+    var resumeNativePlaybackFn = (typeof deps.resumeNativePlayback === 'function') ? deps.resumeNativePlayback : function () { return Promise.resolve({ resumed: false }); };
 
     var currentAudio = null;
     var currentButton = null;
@@ -56,6 +60,8 @@
     var nativeGeneration = 0;
     var stopAllBusy = false;
     var activeClips = new Set();
+    // Barge-in pause: { native, generation, settled, wasPlaying, held[] }.
+    var bargePause = null;
 
     function voiceModeActive() {
       return !!isVoiceModeActiveFn();
@@ -133,7 +139,13 @@
       } catch (e) { /* ignore */ }
     }
 
+    // Ending playback drops the pause and any held clip starts.
+    function clearBargePause() {
+      bargePause = null;
+    }
+
     function stopDesktopPlayback() {
+      clearBargePause();
       try { cancelDesktopClips(); } catch (e) { /* ignore */ }
       desktopSession += 1;
       if (desktopAbort) {
@@ -153,6 +165,7 @@
     }
 
     function completeDesktopPlayback(button) {
+      clearBargePause();
       clearPreloads();
       currentAudio = null;
       currentButton = null;
@@ -233,6 +246,7 @@
     // generation. Queue teardown (observer, tokens, abort) stays in the
     // pump's stop closure passed here.
     function beginNativePlayback(button, stopFn) {
+      clearBargePause();
       var generation = nativeGeneration;
       sessionActive = true;
       playing = false;
@@ -252,6 +266,7 @@
       var onEnded = callbacks && callbacks.onEnded;
       var cleanup = callbacks && callbacks.cleanup;
       if (typeof onEnded === 'function') onEnded();
+      clearBargePause();
       playing = false;
       sessionActive = false;
       if (currentAudio && currentAudio.nativeGeneration === generation) {
@@ -280,6 +295,7 @@
     // the pump already invalidated the generation; clear the queued-session
     // flags. UI/native-stop sequencing stays in the pump closure.
     function noteNativeManualStop() {
+      clearBargePause();
       sessionActive = false;
       playing = false;
     }
@@ -307,7 +323,7 @@
     // frames count down, so uneven speech over TTS still reaches
     // BARGE_IN_FRAMES. True once when it fires (counter reset).
     function noteFrameProcessed(isSpeechProb) {
-      if (!isTtsActive()) {
+      if (!isTtsActive() || bargePause) {
         bargeFrames = 0;
         return false;
       }
@@ -321,6 +337,88 @@
       }
       if (bargeFrames > 0) bargeFrames -= 1;
       return false;
+    }
+
+    function isPausedForBargeIn() {
+      return !!bargePause;
+    }
+
+    // Silence the current TTS session without ending it. True when paused
+    // (native: from the call on; onFallback runs if the plugin rejects or
+    // reports nothing paused). False when nothing here can pause: the
+    // caller stops instead.
+    function pauseForBargeIn(onFallback) {
+      if (bargePause) return true;
+      var audio = currentAudio;
+      if (!audio) return false;
+      if (audio.nativeGeneration != null) {
+        var pending = pauseNativePlaybackFn();
+        if (!pending) return false;
+        var state = { native: true, generation: audio.nativeGeneration, settled: null };
+        bargePause = state;
+        bargeFrames = 0;
+        state.settled = Promise.resolve(pending).then(function (res) {
+          return !!(res && res.paused);
+        }, function () { return false; }).then(function (ok) {
+          if (!ok && bargePause === state) {
+            bargePause = null;
+            if (typeof onFallback === 'function') onFallback();
+          }
+          return ok;
+        });
+        return true;
+      }
+      if (audio.sessionId == null) return false;
+      var el = desktopAudio;
+      var wasPlaying = !!(el && el.src && !el.paused);
+      if (el) {
+        try { el.pause(); } catch (e) { /* ignore */ }
+      }
+      bargePause = { native: false, wasPlaying: wasPlaying, held: [] };
+      bargeFrames = 0;
+      return true;
+    }
+
+    function resumeAfterBargeIn() {
+      var state = bargePause;
+      if (!state) return false;
+      bargePause = null;
+      bargeFrames = 0;
+      if (state.native) {
+        var generation = state.generation;
+        // Resume only after the pause settled, so it never overtakes it.
+        state.settled.then(function (ok) {
+          if (!ok) return;
+          return Promise.resolve(resumeNativePlaybackFn()).then(function (res) {
+            return !!(res && res.resumed);
+          }, function () { return false; }).then(function (resumed) {
+            // A session the plugin no longer holds would never end; stop it.
+            if (!resumed && !bargePause && currentAudio
+                && currentAudio.nativeGeneration === generation && generation === nativeGeneration) {
+              stopAllPlayback({ preserveListen: true });
+            }
+          });
+        }).then(function () {}, function () {});
+        return true;
+      }
+      var el = desktopAudio;
+      if (state.wasPlaying && el) {
+        try {
+          var played = el.play();
+          if (played && typeof played.catch === 'function') played.catch(function () {});
+        } catch (e) { /* ignore */ }
+      }
+      state.held.forEach(function (start) {
+        try { start(); } catch (e) { /* ignore */ }
+      });
+      return true;
+    }
+
+    // Desktop clip start gate: while paused, hold start until resume.
+    function deferWhilePaused(start) {
+      if (!bargePause || bargePause.native) return false;
+      bargePause.held.push(start);
+      return true;
     }
 
     function armListenCooldown() {
@@ -409,6 +507,7 @@
         sessionActive: sessionActive,
         playing: playing,
         bargeFrames: bargeFrames,
+        pausedForBargeIn: !!bargePause,
         cooldownUntil: cooldownUntil,
         preloadSize: preloadCache.size,
         hasDesktopAudio: !!desktopAudio,
@@ -449,6 +548,10 @@
       noteDesktopClipFinished: noteDesktopClipFinished,
       resetBargeFrames: resetBargeFrames,
       noteFrameProcessed: noteFrameProcessed,
+      isPausedForBargeIn: isPausedForBargeIn,
+      pauseForBargeIn: pauseForBargeIn,
+      resumeAfterBargeIn: resumeAfterBargeIn,
+      deferWhilePaused: deferWhilePaused,
       getDesktopAbortSignal: getDesktopAbortSignal,
       hasPreload: hasPreload,
       getPreload: getPreload,

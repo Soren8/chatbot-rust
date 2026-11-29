@@ -764,7 +764,7 @@ async function scenarioVoiceSttReplay() {
     lastUserMessage: () => null,
     chatRequests: { isGenerating: () => false },
     isSendButtonGenerating: () => false,
-    voiceLifecycle: { hasActiveVoiceSession: () => false },
+    voiceLifecycle: { hasActiveVoiceSession: () => false, isPausedForBargeIn: () => false },
     voiceText,
     setUserInput: text => { w.userInput._val = text; },
     sendMessage: options => w.gen.sendMessage(options),

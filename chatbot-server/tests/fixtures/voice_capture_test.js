@@ -47,9 +47,10 @@ function makeHost(lifecycle, hooks) {
     nativeAudio: hooks.nativeAudio || NativeAudio, voiceLifecycle: lifecycle,
     now: () => Date.now(), log: () => {}, report: () => {}, reportThrottled: () => {},
     isVoiceModeActive: () => true,
-    // handleBargeIn stops TTS, ending the session the gate checks.
-    onBargeIn: () => { lifecycle.stopDesktopPlayback(); if (hooks.onBargeIn) hooks.onBargeIn(); },
+    // handleBargeIn pauses TTS; the session the gate checks stays open.
+    onBargeIn: () => { lifecycle.pauseForBargeIn(); if (hooks.onBargeIn) hooks.onBargeIn(); },
     onUtteranceEnd: hooks.onUtteranceEnd || (() => {}),
+    onUtteranceRejected: hooks.onUtteranceRejected || (() => {}),
     onUtteranceStartedAt: hooks.onUtteranceStartedAt || (() => {}),
     recorder: {
       ensurePermission: async () => {},
@@ -162,15 +163,21 @@ const groups = {
       assert.equal(vad.inSpeech, true, 'a 64 ms native-audio start threshold starts after two scores');
     }],
 
-    ['speech shorter than 400 ms is rejected at end of utterance', () => {
+    ['speech shorter than 400 ms is rejected at end of utterance and the host is told', () => {
       let ended = 0;
-      const { vad } = readyVad(false, { onUtteranceEnd: () => { ended++; } });
+      const rejected = [];
+      const { vad } = readyVad(false, {
+        onUtteranceEnd: () => { ended++; },
+        onUtteranceRejected: () => { rejected.push(vad.inSpeech); },
+      });
       feedFresh(vad, 0.8, 8, 900);
       assert.equal(vad.inSpeech, true, 'precondition: 256 ms speech started capture');
+      assert.deepEqual(rejected, []);
       feedFresh(vad, 0.05, 48, 0);
       assert.equal(vad.inSpeech, false, 'silence ends the utterance');
       assert.equal(ended, 0, 'too-short speech is not submitted');
       assert.equal(vad.hasSpeechCapture(), false, 'rejected speech is discarded');
+      assert.deepEqual(rejected, [false], 'rejection is reported once, after the utterance closed');
     }],
 
     ['negative confidence ends a valid sentence after 1.5 seconds', () => {
@@ -241,6 +248,23 @@ const groups = {
       feedFresh(vad, 0.9, 19, 1300);
       assert.equal(barges, 1);
       assert(vad.inSpeech, 'barge-in occurs before silence/end-of-utterance');
+    }],
+
+    ['barge-in pauses TTS: capture keeps the session, the gate rests until resume', () => {
+      let barges = 0;
+      const { vad, host } = readyVad(true, { onBargeIn: () => { barges++; } });
+      feedFresh(vad, 0.9, 3, 1300);
+      assert.equal(barges, 1);
+      assert.equal(host.voiceLifecycle.isPausedForBargeIn(), true);
+      assert.equal(host.voiceLifecycle.hasActiveVoiceSession(), true, 'paused TTS is still the reply session');
+      feedFresh(vad, 0.05, 48, 0);
+      assert.equal(vad.inSpeech, false, 'the cough ends as a rejected utterance');
+      feedFresh(vad, 0.9, 10, 1300);
+      assert.equal(barges, 1, 'no second barge-in while paused');
+      feedFresh(vad, 0.05, 48, 0);
+      host.voiceLifecycle.resumeAfterBargeIn();
+      feedFresh(vad, 0.9, 3, 1300);
+      assert.equal(barges, 2, 'after resume the gate fires again');
     }],
 
     ['a barge-in handler error propagates to the PCM caller', () => {
@@ -384,13 +408,18 @@ const groups = {
       assert(ended[0].length >= 30 * 512);
     }],
 
-    ['desktop short sound is rejected', async () => {
+    ['desktop short sound is rejected and the host is told', async () => {
       const ended = [];
-      const d = await desktopVad(false, { onSpeechEnd: (audio) => ended.push(audio) });
+      let rejected = 0;
+      const d = await desktopVad(false, {
+        onSpeechEnd: (audio) => ended.push(audio),
+        onUtteranceRejected: () => { rejected++; },
+      });
       await d.feed(0.1, 16);
       await d.feed(0.5, 7);
       await d.feed(0, 50);
       assert.equal(ended.length, 0, '224 ms sound is not submitted as speech');
+      assert.equal(rejected, 1, 'the rejection reaches the host');
     }],
 
     ['desktop barge-in uses the same confidence gate as native', async () => {

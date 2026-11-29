@@ -205,6 +205,13 @@ if (window.EncKey && window.EncKey.purgeNonRememberedSlots && (!window.APP_DATA 
       stop: function () {
         return window.Capacitor.nativePromise('NativeVoiceTts', 'stop', {});
       },
+      // Older APKs lack these; the call rejects and barge-in stops instead.
+      pause: function () {
+        return window.Capacitor.nativePromise('NativeVoiceTts', 'pause', {});
+      },
+      resume: function () {
+        return window.Capacitor.nativePromise('NativeVoiceTts', 'resume', {});
+      },
       addListener: function (eventName, callback) {
         return window.Capacitor.addListener('NativeVoiceTts', eventName, callback);
       }
@@ -850,6 +857,18 @@ var voiceLifecycle = ChatVoiceLifecycle.createVoiceLifecycle({
     if (window.NativeVoiceTts && window.nativeVoiceTtsAvailable) {
       window.NativeVoiceTts.stop().catch(function () {});
     }
+  },
+  pauseNativePlayback: function () {
+    var tts = window.NativeVoiceTts;
+    if (!tts || !window.nativeVoiceTtsAvailable || typeof tts.pause !== 'function') return null;
+    return tts.pause();
+  },
+  resumeNativePlayback: function () {
+    var tts = window.NativeVoiceTts;
+    if (!tts || !window.nativeVoiceTtsAvailable || typeof tts.resume !== 'function') {
+      return Promise.resolve({ resumed: false });
+    }
+    return tts.resume();
   }
 });
 // Thresholds are owned; chat keeps read-only aliases.
@@ -2813,7 +2832,8 @@ $(document).ready(function() {
   });
 
   // Capacitor voice mode uses Silero on the native PCM stream. Start recording
-  // after speech evidence; stop TTS only after the separate confirmed-speech gate.
+  // after speech evidence; the separate barge-in gate pauses TTS and the
+  // utterance outcome stops or resumes it.
   function ensureNativeMicPermission() {
     return ChatVoiceMode.ensureNativeMicPermission(window.NativeMic);
   }
@@ -2836,6 +2856,7 @@ $(document).ready(function() {
       isVoiceModeActive: function () { return !!window.voiceModeActive; },
       onBargeIn: function () { handleBargeIn(); },
       onUtteranceEnd: function (binding) { handleSpeechEnd(undefined, binding); },
+      onUtteranceRejected: function () { voiceMode.noteUtteranceRejected(); },
       captureBinding: function () { return captureVoiceBinding(); },
       onUtteranceStartedAt: function (ts) { voiceMode.noteUtteranceStartedAt(ts); },
       recorder: {
@@ -2858,6 +2879,7 @@ $(document).ready(function() {
       report: function (kind, msg) { reportVoice(kind, msg); },
       onBargeIn: function () { handleBargeIn(); },
       onSpeechEnd: function (audio, binding) { handleSpeechEnd(audio, binding); },
+      onUtteranceRejected: function () { voiceMode.noteUtteranceRejected(); },
       captureBinding: function () { return captureVoiceBinding(); },
       onUtteranceStartedAt: function (ts) { voiceMode.noteUtteranceStartedAt(ts); }
     };
@@ -2866,7 +2888,9 @@ $(document).ready(function() {
   function onVoiceModeTtsStarted() {
     voiceLifecycle.notePlaybackStarted();
     const nativeMicBridge = voiceMode.nativeBridge();
-    if (nativeMicBridge && nativeMicBridge.onTtsPlaybackStarted) {
+    // A session that starts while paused for barge-in is silent: the user's
+    // utterance in progress is kept.
+    if (nativeMicBridge && nativeMicBridge.onTtsPlaybackStarted && !voiceLifecycle.isPausedForBargeIn()) {
       nativeMicBridge.onTtsPlaybackStarted();
     }
     nativeLog('VAD', 'TTS playback started');

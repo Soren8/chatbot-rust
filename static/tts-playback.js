@@ -34,7 +34,8 @@
   // releaseBlobUrl(url), isVoiceModeActive(), noteClipStarted(),
   // noteClipFinished(), notifyStarted(), notifyEnded(), logError(msg...),
   // setTimeout(fn, ms), clearTimeout(id),
-  // registerClipCanceller(entry), unregisterClipCanceller(entry).
+  // registerClipCanceller(entry), unregisterClipCanceller(entry),
+  // deferWhilePaused(start) -> true when a barge-in pause holds the start.
   //
   // Desktop queue deps (playFixedSentenceList / playMessageBodyTts):
   // isLive(sessionId), onComplete(button), source (explicit per-message
@@ -104,6 +105,7 @@
     var clearTimeoutFn = deps.clearTimeout;
     var registerClipCanceller = deps.registerClipCanceller;
     var unregisterClipCanceller = deps.unregisterClipCanceller;
+    var deferWhilePaused = deps.deferWhilePaused;
     var activeClips = new Set();
     var sentenceOperations = new Map();
 
@@ -262,6 +264,8 @@
 
           var startClip = function () {
             if (settled) return;
+            // Barge-in pause: a fetched clip waits for resume.
+            if (typeof deferWhilePaused === 'function' && deferWhilePaused(startClip)) return;
             clipAttempt += 1;
             var myAttempt = clipAttempt;
             var attemptFailed = false;
@@ -987,6 +991,10 @@
           queuedNativeClips.set(job.url, job);
           await bridge.enqueue(job.url);
         }
+        // The new native session starts unpaused; keep a barge-in pause.
+        if (live() && voiceLifecycle.isPausedForBargeIn() && typeof bridge.pause === 'function') {
+          await Promise.resolve(bridge.pause()).catch(function () {});
+        }
       }()).catch(function (err) {
         failNativeJob(expiredJob, err);
       }).finally(function () {
@@ -1112,6 +1120,7 @@
       merged.clearTimeout = deps.clearTimeout;
       merged.registerClipCanceller = function (entry) { voiceLifecycle.registerDesktopClipCanceller(entry); };
       merged.unregisterClipCanceller = function (entry) { voiceLifecycle.unregisterDesktopClipCanceller(entry); };
+      merged.deferWhilePaused = function (start) { return voiceLifecycle.deferWhilePaused(start); };
       return merged;
     }
 

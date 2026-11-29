@@ -31,7 +31,8 @@ fn voice_mode_session_lifecycle() {
 }
 
 /// STT upload and failure visibility, user-stop silence, amend window,
-/// barge-in window and follow-up utterances captured during STT.
+/// barge-in pause with stop on STT text or resume on any other outcome, and
+/// follow-up utterances captured during STT.
 #[test]
 fn voice_mode_turn_routing() {
     run_fixture("voice_mode_session_test.js", &["turns"]);
@@ -52,7 +53,8 @@ fn voice_mode_stt_encoding() {
 }
 
 /// Android native TTS queue: stale startup, token abort/release, bounded
-/// retries, single renewal, stale ended events, stop UI and non-voice use.
+/// retries, single renewal, stale ended events, stop UI, barge-in pause and
+/// non-voice use.
 #[test]
 fn voice_mode_native_tts() {
     run_fixture("voice_mode_native_tts_test.js", &[]);

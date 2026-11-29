@@ -23,9 +23,9 @@ function clipRig(opts) {
   opts = opts || {};
   const s = { fetches: [], urls: [], revoked: [], logs: [], timers: [], plays: 0 };
   const audio = {
-    src: '', onended: null, onerror: null, error: null,
-    play() { s.plays++; return opts.play ? opts.play(s.plays) : Promise.resolve(); },
-    pause() {}, removeAttribute() {},
+    src: '', onended: null, onerror: null, error: null, paused: true,
+    play() { s.plays++; audio.paused = false; return opts.play ? opts.play(s.plays) : Promise.resolve(); },
+    pause() { audio.paused = true; }, removeAttribute() {},
   };
   const lifecycle = lifecycleMod.createVoiceLifecycle({
     now: () => Date.now(), createAudio: () => audio, isVoiceModeActive: () => !!opts.voiceMode,
@@ -64,6 +64,7 @@ function clipRig(opts) {
     clearTimeout() {},
     registerClipCanceller: entry => lifecycle.registerDesktopClipCanceller(entry),
     unregisterClipCanceller: entry => lifecycle.unregisterDesktopClipCanceller(entry),
+    deferWhilePaused: start => lifecycle.deferWhilePaused(start),
   });
   const sessionId = lifecycle.beginDesktopPlayback({ id: 'play' });
   return { s, audio, lifecycle, pipeline, sessionId,
@@ -123,6 +124,41 @@ function queueRig(opts) {
 }
 
 const cases = [
+  ['barge-in pause silences the clip and holds the next one until resume', async () => {
+    const r = clipRig({ voiceMode: true });
+    const first = r.pipeline.playOne(r.sessionId, 'Hello there.');
+    await flush();
+    assert.equal(r.s.plays, 1);
+    assert.equal(r.lifecycle.pauseForBargeIn(), true);
+    assert.equal(r.audio.paused, true, 'the playing clip is silenced');
+    r.lifecycle.resumeAfterBargeIn();
+    assert.equal(r.s.plays, 2, 'resume plays the same clip on');
+    assert.equal(r.s.urls.length, 1, 'no refetch or new URL for the paused clip');
+    r.audio.paused = true;
+    r.audio.onended();
+    assert.equal(await first, true);
+    r.lifecycle.pauseForBargeIn();
+    const second = r.pipeline.playOne(r.sessionId, 'Second one.');
+    await flush();
+    assert.deepEqual(r.s.fetches.map(f => f.url).slice(-2), ['/tts', '/tts_stream/tok-Second%20one.'],
+      'the next clip is still fetched during the pause');
+    assert.equal(r.s.plays, 2, 'a fetched clip does not start while paused');
+    assert.equal(r.s.urls.length, 1);
+    r.lifecycle.resumeAfterBargeIn();
+    assert.equal(r.s.plays, 3, 'the held clip starts on resume, once');
+    assert.equal(r.audio.src, r.s.urls[1].url);
+    r.audio.onended();
+    assert.equal(await second, true);
+
+    const stopped = clipRig({ voiceMode: true });
+    stopped.lifecycle.pauseForBargeIn();
+    const held = stopped.pipeline.playOne(stopped.sessionId, 'Never heard.');
+    await flush();
+    stopped.lifecycle.stopAllPlayback();
+    assert.equal(await held, false, 'a stop settles the held clip');
+    stopped.lifecycle.resumeAfterBargeIn();
+    assert.equal(stopped.s.plays, 0, 'the held clip never plays');
+  }],
   ['a dropped clip retries the same token after a backoff with a fresh object URL', async () => {
     const r = clipRig();
     const done = r.pipeline.playOne(r.sessionId, 'Hello there.');

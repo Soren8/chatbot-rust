@@ -16,13 +16,15 @@ function harness(opts) {
   opts = opts || {};
   let now = opts.now != null ? opts.now : 10000;
   let voiceMode = !!opts.voiceMode;
-  const calls = { resetButtons: [], clears: 0, syncs: 0, nativeStops: 0, revoked: [] };
+  const calls = { resetButtons: [], clears: 0, syncs: 0, nativeStops: 0, revoked: [],
+    nativePauses: 0, nativeResumes: 0, plays: 0 };
   const audio = {
     paused: false,
     src: '',
     dataset: {},
     onended: 'x', onerror: 'x', onloadeddata: 'x',
     pause() { this.paused = true; },
+    play() { this.paused = false; calls.plays++; return Promise.resolve(); },
     removeAttribute() {},
   };
   const owner = L.createVoiceLifecycle({
@@ -35,6 +37,13 @@ function harness(opts) {
     syncSendButton: () => { calls.syncs++; },
     isVoiceModeActive: () => voiceMode,
     stopNativePlayback: () => { calls.nativeStops++; },
+    pauseNativePlayback: opts.nativePause === undefined
+      ? () => { calls.nativePauses++; return Promise.resolve({ paused: true }); }
+      : (opts.nativePause && (() => { calls.nativePauses++; return opts.nativePause(); })),
+    resumeNativePlayback: () => {
+      calls.nativeResumes++;
+      return opts.nativeResume ? opts.nativeResume() : Promise.resolve({ resumed: true });
+    },
   });
   return {
     owner, calls, audio,
@@ -366,4 +375,202 @@ function harness(opts) {
   assert.equal(all.owner.isLiveDesktop(allSess), false, 'stop-all ends the desktop session');
 }
 
-console.error('voice-lifecycle: stale guards, cooldown, barge gates and owner isolation hold');
+// Barge-in pause: desktop silences the element and holds new clips while the
+// session, button and voice-session flags stay as they are.
+{
+  const h = harness({ voiceMode: true });
+  h.owner.stopDesktopPlayback();
+  const btn = { id: 'paused' };
+  const sess = h.owner.beginDesktopPlayback(btn);
+  h.owner.notePlaybackStarted();
+  h.owner.getDesktopAudio();
+  h.audio.src = 'blob:clip';
+  h.audio.paused = false;
+  const syncs = h.calls.syncs;
+  const resets = h.calls.resetButtons.length;
+  assert.equal(h.owner.pauseForBargeIn(), true, 'a live desktop session pauses');
+  assert.equal(h.audio.paused, true, 'the element is silenced at once');
+  assert.equal(h.owner.isPausedForBargeIn(), true);
+  assert.equal(h.owner.isLiveDesktop(sess), true, 'pause keeps the session');
+  assert.equal(h.owner.isCurrentButton(btn), true, 'pause keeps the play button');
+  assert.equal(h.owner.hasActiveVoiceSession(), true, 'routing still sees the reply being spoken');
+  assert.equal(h.owner.isTtsActive(), true);
+  assert.equal(h.calls.resetButtons.length, resets, 'no button reset on pause');
+  assert.equal(h.calls.syncs, syncs, 'pause does not flip the send button');
+  for (let i = 0; i < 6; i++) {
+    assert.equal(h.owner.noteFrameProcessed(0.95), false, 'the gate never re-fires while paused');
+  }
+  assert.equal(h.owner.snapshot().bargeFrames, 0, 'paused frames are not counted');
+  const started = [];
+  assert.equal(h.owner.deferWhilePaused(() => started.push('next')), true, 'a new clip waits for resume');
+  assert.deepEqual(started, []);
+  assert.equal(h.owner.resumeAfterBargeIn(), true);
+  assert.equal(h.audio.paused, false, 'resume plays the paused clip on');
+  assert.equal(h.calls.plays, 1);
+  assert.deepEqual(started, ['next'], 'held clip starts on resume');
+  assert.equal(h.owner.isPausedForBargeIn(), false);
+  assert.equal(h.owner.deferWhilePaused(() => started.push('late')), false, 'no hold once resumed');
+  assert.equal(h.owner.resumeAfterBargeIn(), false, 'resume is idempotent');
+  h.owner.noteFrameProcessed(0.9);
+  h.owner.noteFrameProcessed(0.9);
+  assert.equal(h.owner.noteFrameProcessed(0.9), true, 'the gate works again after resume');
+}
+
+// Pause between clips does not replay the finished element on resume.
+{
+  const h = harness({ voiceMode: true });
+  h.owner.stopDesktopPlayback();
+  h.owner.beginDesktopPlayback({ id: 'gap' });
+  h.owner.getDesktopAudio();
+  h.audio.src = '';
+  h.audio.paused = true;
+  assert.equal(h.owner.pauseForBargeIn(), true);
+  h.owner.resumeAfterBargeIn();
+  assert.equal(h.calls.plays, 0, 'nothing was playing, nothing is replayed');
+}
+
+// Every full stop ends a paused session as today and drops held clips.
+{
+  for (const [label, stop] of [
+    ['stop-all', (o) => o.stopAllPlayback()],
+    ['barge stop-all', (o) => o.stopAllPlayback({ preserveListen: true })],
+    ['desktop stop', (o) => o.stopDesktopPlayback()],
+    ['new desktop play', (o) => { o.stopDesktopPlayback(); o.beginDesktopPlayback({ id: 'next' }); }],
+    ['queue completion', (o) => o.completeDesktopPlayback(o.getCurrentButton())],
+  ]) {
+    const h = harness({ voiceMode: true });
+    h.owner.stopDesktopPlayback();
+    const sess = h.owner.beginDesktopPlayback({ id: 'x' });
+    h.owner.getDesktopAudio();
+    h.audio.src = 'blob:x';
+    h.audio.paused = false;
+    h.owner.pauseForBargeIn();
+    const held = [];
+    h.owner.deferWhilePaused(() => held.push(1));
+    stop(h.owner);
+    assert.equal(h.owner.isPausedForBargeIn(), false, label + ' clears the pause');
+    assert.equal(h.owner.isLiveDesktop(sess), false, label + ' ends the paused session');
+    assert.equal(h.owner.resumeAfterBargeIn(), false, label + ': a late resume is a no-op');
+    assert.deepEqual(held, [], label + ': held clip never starts');
+    assert.equal(h.calls.plays, 0, label + ': nothing is replayed');
+  }
+}
+
+// No live session to pause: the caller falls back to the full stop.
+{
+  const h = harness({ voiceMode: true });
+  assert.equal(h.owner.pauseForBargeIn(), false);
+  assert.equal(h.owner.isPausedForBargeIn(), false);
+}
+
+(async () => {
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
+
+  // Native pause: the plugin pauses, resume continues the same session.
+  {
+    const h = harness({ voiceMode: true });
+    h.owner.invalidateNativeSession();
+    const btn = { id: 'native' };
+    const gen = h.owner.beginNativePlayback(btn, () => {});
+    h.owner.notePlaybackStarted();
+    let fallbacks = 0;
+    assert.equal(h.owner.pauseForBargeIn(() => { fallbacks++; }), true);
+    assert.equal(h.calls.nativePauses, 1, 'the native player is paused');
+    assert.equal(h.owner.isPausedForBargeIn(), true, 'paused from the moment the gate fires');
+    await settle();
+    assert.equal(fallbacks, 0);
+    assert.equal(h.owner.isLiveNativeGeneration(gen), true, 'the native session is kept');
+    assert.equal(h.owner.hasActiveVoiceSession(), true);
+    assert.equal(h.owner.noteFrameProcessed(0.9) || h.owner.noteFrameProcessed(0.9)
+      || h.owner.noteFrameProcessed(0.9), false, 'no re-fire while natively paused');
+    assert.equal(h.owner.resumeAfterBargeIn(), true);
+    await settle();
+    assert.equal(h.calls.nativeResumes, 1, 'the native player resumes');
+    assert.equal(h.calls.nativeStops, 0, 'resume never stops');
+    assert.equal(h.owner.isCurrentButton(btn), true);
+  }
+
+  // Resume requested before the native pause settled waits for it.
+  {
+    let release;
+    const h = harness({ voiceMode: true,
+      nativePause: () => new Promise(r => { release = () => r({ paused: true }); }) });
+    h.owner.invalidateNativeSession();
+    h.owner.beginNativePlayback({ id: 'n' }, () => {});
+    h.owner.pauseForBargeIn();
+    h.owner.resumeAfterBargeIn();
+    await settle();
+    assert.equal(h.calls.nativeResumes, 0, 'resume is not sent ahead of the pending pause');
+    release();
+    await settle();
+    assert.equal(h.calls.nativeResumes, 1, 'resume follows the settled pause');
+  }
+
+  // Old APK and refused pauses fall back to the full stop.
+  {
+    const old = harness({ voiceMode: true, nativePause: null });
+    old.owner.invalidateNativeSession();
+    old.owner.beginNativePlayback({ id: 'old' }, () => {});
+    assert.equal(old.owner.pauseForBargeIn(), false, 'no pause method: caller stops as before');
+    assert.equal(old.owner.isPausedForBargeIn(), false);
+
+    for (const [label, nativePause] of [
+      ['rejected', () => Promise.reject(new Error('not implemented'))],
+      ['nothing paused', () => Promise.resolve({ paused: false })],
+    ]) {
+      const h = harness({ voiceMode: true, nativePause });
+      h.owner.invalidateNativeSession();
+      h.owner.beginNativePlayback({ id: label }, () => {});
+      let fallbacks = 0;
+      assert.equal(h.owner.pauseForBargeIn(() => { fallbacks++; }), true, label + ': pause is attempted');
+      await settle();
+      assert.equal(fallbacks, 1, label + ': the full-stop fallback runs');
+      assert.equal(h.owner.isPausedForBargeIn(), false, label + ': not left paused');
+    }
+
+    const stopped = harness({ voiceMode: true, nativePause: () => Promise.reject(new Error('late')) });
+    stopped.owner.invalidateNativeSession();
+    stopped.owner.beginNativePlayback({ id: 's' }, () => {});
+    let fallbacks = 0;
+    stopped.owner.pauseForBargeIn(() => { fallbacks++; });
+    stopped.owner.stopAllPlayback();
+    await settle();
+    assert.equal(fallbacks, 0, 'a pause failing after a stop does not run the fallback');
+  }
+
+  // Native session gone on resume: stop instead of leaving a silent session.
+  {
+    const h = harness({ voiceMode: true, nativeResume: () => Promise.resolve({ resumed: false }) });
+    h.owner.invalidateNativeSession();
+    h.owner.beginNativePlayback({ id: 'gone' }, () => {});
+    h.owner.pauseForBargeIn();
+    await settle();
+    h.owner.resumeAfterBargeIn();
+    await settle();
+    assert.equal(h.owner.isTtsActive(), false, 'a session native could not resume is ended');
+    assert(h.calls.nativeStops >= 1, 'the native player is stopped');
+  }
+
+  // Native full stops while paused end the session and clear the pause.
+  {
+    for (const [label, stop] of [
+      ['stop-all', (o) => o.stopAllPlayback()],
+      ['manual native stop', (o) => { o.invalidateNativeSession(); o.noteNativeManualStop(); }],
+      ['new native play', (o) => { o.invalidateNativeSession(); o.beginNativePlayback({ id: 'next' }, () => {}); }],
+      ['native finish', (o, gen) => o.finishNativePlayback(gen, { id: 'x' })],
+    ]) {
+      const h = harness({ voiceMode: true });
+      h.owner.invalidateNativeSession();
+      const gen = h.owner.beginNativePlayback({ id: 'x' }, () => {});
+      h.owner.pauseForBargeIn();
+      await settle();
+      stop(h.owner, gen);
+      assert.equal(h.owner.isPausedForBargeIn(), false, label + ' clears the pause');
+      assert.equal(h.owner.resumeAfterBargeIn(), false, label + ': late resume is a no-op');
+      await settle();
+      assert.equal(h.calls.nativeResumes, 0, label + ': nothing is resumed');
+    }
+  }
+
+  console.error('voice-lifecycle: stale guards, cooldown, barge gates, barge pause and owner isolation hold');
+})().catch((e) => { console.error(e); process.exitCode = 1; });

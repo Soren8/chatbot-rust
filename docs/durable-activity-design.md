@@ -191,8 +191,9 @@ Keep `POST /tts` → `GET /tts_stream/{token}` as implemented in
 STT results are deduplicated so replay never submits a second chat turn.
 
 The barge-in policy in `docs/mobile-apps.md` still holds: capture starts on
-speech-like input, and TTS stops on its own, looser gate.
-Confirmed barge-in sends explicit Stop; aborting a view is not cancellation.
+speech-like input, and TTS pauses on its own, looser gate.
+Barge-in confirmed by STT text sends explicit Stop; the gate alone does not.
+Aborting a view is not cancellation.
 
 Android Auto's native HTTP client in
 `android/app/src/main/java/com/chatbot/app/car/VoiceScreen.java` must adopt

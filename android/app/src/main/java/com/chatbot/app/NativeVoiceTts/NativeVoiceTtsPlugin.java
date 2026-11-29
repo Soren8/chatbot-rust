@@ -184,6 +184,23 @@ public class NativeVoiceTtsPlugin extends Plugin {
         call.resolve();
     }
 
+    /** Barge-in: silences the current session, keeping its queue and position. */
+    @PluginMethod
+    public void pause(PluginCall call) {
+        long generation = session.generation();
+        JSObject ret = new JSObject();
+        ret.put("paused", tracks.pause(() -> isGenerationActive(generation)));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void resume(PluginCall call) {
+        long generation = session.generation();
+        JSObject ret = new JSObject();
+        ret.put("resumed", tracks.resume(() -> isGenerationActive(generation)));
+        call.resolve(ret);
+    }
+
     private void startWorker(long generation) {
         TtsDownloadQueue<AudioClip> queue = new TtsDownloadQueue<>(DOWNLOAD_CONCURRENCY, MAX_QUEUED_CLIPS);
         audioQueue = queue;
@@ -631,6 +648,11 @@ public class NativeVoiceTtsPlugin extends Plugin {
         }
 
         @Override
+        public void pause(AudioTrack track) {
+            track.pause();
+        }
+
+        @Override
         public void setFullVolume(AudioTrack track) {
             track.setVolume(1.0f);
         }
@@ -707,9 +729,20 @@ public class NativeVoiceTtsPlugin extends Plugin {
         long deadline = System.currentTimeMillis() + Math.min(durationMs + 200, 30000);
         long lastPlayedBytes = -1;
         int stalledTicks = 0;
-        while (System.currentTimeMillis() < deadline) {
+        while (true) {
             if (session.isStopRequested()) {
                 return;
+            }
+            // A paused tail is not finished: no 'ended' until it resumes and plays out.
+            long pausedMs = tracks.awaitResumed(() -> !session.isStopRequested());
+            if (pausedMs > 0) {
+                deadline += pausedMs;
+                lastPlayedBytes = -1;
+                stalledTicks = 0;
+                continue;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                break;
             }
             int head = track.getPlaybackHeadPosition();
             long playedBytes = (long) head * 2;

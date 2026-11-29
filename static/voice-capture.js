@@ -19,8 +19,10 @@
   // - log/report/reportThrottled: nativeLog / reportVoice /
   //   reportVoiceThrottled adapters (key, windowMs, kind, message order kept)
   // - isVoiceModeActive: () => bool (voice-mode flag adapter)
-  // - onBargeIn: handleBargeIn (stop TTS)
+  // - onBargeIn: handleBargeIn (pause TTS)
   // - onUtteranceEnd: native utterance completion (chat runs STT upload)
+  // - onUtteranceRejected: an utterance closed too short to upload (native
+  //   and desktop; a barge-in pause may resume)
   // - onUtteranceStartedAt/captureBinding: utterance start handoff (chat
   //   amend-window state and conversation binding)
   // - recorder.ensurePermission/start/stop/addListener: NativeMic plugin
@@ -29,7 +31,8 @@
   //   stop-rendezvous adapters (a stale bridge never stops a newer recorder;
   //   a replacement waits for an in-flight native stop)
   // - desktop host: vadLib (vad.MicVAD), nativeAudio, voiceLifecycle, now,
-  //   log/report, onBargeIn, onUtteranceStartedAt/captureBinding, and
+  //   log/report, onBargeIn, onUtteranceRejected,
+  //   onUtteranceStartedAt/captureBinding, and
   //   onSpeechEnd(audio, binding) in place of onUtteranceEnd
   // No window/document access inside. Both platforms run the same
   // SileroUtteranceGate over Silero v5 scores.
@@ -119,6 +122,7 @@ SileroUtteranceGate.prototype._endUtterance = function _endUtterance() {
     host.report('VOICE', 'utterance rejected too short speechMs=' + speechActiveMs);
     this.utteranceChunks = [];
     this.utteranceBinding = null;
+    if (typeof host.onUtteranceRejected === 'function') host.onUtteranceRejected();
     return;
   }
   host.log('VAD', 'utterance end chunks=' + this.utteranceChunks.length

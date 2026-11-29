@@ -31,6 +31,8 @@ public final class TtsTrackControllerTest {
         boolean stopped;
         boolean released;
         boolean fullVolume;
+        int pauses;
+        int plays;
 
         Track(int usage, boolean legacyMusic, int rate, int bufferBytes) {
             this.usage = usage;
@@ -94,6 +96,13 @@ public final class TtsTrackControllerTest {
         @Override
         public void play(Track track) {
             track.playing = true;
+            track.plays++;
+        }
+
+        @Override
+        public void pause(Track track) {
+            track.playing = false;
+            track.pauses++;
         }
 
         @Override
@@ -227,5 +236,94 @@ public final class TtsTrackControllerTest {
         controller.detachTrack();
         assertNull(controller.current());
         assertTrue(track.released);
+    }
+
+    @Test
+    public void pauseHoldsTheTrackSilentAcrossLaterClipsAndResumeContinuesIt() {
+        Track track = ensure(24000, true);
+        assertTrue(controller.pause(() -> true));
+        assertFalse("pause silences output at once", track.playing);
+        assertTrue("a second pause is idempotent", controller.pause(() -> true));
+        assertEquals(1, track.pauses);
+
+        Track next = ensure(24000, true);
+        assertSame("a clip written while paused reuses the paused track", track, next);
+        assertFalse("a clip written while paused must not restart output", track.playing);
+
+        assertTrue(controller.resume(() -> true));
+        assertTrue(track.playing);
+        assertFalse("buffered audio is kept, never stopped or released",
+                track.stopped || track.released);
+        assertEquals(1, platform.created.size());
+        assertEquals("resume never re-requests focus", List.of(COMM), platform.focusRequests);
+        assertTrue("pause never abandons focus", platform.focusAbandons.isEmpty());
+        assertFalse("a second resume is a no-op", controller.resume(() -> true));
+        assertEquals(2, track.plays);
+    }
+
+    @Test
+    public void trackCreatedWhilePausedStaysSilentUntilResume() {
+        assertTrue("an active session pauses before its first clip plays", controller.pause(() -> true));
+        Track track = ensure(24000, false);
+        assertFalse(track.playing);
+        assertTrue(controller.resume(() -> true));
+        assertTrue(track.playing);
+    }
+
+    @Test
+    public void staleOrStoppedSessionPauseAndResumeAreNoOps() {
+        TtsPlaybackSession session = new TtsPlaybackSession();
+        long old = session.begin();
+        Track track = ensure(24000, true);
+        session.finishStop(false, session.beginStop(), generation -> {});
+        session.begin();
+        assertFalse(controller.pause(() -> session.isCurrent(old)));
+        assertTrue(track.playing);
+        assertEquals(0, track.pauses);
+
+        long current = session.generation();
+        assertTrue(controller.pause(() -> session.isCurrent(current)));
+        session.beginStop();
+        controller.releaseTrack();
+        assertFalse("stop leaves no pause behind", controller.resume(() -> true));
+        assertFalse(controller.isPaused());
+
+        Track fresh = ensure(24000, true);
+        assertTrue("the next session plays at once", fresh.playing);
+    }
+
+    @Test
+    public void awaitResumedBlocksOnlyWhilePausedAndWakesOnResumeOrStop() throws Exception {
+        assertEquals(0, controller.awaitResumed(() -> true));
+
+        controller.pause(() -> true);
+        long[] waited = {-1};
+        Thread waiter = new Thread(() -> {
+            try {
+                waited[0] = controller.awaitResumed(() -> true);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        waiter.start();
+        waiter.join(300);
+        assertTrue("drain must wait out a pause", waiter.isAlive());
+        controller.resume(() -> true);
+        waiter.join(2000);
+        assertFalse(waiter.isAlive());
+        assertTrue("reports the paused time so drain can extend its deadline", waited[0] >= 250);
+
+        controller.pause(() -> true);
+        Thread stopped = new Thread(() -> {
+            try {
+                controller.awaitResumed(() -> true);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        stopped.start();
+        stopped.join(100);
+        assertTrue(stopped.isAlive());
+        controller.releaseTrack();
+        stopped.join(2000);
+        assertFalse("stop wakes a waiter", stopped.isAlive());
     }
 }

@@ -2,6 +2,9 @@ package com.chatbot.app.audio;
 
 import android.media.AudioAttributes;
 
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
 /**
  * Owns the native TTS player and its audio focus: one track per usage and
  * sample rate, focus (re)acquired once per new track with the same usage as
@@ -32,6 +35,9 @@ public final class TtsTrackController<T, F> {
 
         void play(T track);
 
+        /** Silences output at once, keeping buffered audio for the next {@link #play}. */
+        void pause(T track);
+
         void setFullVolume(T track);
 
         void stop(T track);
@@ -49,6 +55,7 @@ public final class TtsTrackController<T, F> {
     private volatile int trackUsage = AudioAttributes.USAGE_MEDIA;
     private volatile int focusUsage = -1;
     private F focus;
+    private boolean paused;
 
     public TtsTrackController(Platform<T, F> platform, int defaultSampleRate) {
         this.platform = platform;
@@ -66,14 +73,15 @@ public final class TtsTrackController<T, F> {
     /**
      * Returns a playing track for this rate and route. Reuses the live track
      * on identical usage and rate; otherwise refreshes focus once, replaces
-     * the track and reports the new one to {@code created}.
+     * the track and reports the new one to {@code created}. While paused the
+     * track is returned without starting it, so writes buffer until resume.
      */
-    public T ensurePlaying(int sampleRate, boolean inCommunication, CreatedListener<T> created) {
+    public synchronized T ensurePlaying(int sampleRate, boolean inCommunication, CreatedListener<T> created) {
         int desiredUsage = TtsAudioPolicy.playbackUsage(inCommunication);
         T existing = track;
         if (!TtsAudioPolicy.shouldRecreateTrack(existing != null,
                 trackUsage, trackSampleRate, desiredUsage, sampleRate)) {
-            if (!platform.isPlaying(existing)) {
+            if (!paused && !platform.isPlaying(existing)) {
                 platform.play(existing);
             }
             return existing;
@@ -98,7 +106,9 @@ public final class TtsTrackController<T, F> {
         }
         platform.setFullVolume(next);
         track = next;
-        platform.play(next);
+        if (!paused) {
+            platform.play(next);
+        }
         created.onCreated(next);
         return next;
     }
@@ -121,8 +131,12 @@ public final class TtsTrackController<T, F> {
         focusUsage = desiredUsage;
     }
 
-    /** Stops and releases the live track, then forgets it. */
+    /** Ends the session's playback: clears any pause, stops and releases the live track, then forgets it. */
     public void releaseTrack() {
+        synchronized (this) {
+            paused = false;
+            notifyAll();
+        }
         T existing = track;
         if (existing == null) {
             return;
@@ -167,5 +181,54 @@ public final class TtsTrackController<T, F> {
 
     public boolean holdsFocus() {
         return focus != null;
+    }
+
+    /**
+     * Silences the session at once and keeps its buffered audio; later clips
+     * are written but not played until {@link #resume}. Focus is untouched.
+     * Returns false when {@code sessionCurrent} says the session is gone.
+     */
+    public synchronized boolean pause(BooleanSupplier sessionCurrent) {
+        if (!sessionCurrent.getAsBoolean()) {
+            return false;
+        }
+        if (!paused) {
+            paused = true;
+            T existing = track;
+            if (existing != null) {
+                platform.pause(existing);
+            }
+        }
+        return true;
+    }
+
+    /** Continues a paused session where it stopped; false when nothing was paused. */
+    public synchronized boolean resume(BooleanSupplier sessionCurrent) {
+        if (!paused || !sessionCurrent.getAsBoolean()) {
+            return false;
+        }
+        paused = false;
+        T existing = track;
+        if (existing != null) {
+            platform.play(existing);
+        }
+        notifyAll();
+        return true;
+    }
+
+    public synchronized boolean isPaused() {
+        return paused;
+    }
+
+    /** Blocks while paused and {@code active}; returns the milliseconds spent waiting. */
+    public synchronized long awaitResumed(BooleanSupplier active) throws InterruptedException {
+        if (!paused) {
+            return 0;
+        }
+        long start = System.nanoTime();
+        while (paused && active.getAsBoolean()) {
+            wait(100);
+        }
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
     }
 }
