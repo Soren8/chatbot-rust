@@ -128,7 +128,7 @@ jobs:
         run: |
           mkdir -p temp/.cargo/registry temp/.cargo/git temp/.cargo/target temp/test-logs
           COMPOSE_PROFILES=test docker compose build tests
-          COMPOSE_PROFILES=test docker compose run --rm --no-deps tests \
+          COMPOSE_PROFILES=test docker compose run --rm tests \
             cargo build --locked --manifest-path /app/Cargo.toml -p chatbot-server
           echo "CHATBOT_SERVER_BIN=$PWD/temp/.cargo/target/debug/chatbot-server" >> "$GITHUB_ENV"
 
