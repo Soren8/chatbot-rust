@@ -379,7 +379,8 @@
       return true;
     }
 
-    function resumeAfterBargeIn() {
+    // onNativeOutcome(resumed) receives the plugin's resume answer.
+    function resumeAfterBargeIn(onNativeOutcome) {
       var state = bargePause;
       if (!state) return false;
       bargePause = null;
@@ -397,6 +398,7 @@
                 && currentAudio.nativeGeneration === generation && generation === nativeGeneration) {
               stopAllPlayback({ preserveListen: true });
             }
+            if (typeof onNativeOutcome === 'function') onNativeOutcome(resumed);
           });
         }).then(function () {}, function () {});
         return true;

@@ -483,9 +483,11 @@ function harness(opts) {
     assert.equal(h.owner.hasActiveVoiceSession(), true);
     assert.equal(h.owner.noteFrameProcessed(0.9) || h.owner.noteFrameProcessed(0.9)
       || h.owner.noteFrameProcessed(0.9), false, 'no re-fire while natively paused');
-    assert.equal(h.owner.resumeAfterBargeIn(), true);
+    const outcomes = [];
+    assert.equal(h.owner.resumeAfterBargeIn(resumed => outcomes.push(resumed)), true);
     await settle();
     assert.equal(h.calls.nativeResumes, 1, 'the native player resumes');
+    assert.deepEqual(outcomes, [true], 'the plugin resume answer reaches the caller');
     assert.equal(h.calls.nativeStops, 0, 'resume never stops');
     assert.equal(h.owner.isCurrentButton(btn), true);
   }

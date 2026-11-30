@@ -58,6 +58,9 @@ public class NativeVoiceTtsPlugin extends Plugin {
     private static final int MAX_QUEUED_CLIPS = 4;
     private static final int DOWNLOAD_CONCURRENCY = 2;
     private static final int CLIP_BODY_STALL_MS = 15000;
+    /** Identifies the installed APK's TTS build in the uploaded client log. */
+    private static final String TTS_BUILD_MARKER = "pause-wait-1";
+    private static final String WRITE_FAILED_PREFIX = "AudioTrack write failed: ";
 
     private static final class AudioClip {
         final int sampleRate;
@@ -125,6 +128,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
         bytesWritten.set(0);
         long gen = session.begin();
         startWorker(gen);
+        ClientLogReporter.report("VOICE", "voice: tts session build=" + TTS_BUILD_MARKER);
         JSObject ret = new JSObject();
         ret.put("generation", gen);
         ret.put("maxQueuedClips", MAX_QUEUED_CLIPS);
@@ -189,7 +193,10 @@ public class NativeVoiceTtsPlugin extends Plugin {
     public void pause(PluginCall call) {
         long generation = session.generation();
         JSObject ret = new JSObject();
-        ret.put("paused", tracks.pause(() -> isGenerationActive(generation)));
+        boolean paused = tracks.pause(() -> isGenerationActive(generation));
+        ClientLogReporter.report("VOICE", "voice: tts pause paused=" + paused
+                + " playState=" + currentPlayState() + " written=" + bytesWritten.get());
+        ret.put("paused", paused);
         call.resolve(ret);
     }
 
@@ -197,8 +204,24 @@ public class NativeVoiceTtsPlugin extends Plugin {
     public void resume(PluginCall call) {
         long generation = session.generation();
         JSObject ret = new JSObject();
-        ret.put("resumed", tracks.resume(() -> isGenerationActive(generation)));
+        boolean resumed = tracks.resume(() -> isGenerationActive(generation));
+        ClientLogReporter.report("VOICE", "voice: tts resume resumed=" + resumed
+                + " playState=" + currentPlayState() + " written=" + bytesWritten.get());
+        ret.put("resumed", resumed);
         call.resolve(ret);
+    }
+
+    /** Live track's play state, or -1 without a usable track. */
+    private int currentPlayState() {
+        AudioTrack track = tracks.current();
+        if (track == null) {
+            return -1;
+        }
+        try {
+            return track.getPlayState();
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     private void startWorker(long generation) {
@@ -221,7 +244,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
                     try {
                         outcome = TtsClipFetcher.consume(pending::await,
                                 () -> isGenerationActive(generation),
-                                clip -> writePcmToTrack(clip.sampleRate, clip.pcm, generation),
+                                clip -> writeClipReportingFailure(clip, generation),
                                 diagnostics);
                     } finally {
                         queue.complete(pending);
@@ -235,6 +258,8 @@ public class NativeVoiceTtsPlugin extends Plugin {
                         }
                     }
                     if (!TtsClipOutcome.PLAYED.equals(outcome)) {
+                        ClientLogReporter.report("VOICE-ERROR", "voice: tts clip outcome=" + outcome
+                                + " paused=" + tracks.isPaused() + " active=" + isGenerationActive(generation));
                         // Do not run later sentences ahead of an expired head
                         // or hide a failed clip behind normal queue completion.
                         queue.close();
@@ -386,6 +411,30 @@ public class NativeVoiceTtsPlugin extends Plugin {
         byte[] fullPcm = preroll.toByteArray();
         Log.d(TAG, "queued opus pcm bytes=" + fullPcm.length + " rate=" + decoder.sampleRate());
         return new AudioClip(decoder.sampleRate(), fullPcm);
+    }
+
+    /** Reports a playback write failure (numeric code only) and rethrows it unchanged. */
+    private boolean writeClipReportingFailure(AudioClip clip, long generation) throws IOException {
+        try {
+            return writePcmToTrack(clip.sampleRate, clip.pcm, generation);
+        } catch (IOException e) {
+            ClientLogReporter.report("VOICE-ERROR", "voice: tts write failed code=" + writeFailureCode(e)
+                    + " paused=" + tracks.isPaused() + " playState=" + currentPlayState()
+                    + " pcmBytes=" + (clip.pcm != null ? clip.pcm.length : 0));
+            throw e;
+        }
+    }
+
+    /** The integer from {@link TtsTrackController#writeFully}'s failure, else "unknown". */
+    private static String writeFailureCode(IOException e) {
+        String message = e.getMessage();
+        if (message != null && message.startsWith(WRITE_FAILED_PREFIX)) {
+            try {
+                return Integer.toString(Integer.parseInt(message.substring(WRITE_FAILED_PREFIX.length())));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return "unknown";
     }
 
     private boolean writePcmToTrack(int sampleRate, byte[] pcm, long generation) throws IOException {

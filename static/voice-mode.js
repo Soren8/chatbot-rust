@@ -67,6 +67,7 @@
     var voiceAmendTimer = null;
     var pendingVoiceBinding = null;
     var bargeResumeTimer = null;
+    var bargeResumeDeferReported = false;
     // Desktop utterance in progress (native reads the bridge's own state).
     var desktopUtteranceOpen = false;
 
@@ -428,10 +429,16 @@
     // The gate pauses TTS; the utterance outcome decides. Confirmed speech
     // stops it in submitUtterance; anything else resumes it.
     function handleBargeIn() {
-      if (!deps.voiceLifecycle.pauseForBargeIn(stopForBargeIn)) {
+      var paused = deps.voiceLifecycle.pauseForBargeIn(function () {
+        deps.reportVoice('VOICE-ERROR', 'barge-in: native pause failed, stopping');
+        stopForBargeIn();
+      });
+      if (!paused) {
+        deps.reportVoice('VOICE', 'barge-in: nothing to pause, stopping');
         stopForBargeIn();
         return;
       }
+      bargeResumeDeferReported = false;
       deps.reportVoice('VOICE', 'barge-in: TTS paused');
       clearBargeResumeTimer();
       bargeResumeTimer = deps.setTimeout(function () {
@@ -451,9 +458,18 @@
     // Resume only once nothing pending can still turn out to be speech.
     function resumeAfterNonSpeech(reason) {
       if (!deps.voiceLifecycle.isPausedForBargeIn()) return;
-      if (utteranceInProgress() || vadSttInProgress) return;
+      var deferredBy = utteranceInProgress() ? 'utterance' : (vadSttInProgress ? 'stt' : '');
+      if (deferredBy) {
+        if (!bargeResumeDeferReported) {
+          bargeResumeDeferReported = true;
+          deps.reportVoice('VOICE', 'barge-in: resume deferred (' + deferredBy + ')');
+        }
+        return;
+      }
       clearBargeResumeTimer();
-      deps.voiceLifecycle.resumeAfterBargeIn();
+      deps.voiceLifecycle.resumeAfterBargeIn(function (resumed) {
+        deps.reportVoice('VOICE', 'barge-in: native resume resumed=' + resumed);
+      });
       deps.reportVoice('VOICE', 'barge-in: TTS resumed (' + reason + ')');
     }
 

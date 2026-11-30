@@ -495,12 +495,16 @@ const turnsCases = [
     assert.equal(r.lifecycle.isTtsActive(), true, 'the reply keeps playing');
     assert.equal(r.s.finalized, 0);
     assert.equal(r.chatRequests.isGenerating(), true);
+    assert(r.s.reports.includes('VOICE:barge-in: native resume resumed=true'), r.s.reports.join('\n'));
 
     const talking = await bargedRig(2001);
     talking.s.bridges[0].inSpeech = true;
     talking.runTimers(t => t.ms === wait);
+    talking.voiceMode.noteUtteranceRejected();
     await flush();
     assert.equal(talking.lifecycle.isPausedForBargeIn(), true, 'an utterance in progress holds the pause');
+    assert.equal(talking.s.reports.filter(m => m === 'VOICE:barge-in: resume deferred (utterance)').length, 1,
+      'the deferral is reported once per pause: ' + talking.s.reports.join('\n'));
   }],
   ['an utterance rejected as too short resumes TTS', async () => {
     const r = await bargedRig(2001);
@@ -530,6 +534,7 @@ const turnsCases = [
     assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'held while STT is in flight');
     r.runTimers(t => t.ms === VoiceMode.VOICE_BARGE_IN_RESUME_MS);
     assert.equal(r.lifecycle.isPausedForBargeIn(), true, 'the timer does not resume over STT in flight');
+    assert(r.s.reports.includes('VOICE:barge-in: resume deferred (stt)'), r.s.reports.join('\n'));
     await turn.respond();
     assert.equal(r.lifecycle.isPausedForBargeIn(), false);
     assert(r.s.native.includes('ttsResume'));
@@ -613,17 +618,20 @@ const turnsCases = [
     assert.equal(old.s.activityStops, 1);
     assert.equal(old.s.finalized, 1, 'outside the window the reply ends at once');
     assert.equal(old.lifecycle.isPausedForBargeIn(), false);
+    assert(old.s.reports.includes('VOICE:barge-in: nothing to pause, stopping'), old.s.reports.join('\n'));
 
     const refused = await bargedRig(2001, { nativePause: () => Promise.reject(new Error('not implemented')) });
     await flush();
     assert.deepEqual(refused.s.stopAlls, [{ preserveListen: true }], 'a rejected pause falls back to the stop');
     assert.equal(refused.s.finalized, 1);
     assert.equal(refused.lifecycle.isTtsActive(), false);
+    assert(refused.s.reports.includes('VOICE-ERROR:barge-in: native pause failed, stopping'), refused.s.reports.join('\n'));
 
     const idle = await bargedRig(1999, { nativePause: () => Promise.resolve({ paused: false }) });
     await flush();
     assert.deepEqual(idle.s.stopAlls, [{ preserveListen: true }], 'nothing paused falls back to the stop');
     assert.equal(idle.s.finalized, 0, 'inside the window the reply is kept for amending');
+    assert(idle.s.reports.includes('VOICE-ERROR:barge-in: native pause failed, stopping'), idle.s.reports.join('\n'));
   }],
   ['stop while paused ends TTS and never resumes it', async () => {
     const r = await bargedRig(2001);

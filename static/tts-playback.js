@@ -858,10 +858,10 @@
                   job.renewals++;
                   restartExpiredNativeQueue(job);
                 } else {
-                  failNativeJob(job, new Error('Native TTS token expired after renewal'));
+                  failNativeJob(job, new Error('Native TTS token expired after renewal'), 'token-expired');
                 }
               } else if (outcome === 'failed') {
-                failNativeJob(job, new Error('Native TTS clip failed'));
+                failNativeJob(job, new Error('Native TTS clip failed'), 'clip-failed');
               } else if (outcome === 'played') {
                 job.completed = true;
                 var jobIndex = nativeJobs.indexOf(job);
@@ -870,7 +870,7 @@
               } else {
                 // Backpressured native sessions must report the final outcome;
                 // treating a missing/unknown value as played would skip speech.
-                failNativeJob(job, new Error('Native TTS clip returned an unknown outcome'));
+                failNativeJob(job, new Error('Native TTS clip returned an unknown outcome'), 'unknown-outcome');
               }
             }
           } else if (data.type === 'ended') {
@@ -993,8 +993,16 @@
       if (live()) pump();
     }
 
-    function failNativeJob(job, err) {
+    function failNativeJob(job, err, reason) {
       if (job.failed || !live()) return;
+      var detail = reason;
+      if (reason === 'request' || reason === 'restart') {
+        var statusMatch = /request failed \((\d+)\)/.exec((err && err.message) || '');
+        detail += statusMatch
+          ? ' status=' + statusMatch[1]
+          : ' name=' + String((err && err.name) || 'none').replace(/[^A-Za-z0-9_]/g, '');
+      }
+      detail += ' textLen=' + ((job.text && job.text.length) || 0) + ' outstanding=' + inFlightSentences;
       job.failed = true;
       nativeJobs.forEach(function (pending) {
         pending.failed = true;
@@ -1007,7 +1015,7 @@
       nativeJobs.length = 0;
       queuedNativeClips.clear();
       logError('Native voice TTS sentence failed after retries:', err && err.name);
-      reportVoice('VOICE-ERROR', 'TTS sentence failed (native)');
+      reportVoice('VOICE-ERROR', 'TTS sentence failed (native): ' + detail);
       appendMessage('Voice output failed. Try again.', 'error-message');
       stopped = true;
       teardownObserver();
@@ -1061,7 +1069,7 @@
           await Promise.resolve(bridge.pause()).catch(function () {});
         }
       }()).catch(function (err) {
-        failNativeJob(expiredJob, err);
+        failNativeJob(expiredJob, err, 'restart');
       }).finally(function () {
         nativeRestartPromise = null;
         nativeRestarting = false;
@@ -1108,7 +1116,7 @@
           cancelToken(job.token);
         }
         if (!live()) return;
-        failNativeJob(job, err);
+        failNativeJob(job, err, 'request');
       }).then(function () {
         pendingEnqueues--;
         if (live()) pump();

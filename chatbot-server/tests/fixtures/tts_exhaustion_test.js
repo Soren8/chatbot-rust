@@ -396,7 +396,10 @@ const scenarios = {
     assert.equal(s.state.finished, 1, 'native must end the session');
     assert.equal(s.state.ended, 0, 'native must not mark a clean end of queue');
     assert.deepEqual(s.state.chatErrors, ['Voice output failed. Try again.'], 'native must show the failure');
-    assert(s.state.reports.includes('VOICE-ERROR:TTS sentence failed (native)'), 'native must report the failure');
+    const nativeReports = s.state.reports.filter(r => r.startsWith('VOICE-ERROR:TTS sentence failed (native): '));
+    assert.equal(nativeReports.length, 1, 'native must report the failure once: ' + JSON.stringify(s.state.reports));
+    assert.match(nativeReports[0], /^VOICE-ERROR:TTS sentence failed \(native\): request name=Error textLen=13 outstanding=\d+$/,
+      'native must report the request reason without text: ' + nativeReports[0]);
     assert(s.posts.length >= 4 && s.posts.length <= 8, 'native must bound retries, got ' + s.posts.length);
     assert(s.posts.every(p => p.text === 'One here now.' || p.text === 'Two here now.'), 'native must not advance beyond the window');
   },
