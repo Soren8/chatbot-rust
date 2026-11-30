@@ -263,23 +263,26 @@ async function checkParity() {
     { text: FINAL, generating: false },
   ];
   const historical = [{ text: FINAL, generating: false }];
-  const expected = ['Hello world.', 'How are you today.', 'Thanks for asking.'];
-
+  // Batch boundaries depend on timing; the joined text does not.
   const dStream = desktopDrive(streaming);
   await dStream.run();
-  assert.deepEqual(dStream.state.played, expected, 'desktop streaming speaks once in order: ' + JSON.stringify(dStream.state.played));
+  assert.equal(dStream.state.played[0], 'Hello world.', 'desktop streaming requests the first sentence alone');
+  assert.equal(dStream.state.played.join(' '), FINAL, 'desktop streaming speaks once in order: ' + JSON.stringify(dStream.state.played));
 
   const dHist = desktopDrive(historical, { settled: true, initialRaw: FINAL });
   await dHist.run();
-  assert.deepEqual(dHist.state.played, expected, 'desktop historical speaks the same text: ' + JSON.stringify(dHist.state.played));
+  assert.equal(dHist.state.played.join(' '), FINAL, 'desktop historical speaks the same text: ' + JSON.stringify(dHist.state.played));
 
   const nStream = nativeDrive(streaming);
   await nStream.run();
-  assert.deepEqual(nStream.posts.map((p) => p.text), expected, 'native streaming requests once in order: ' + JSON.stringify(nStream.posts.map((p) => p.text)));
+  const nStreamTexts = nStream.posts.map((p) => p.text);
+  assert.equal(nStreamTexts[0], 'Hello world.', 'native streaming requests the first sentence alone');
+  assert.equal(nStreamTexts.join(' '), FINAL, 'native streaming requests once in order: ' + JSON.stringify(nStreamTexts));
 
   const nHist = nativeDrive(historical, { settled: true, initialRaw: FINAL });
   await nHist.run();
-  assert.deepEqual(nHist.posts.map((p) => p.text), expected, 'native historical requests the same text: ' + JSON.stringify(nHist.posts.map((p) => p.text)));
+  const nHistTexts = nHist.posts.map((p) => p.text);
+  assert.equal(nHistTexts.join(' '), FINAL, 'native historical requests the same text: ' + JSON.stringify(nHistTexts));
 }
 
 async function checkThinking() {
@@ -449,8 +452,10 @@ async function checkIncremental() {
     await d.run();
     const spoken = name === 'desktop' ? d.state.played : d.posts.map((p) => p.text);
     assert(spoken.length > 0, name + ' speaks');
-    assert.deepEqual(spoken, sentences.slice(0, spoken.length), name + ' speaks each sentence once in order');
-    if (name === 'desktop') assert.equal(spoken.length, sentences.length, 'desktop speaks the whole reply');
+    const spokenText = spoken.join(' ');
+    const spokenCount = spokenText.split('. ').length;
+    assert.equal(spokenText, sentences.slice(0, spokenCount).join(' '), name + ' speaks each sentence once in order');
+    if (name === 'desktop') assert.equal(spokenCount, sentences.length, 'desktop speaks the whole reply');
     assert(scanned <= 20 * finalLength, name + ' split scanned ' + scanned + ' chars for a ' + finalLength + '-char reply');
     assert(getTextCalls > steps.length, name + ' reads text more often than it is published (' + getTextCalls + ' reads)');
     assert(
