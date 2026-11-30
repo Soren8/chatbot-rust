@@ -8,7 +8,7 @@ Current privacy and agent-connection behavior: [docs/design-privacy.md](docs/des
 
 ## Running tests
 
-**Use targeted tests by default for faster iteration.** Run the smallest relevant package and test target via `testctl`, adding a test-name filter when appropriate. Do not run `cargo test` on the host or agent toolchain. GitHub Actions runs every suite on each branch push and pull request; a full local run is not a routine completion requirement.
+**Use targeted tests by default for faster iteration.** Run the smallest relevant package and test target via `testctl`, adding a test-name filter when appropriate. Do not run `cargo test` on the host or agent toolchain. GitHub Actions runs every suite on each branch push and pull request, so a full local run is never a completion requirement here: this takes precedence over any general rule that asks for a full-suite run before reporting a task complete. Run a full local suite only when the user asks for one.
 
 ```bash
 testctl --project chatbot-rust --suite test --repo /workspace/chatbot-rust --package chatbot-server --test integration --filter js_syntax::
@@ -32,7 +32,7 @@ The `tests` service caps CPU pressure at half the physical cores (`CARGO_BUILD_J
 
 Use `--package NAME` (repeatable), `--test TARGET` or `--lib`, and `--filter NAME` with optional `--exact` to select relevant tests. Omit selectors for a full workspace run. Select a package and target when possible to avoid compiling unrelated test binaries. Confirm the intended tests actually ran: a filter matching zero tests is not verification.
 
-**Do not repeat unchanged green tests.** Tee output to `temp/test-logs/` and inspect the saved file if you need details again. Expand to other affected targets when the change affects shared behavior. Run the full local suite only when explicitly requested or when the affected scope cannot be covered reliably by targeted tests.
+**Do not repeat unchanged green tests.** Tee output to `temp/test-logs/` and inspect the saved file if you need details again. Expand to other affected targets when the change affects shared behavior. When the affected scope cannot be covered reliably by targeted tests, say so and name what CI will cover instead of starting a full local run.
 
 If a test fails because implementation code needs fixing, fix the code and re-run the affected tests. Never weaken or rewrite a test's expectations to make broken code pass. Updating existing tests is expected when the change intentionally alters the behavior or wiring they cover (refactors, replaced code paths, harness dependencies); make those updates without stopping and call them out in the handoff. Do not narrow a selection to hide a known failure, ignore failures, or declare the task done while required tests are failing.
 
