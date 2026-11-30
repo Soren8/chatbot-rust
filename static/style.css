@@ -683,7 +683,7 @@ body {
     color: #d0d0d0;
 }
 
-.error-log-text {
+.debug-log-text {
     max-height: 60vh;
     overflow-y: auto;
     white-space: pre-wrap;

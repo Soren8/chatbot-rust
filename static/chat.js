@@ -2296,38 +2296,38 @@ $(document).ready(function() {
     });
   });
 
-  // Error log dialog: recent client log lines, rendered as plain text only.
-  var errorLogText = '';
-  function renderErrorLog() {
-    var pre = document.getElementById('error-log-text');
+  // Debug log dialog: recent client log lines, rendered as plain text only.
+  var debugLogText = '';
+  function renderDebugLog() {
+    var pre = document.getElementById('debug-log-text');
     if (!pre) return Promise.resolve();
     return window.NativeBridge.recentClientLog().then(function(lines) {
-      errorLogText = window.NativeBridge.formatClientLog(lines);
-      pre.textContent = errorLogText || 'No log lines yet.';
+      debugLogText = window.NativeBridge.formatClientLog(lines);
+      pre.textContent = debugLogText || 'No log lines yet.';
       pre.scrollTop = pre.scrollHeight;
     });
   }
-  $('#error-log-open').on('click', function() {
-    var modalEl = document.getElementById('error-log-modal');
+  $('#debug-log-open').on('click', function() {
+    var modalEl = document.getElementById('debug-log-modal');
     if (!modalEl) return;
     bootstrap.Modal.getOrCreateInstance(modalEl).show();
-    renderErrorLog();
+    renderDebugLog();
   });
-  $('#error-log-modal').on('shown.bs.modal', function() {
-    var pre = document.getElementById('error-log-text');
+  $('#debug-log-modal').on('shown.bs.modal', function() {
+    var pre = document.getElementById('debug-log-text');
     if (pre) pre.scrollTop = pre.scrollHeight;
   });
-  $('#error-log-refresh').on('click', function() { renderErrorLog(); });
-  $('#error-log-clear').on('click', function() {
-    window.NativeBridge.clearClientLog().then(renderErrorLog);
+  $('#debug-log-refresh').on('click', function() { renderDebugLog(); });
+  $('#debug-log-clear').on('click', function() {
+    window.NativeBridge.clearClientLog().then(renderDebugLog);
   });
-  $('#error-log-copy').on('click', function() {
+  $('#debug-log-copy').on('click', function() {
     var $btn = $(this);
-    copyToClipboard(errorLogText).then(function() {
+    copyToClipboard(debugLogText).then(function() {
       $btn.addClass('copied').text('Copied');
       setTimeout(function() { $btn.removeClass('copied').text('Copy'); }, 2000);
     }).catch(function(err) {
-      console.error('Failed to copy error log:', err);
+      console.error('Failed to copy debug log:', err);
       $btn.addClass('copy-failed').text('Copy failed').attr('title', 'Copy failed — select and copy manually');
       setTimeout(function() {
         $btn.removeClass('copy-failed').text('Copy').attr('title', 'Copy to clipboard');

@@ -99,25 +99,25 @@ test('code copy button copies and shows copy-failed when the clipboard refuses',
   await expect(btn).toHaveAttribute('title', /Copy failed/);
 });
 
-test('error log dialog shows reported voice lines and copies them', async ({ page, context, baseURL }) => {
+test('debug log dialog shows reported voice lines and copies them', async ({ page, context, baseURL }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseURL });
-  await signUpAndOpenChat(page, 'errorlog');
+  await signUpAndOpenChat(page, 'debuglog');
   await page.evaluate(() => window.reportVoice('VOICE', 'x-test-line'));
-  await page.locator('#error-log-open').click();
-  const log = page.locator('#error-log-text');
-  await expect(page.locator('#error-log-modal')).toBeVisible();
+  await page.locator('#debug-log-open').click();
+  const log = page.locator('#debug-log-text');
+  await expect(page.locator('#debug-log-modal')).toBeVisible();
   await expect(log).toContainText(/\d\d:\d\d:\d\d\.\d{3} VOICE voice: x-test-line/);
   await expect.poll(() => log.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 1)).toBe(true);
 
-  const copy = page.locator('#error-log-copy');
+  const copy = page.locator('#debug-log-copy');
   await copy.click();
   await expect(copy).toHaveClass(/copied/);
   expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/\d\d:\d\d:\d\d\.\d{3} VOICE voice: x-test-line/);
 
-  await page.locator('#error-log-clear').click();
+  await page.locator('#debug-log-clear').click();
   await expect(log).toHaveText('No log lines yet.');
-  await page.locator('#error-log-modal [data-bs-dismiss="modal"]').last().click();
-  await expect(page.locator('#error-log-modal')).toBeHidden();
+  await page.locator('#debug-log-modal [data-bs-dismiss="modal"]').last().click();
+  await expect(page.locator('#debug-log-modal')).toBeHidden();
 });
 
 test('page never writes hist_enc_key nor sends X-Enc-Key', async ({ page, context, diag }) => {

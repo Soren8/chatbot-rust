@@ -83,7 +83,7 @@
     } catch (e) { /* ignore */ }
   }
 
-  // In-memory Error log for pages without the native Logger buffer
+  // In-memory Debug log for pages without the native Logger buffer
   // (desktop browsers, older APKs). The native buffer already holds these.
   const CLIENT_LOG_CAPACITY = 300;
   const clientLog = [];

@@ -188,13 +188,13 @@
                         </div>
                     </div>
 
-                    <div id="error-log-card" class="card mb-3">
+                    <div id="debug-log-card" class="card mb-3">
                         <div class="card-header">
-                            <h6 class="mb-0">Error log</h6>
+                            <h6 class="mb-0">Debug log</h6>
                         </div>
                         <div class="card-body d-flex flex-column gap-2">
-                            <p class="small mb-0 text-hint">Recent voice and error log lines to copy into a bug report.</p>
-                            <button id="error-log-open" type="button" class="btn btn-outline-secondary btn-sm">Error log</button>
+                            <p class="small mb-0 text-hint">Recent voice and debug log lines to copy into a bug report.</p>
+                            <button id="debug-log-open" type="button" class="btn btn-outline-secondary btn-sm">Debug log</button>
                         </div>
                     </div>
 
@@ -271,20 +271,20 @@
         </div>
     </div>
 
-    <div id="error-log-modal" class="modal fade" tabindex="-1" aria-labelledby="error-log-title" aria-hidden="true">
+    <div id="debug-log-modal" class="modal fade" tabindex="-1" aria-labelledby="debug-log-title" aria-hidden="true">
         <div class="modal-dialog modal-lg">
             <div class="modal-content bg-dark text-light border-secondary">
                 <div class="modal-header">
-                    <h5 id="error-log-title" class="modal-title">Error log</h5>
+                    <h5 id="debug-log-title" class="modal-title">Debug log</h5>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body">
-                    <pre id="error-log-text" class="error-log-text small mb-0"></pre>
+                    <pre id="debug-log-text" class="debug-log-text small mb-0"></pre>
                 </div>
                 <div class="modal-footer">
-                    <button id="error-log-copy" type="button" class="btn btn-outline-primary btn-sm" title="Copy to clipboard">Copy</button>
-                    <button id="error-log-refresh" type="button" class="btn btn-outline-secondary btn-sm">Refresh</button>
-                    <button id="error-log-clear" type="button" class="btn btn-outline-danger btn-sm">Clear</button>
+                    <button id="debug-log-copy" type="button" class="btn btn-outline-primary btn-sm" title="Copy to clipboard">Copy</button>
+                    <button id="debug-log-refresh" type="button" class="btn btn-outline-secondary btn-sm">Refresh</button>
+                    <button id="debug-log-clear" type="button" class="btn btn-outline-danger btn-sm">Clear</button>
                     <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Close</button>
                 </div>
             </div>
