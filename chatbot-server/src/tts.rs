@@ -379,6 +379,16 @@ pub async fn handle_tts_stream(
         TtsBinding::Guest => {}
     }
 
+    let cached = services.pending_tts().cached_clip(
+        &admitted_binding,
+        &admitted_destination,
+        &cleaned,
+    );
+    debug!(hit = cached.is_some(), "TTS clip cache lookup");
+    if let Some(audio) = cached {
+        return build_tts_audio_response(lease.complete(audio));
+    }
+
     // Synthesize with the admitted destination, not a newly selected backend.
     let owned_policy = crate::policy::TtsPolicy::new(
         services.tts_policy().access(),
@@ -408,6 +418,12 @@ pub async fn handle_tts_stream(
                 );
                 return Err(mapped);
             }
+            services.pending_tts().remember_clip(
+                admitted_binding,
+                admitted_destination,
+                cleaned,
+                &audio,
+            );
             let audio = lease.complete(audio);
             build_tts_audio_response(audio)
         }
