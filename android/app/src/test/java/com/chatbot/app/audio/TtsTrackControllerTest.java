@@ -6,10 +6,14 @@ import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import android.media.AudioAttributes;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 /**
@@ -325,5 +329,98 @@ public final class TtsTrackControllerTest {
         controller.releaseTrack();
         stopped.join(2000);
         assertFalse("stop wakes a waiter", stopped.isAlive());
+    }
+
+    /** A MODE_STREAM track: while paused it accepts only what fits its buffer, then returns 0. */
+    private TtsTrackController.Writer<Track> pausedTrackWriter(int capacity, AtomicInteger total) {
+        AtomicInteger buffered = new AtomicInteger();
+        return (track, pcm, offset, length) -> {
+            int accepted = length;
+            if (controller.isPaused()) {
+                accepted = Math.min(length, capacity - buffered.get());
+                buffered.addAndGet(accepted);
+            }
+            total.addAndGet(accepted);
+            return accepted;
+        };
+    }
+
+    private Thread writeInBackground(Track track, byte[] pcm, AtomicBoolean active,
+            TtsTrackController.Writer<Track> writer, Boolean[] result, Throwable[] error) {
+        Thread thread = new Thread(() -> {
+            try {
+                result[0] = controller.writeFully(track, pcm, active::get, writer);
+            } catch (Throwable e) {
+                error[0] = e;
+            }
+        });
+        thread.start();
+        return thread;
+    }
+
+    @Test
+    public void writesWaitOutAPauseInsteadOfFailingAndFinishOnResume() throws Exception {
+        Track track = ensure(24000, true);
+        controller.pause(() -> true);
+        AtomicInteger total = new AtomicInteger();
+        Boolean[] result = {null};
+        Throwable[] error = {null};
+        Thread writer = writeInBackground(track, new byte[1000], new AtomicBoolean(true),
+                pausedTrackWriter(100, total), result, error);
+
+        writer.join(300);
+        assertNull("a full buffer while paused is not a write failure", error[0]);
+        assertTrue("the write waits out the pause", writer.isAlive());
+        assertEquals(100, total.get());
+
+        assertTrue(controller.resume(() -> true));
+        writer.join(2000);
+        assertFalse(writer.isAlive());
+        assertNull(error[0]);
+        assertEquals(Boolean.TRUE, result[0]);
+        assertEquals(1000, total.get());
+    }
+
+    @Test
+    public void stopWhilePausedEndsTheWriteWithoutFailing() throws Exception {
+        Track track = ensure(24000, true);
+        controller.pause(() -> true);
+        AtomicBoolean active = new AtomicBoolean(true);
+        Boolean[] result = {null};
+        Throwable[] error = {null};
+        Thread writer = writeInBackground(track, new byte[1000], active,
+                pausedTrackWriter(100, new AtomicInteger()), result, error);
+
+        writer.join(300);
+        assertNull(error[0]);
+        assertTrue(writer.isAlive());
+        active.set(false);
+        controller.releaseTrack();
+        writer.join(2000);
+        assertFalse(writer.isAlive());
+        assertNull("stop is not a write failure", error[0]);
+        assertEquals(Boolean.FALSE, result[0]);
+    }
+
+    @Test
+    public void zeroWriteWhileNotPausedStillFails() {
+        Track track = ensure(24000, true);
+        try {
+            controller.writeFully(track, new byte[1000], () -> true, (t, pcm, offset, length) -> 0);
+            fail("expected IOException");
+        } catch (IOException e) {
+            assertEquals("AudioTrack write failed: 0", e.getMessage());
+        }
+    }
+
+    @Test
+    public void negativeWriteFails() {
+        Track track = ensure(24000, true);
+        try {
+            controller.writeFully(track, new byte[1000], () -> true, (t, pcm, offset, length) -> -3);
+            fail("expected IOException");
+        } catch (IOException e) {
+            assertEquals("AudioTrack write failed: -3", e.getMessage());
+        }
     }
 }

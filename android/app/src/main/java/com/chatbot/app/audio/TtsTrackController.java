@@ -2,6 +2,7 @@ package com.chatbot.app.audio;
 
 import android.media.AudioAttributes;
 
+import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -49,6 +50,11 @@ public final class TtsTrackController<T, F> {
         void onCreated(T track);
     }
 
+    /** One blocking track write; returns bytes accepted, or a negative error code. */
+    public interface Writer<T> {
+        int write(T track, byte[] pcm, int offset, int length);
+    }
+
     private final Platform<T, F> platform;
     private volatile T track;
     private volatile int trackSampleRate;
@@ -56,6 +62,7 @@ public final class TtsTrackController<T, F> {
     private volatile int focusUsage = -1;
     private F focus;
     private boolean paused;
+    private long pauses;
 
     public TtsTrackController(Platform<T, F> platform, int defaultSampleRate) {
         this.platform = platform;
@@ -194,6 +201,7 @@ public final class TtsTrackController<T, F> {
         }
         if (!paused) {
             paused = true;
+            pauses++;
             T existing = track;
             if (existing != null) {
                 platform.pause(existing);
@@ -230,5 +238,51 @@ public final class TtsTrackController<T, F> {
             wait(100);
         }
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    }
+
+    /**
+     * Writes all whole 16-bit samples of {@code pcm} to {@code target},
+     * waiting out a pause that leaves the track accepting nothing. Returns
+     * false when {@code active} turns false or the track is replaced,
+     * otherwise whether anything was written.
+     */
+    public boolean writeFully(T target, byte[] pcm, BooleanSupplier active, Writer<T> writer) throws IOException {
+        int offset = 0;
+        int remaining = pcm.length & ~1;
+        while (remaining > 0) {
+            if (!active.getAsBoolean() || current() != target) {
+                return false;
+            }
+            boolean pausedBefore;
+            long pausesBefore;
+            synchronized (this) {
+                pausedBefore = paused;
+                pausesBefore = pauses;
+            }
+            int written = writer.write(target, pcm, offset, remaining);
+            if (written < 0) {
+                throw new IOException("AudioTrack write failed: " + written);
+            }
+            if (written == 0) {
+                long waited;
+                try {
+                    waited = awaitResumed(() -> active.getAsBoolean() && current() == target);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                boolean pausedSince;
+                synchronized (this) {
+                    pausedSince = paused || pauses != pausesBefore;
+                }
+                if (!pausedBefore && !pausedSince && waited <= 0) {
+                    throw new IOException("AudioTrack write failed: " + written);
+                }
+                continue;
+            }
+            offset += written;
+            remaining -= written;
+        }
+        return offset > 0;
     }
 }

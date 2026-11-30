@@ -530,26 +530,18 @@ public class NativeVoiceTtsPlugin extends Plugin {
     }
 
     private boolean writePcmBlocking(AudioTrack track, byte[] pcm, long generation) throws IOException {
-        int offset = 0;
-        int remaining = pcm.length & ~1;
-        while (remaining > 0) {
-            if (!isGenerationActive(generation) || tracks.current() != track) {
-                return false;
-            }
+        return tracks.writeFully(track, pcm, () -> isGenerationActive(generation), (target, data, offset, length) -> {
             int written;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                written = track.write(pcm, offset, remaining, AudioTrack.WRITE_BLOCKING);
+                written = target.write(data, offset, length, AudioTrack.WRITE_BLOCKING);
             } else {
-                written = track.write(pcm, offset, remaining);
+                written = target.write(data, offset, length);
             }
-            if (written <= 0) {
-                throw new IOException("AudioTrack write failed: " + written);
+            if (written > 0) {
+                bytesWritten.addAndGet(written);
             }
-            offset += written;
-            remaining -= written;
-            bytesWritten.addAndGet(written);
-        }
-        return offset > 0;
+            return written;
+        });
     }
 
     private boolean isVoiceRouteActive() {
