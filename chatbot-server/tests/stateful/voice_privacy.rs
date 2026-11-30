@@ -226,6 +226,37 @@ async fn standard_set_can_use_standard_stt_and_tts_with_upstream_synthesis() {
 }
 
 #[tokio::test]
+async fn repeated_tts_for_same_set_and_text_reuses_clip_without_upstream_resynthesis() {
+    let _guard = common::test_lock();
+    let (addr, _, tts_hits, shutdown, server) = voice_stub().await;
+    let (_workspace, app, first, second, _, set_id, version) = setup_with_voice_level(addr, "standard").await;
+    let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"standard"})).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+
+    let mut tokens = Vec::new();
+    let mut clips = Vec::new();
+    for text in ["Play this again.", "Play this again.", "A different sentence."] {
+        let (status, issued) = json_post(&app, &first, "/tts", json!({"text":text,"set_id":set_id})).await;
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        let token = issued["token"].as_str().unwrap().to_owned();
+        assert!(!tokens.contains(&token), "each round must admit a new token");
+        let response = app.clone().oneshot(Request::builder().uri(format!("/tts_stream/{token}"))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        clips.push(to_bytes(response.into_body(), 4096).await.unwrap());
+        tokens.push(token);
+        if tokens.len() == 2 {
+            assert_eq!(tts_hits.load(Ordering::SeqCst), 1, "identical text must not resynthesize");
+        }
+    }
+    assert_eq!(clips[0], clips[1], "reused clip must be byte-identical");
+    assert_eq!(tts_hits.load(Ordering::SeqCst), 2, "different text must synthesize");
+    shutdown.send(()).unwrap(); server.await.unwrap();
+}
+
+#[tokio::test]
 async fn standard_set_denies_non_private_stt_and_tts_without_upstream() {
     let _guard = common::test_lock();
     let (addr, stt_hits, tts_hits, shutdown, server) = voice_stub().await;

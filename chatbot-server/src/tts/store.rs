@@ -5,8 +5,8 @@
 //! replay/busy/missing arbitration, cancellation and the generation lease
 //! that releases the generating flag on success, failure or drop.
 
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chatbot_core::{config::PrivacyLevel, history::SetId};
@@ -17,6 +17,8 @@ const MAX_PENDING_TTS: usize = 128;
 const TTS_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 // Initial transfer plus three retries, matching NativeVoiceTts MAX_CLIP_ATTEMPTS.
 const MAX_TTS_REPLAYS: u8 = 3;
+const TTS_CLIP_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const TTS_CLIP_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Final wire bytes for one TTS clip, in whatever codec the config selects.
 /// Cached verbatim for replays so synthesis and encoding both happen once.
@@ -103,10 +105,39 @@ pub(crate) enum BeginOutcome<'a> {
     Exhausted,
 }
 
+/// One synthesized clip reusable across tokens with an identical binding,
+/// destination and cleaned text. Insertion order is oldest first.
+struct CachedClip {
+    binding: TtsBinding,
+    destination: TtsDestination,
+    text: String,
+    audio: TtsWireAudio,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+struct ClipCache {
+    clips: VecDeque<CachedClip>,
+    bytes: usize,
+}
+
+impl ClipCache {
+    fn prune(&mut self) {
+        self.clips
+            .retain(|clip| clip.created_at.elapsed() <= TTS_CLIP_CACHE_TTL);
+        self.recount();
+    }
+
+    fn recount(&mut self) {
+        self.bytes = self.clips.iter().map(|clip| clip.audio.bytes.len()).sum();
+    }
+}
+
 /// Token-session map with the admission/eviction policy. Each method takes
 /// the lock only for its own arbitration; no lock is held across synthesis.
 pub(crate) struct PendingTtsStore {
     map: RwLock<HashMap<String, PendingTts>>,
+    clips: Mutex<ClipCache>,
     receipts: RwLock<crate::idempotency::OwnerReceipts<String>>,
     pub(crate) operations: crate::idempotency::InFlightOperations,
 }
@@ -115,9 +146,80 @@ impl PendingTtsStore {
     pub(crate) fn new() -> Self {
         Self {
             map: RwLock::new(HashMap::new()),
+            clips: Mutex::default(),
             receipts: RwLock::default(),
             operations: crate::idempotency::InFlightOperations::default(),
         }
+    }
+
+    /// Previously synthesized audio for an identical binding, destination and
+    /// cleaned text. Guests are never served from this cache.
+    pub(crate) fn cached_clip(
+        &self,
+        binding: &TtsBinding,
+        destination: &TtsDestination,
+        text: &str,
+    ) -> Option<TtsWireAudio> {
+        if matches!(binding, TtsBinding::Guest) || text.is_empty() {
+            return None;
+        }
+        let mut cache = self.clips.lock().expect("tts clip cache lock");
+        cache.prune();
+        cache
+            .clips
+            .iter()
+            .find(|clip| {
+                clip.binding == *binding && clip.destination == *destination && clip.text == text
+            })
+            .map(|clip| clip.audio.clone())
+    }
+
+    /// Keep a freshly synthesized clip for later identical requests. Guests,
+    /// empty text and clips larger than the whole budget are not cached.
+    pub(crate) fn remember_clip(
+        &self,
+        binding: TtsBinding,
+        destination: TtsDestination,
+        text: String,
+        audio: &TtsWireAudio,
+    ) {
+        self.remember_clip_at(binding, destination, text, audio, Instant::now());
+    }
+
+    fn remember_clip_at(
+        &self,
+        binding: TtsBinding,
+        destination: TtsDestination,
+        text: String,
+        audio: &TtsWireAudio,
+        created_at: Instant,
+    ) {
+        if matches!(binding, TtsBinding::Guest)
+            || text.is_empty()
+            || audio.bytes.len() > TTS_CLIP_CACHE_MAX_BYTES
+        {
+            return;
+        }
+        let mut cache = self.clips.lock().expect("tts clip cache lock");
+        cache.prune();
+        cache.clips.retain(|clip| {
+            clip.binding != binding || clip.destination != destination || clip.text != text
+        });
+        cache.recount();
+        while cache.bytes + audio.bytes.len() > TTS_CLIP_CACHE_MAX_BYTES {
+            let Some(oldest) = cache.clips.pop_front() else {
+                break;
+            };
+            cache.bytes -= oldest.audio.bytes.len();
+        }
+        cache.bytes += audio.bytes.len();
+        cache.clips.push_back(CachedClip {
+            binding,
+            destination,
+            text,
+            audio: audio.clone(),
+            created_at,
+        });
     }
 
     pub(crate) fn replay_admission(
@@ -201,8 +303,9 @@ impl PendingTtsStore {
         map.get(token).map(|pending| pending.binding.clone())
     }
 
-    /// Remove all pending/cached tokens bound to one owned set. Called while
-    /// holding that set's exclusive privacy permit during a successful mode
+    /// Remove all pending/cached tokens and reusable clips bound to one owned
+    /// set. Called while holding that set's exclusive privacy permit during a
+    /// successful mode
     /// change so stale tokens cannot synthesize under a new mode.
     pub(crate) fn invalidate_owner_set(&self, owner: &str, set_id: SetId) {
         let owner = normalise_tts_owner(owner);
@@ -215,6 +318,16 @@ impl PendingTtsStore {
             } => bound != &owner || *bound_id != set_id,
             _ => true,
         });
+        let mut cache = self.clips.lock().expect("tts clip cache lock");
+        cache.clips.retain(|clip| match &clip.binding {
+            TtsBinding::Set {
+                owner: bound,
+                set_id: bound_id,
+                ..
+            } => bound != &owner || *bound_id != set_id,
+            _ => true,
+        });
+        cache.recount();
     }
 
     /// Arbitrate one stream request: cached audio, first generation with a
@@ -948,5 +1061,135 @@ mod tests {
         assert_eq!(store.stored_receipts("user:other"), 1);
         assert_eq!(store.replay_admission("user:other", &op(0)).unwrap().as_deref(), Some("other-token"));
         assert_eq!(store.replay_admission("guest:flood", &op(9_999)).unwrap().as_deref(), Some("flood-9999"));
+    }
+
+    fn set_binding(owner: &str, set_id: SetId, required: PrivacyLevel) -> TtsBinding {
+        TtsBinding::Set {
+            owner: owner.to_string(),
+            set_id,
+            required,
+        }
+    }
+
+    fn clip_destination(voice: &str) -> TtsDestination {
+        let mut destination = TtsDestination::fallback();
+        destination.synthesis.base_url = "http://voice.test/v1".to_string();
+        destination.synthesis.voice = Some(voice.to_string());
+        destination.required = PrivacyLevel::Standard;
+        destination
+    }
+
+    #[test]
+    fn clip_cache_hits_only_identical_binding_destination_and_text() {
+        let store = PendingTtsStore::new();
+        let set = SetId::new();
+        let binding = set_binding("alice", set, PrivacyLevel::Standard);
+        let destination = clip_destination("af_heart");
+        store.remember_clip(binding.clone(), destination.clone(), "Hello.".to_string(), &test_audio(&[7, 8]));
+
+        let hit = store
+            .cached_clip(&binding, &destination, "Hello.")
+            .expect("identical request must hit");
+        assert_eq!(hit.bytes, vec![7, 8]);
+
+        assert!(store.cached_clip(&binding, &destination, "Hello!").is_none(), "different text");
+        for other in [
+            set_binding("bob", set, PrivacyLevel::Standard),
+            set_binding("alice", SetId::new(), PrivacyLevel::Standard),
+            set_binding("alice", set, PrivacyLevel::NonPrivate),
+            TtsBinding::LegacyPrivate { owner: "alice".to_string() },
+        ] {
+            assert!(store.cached_clip(&other, &destination, "Hello.").is_none(), "{other:?}");
+        }
+        let mut other_codec = destination.clone();
+        other_codec.codec = "wav".to_string();
+        let mut other_required = destination.clone();
+        other_required.required = PrivacyLevel::Private;
+        for other in [clip_destination("alloy"), other_codec, other_required] {
+            assert!(store.cached_clip(&binding, &other, "Hello.").is_none(), "different destination");
+        }
+    }
+
+    #[test]
+    fn clip_cache_never_stores_or_serves_guests_or_empty_text() {
+        let store = PendingTtsStore::new();
+        let destination = clip_destination("af_heart");
+        store.remember_clip(TtsBinding::Guest, destination.clone(), "Hello.".to_string(), &test_audio(&[1]));
+        assert!(store.cached_clip(&TtsBinding::Guest, &destination, "Hello.").is_none());
+        assert!(store.clips.lock().unwrap().clips.is_empty(), "guest clip must not be stored");
+
+        let binding = TtsBinding::LegacyPrivate { owner: "alice".to_string() };
+        store.remember_clip(binding.clone(), destination.clone(), String::new(), &test_audio(&[0]));
+        assert!(store.cached_clip(&binding, &destination, "").is_none());
+        assert!(store.clips.lock().unwrap().clips.is_empty(), "silence clip must not be stored");
+    }
+
+    #[test]
+    fn clip_cache_expires_after_ttl_from_insertion() {
+        let store = PendingTtsStore::new();
+        let binding = TtsBinding::LegacyPrivate { owner: "alice".to_string() };
+        let destination = clip_destination("af_heart");
+        let now = Instant::now();
+        store.remember_clip_at(binding.clone(), destination.clone(), "old".to_string(), &test_audio(&[1]), now - Duration::from_secs(31 * 60));
+        store.remember_clip_at(binding.clone(), destination.clone(), "fresh".to_string(), &test_audio(&[2]), now - Duration::from_secs(29 * 60));
+
+        assert!(store.cached_clip(&binding, &destination, "old").is_none(), "expired clip must miss");
+        assert!(store.cached_clip(&binding, &destination, "fresh").is_some(), "clip within TTL must hit");
+        let cache = store.clips.lock().unwrap();
+        assert_eq!(cache.clips.len(), 1, "expired clip must be pruned");
+        assert_eq!(cache.bytes, 1);
+    }
+
+    #[test]
+    fn clip_cache_evicts_oldest_first_and_skips_oversize_clips() {
+        let store = PendingTtsStore::new();
+        let binding = TtsBinding::LegacyPrivate { owner: "alice".to_string() };
+        let destination = clip_destination("af_heart");
+        let quarter = vec![0_u8; TTS_CLIP_CACHE_MAX_BYTES / 4];
+        for text in ["one", "two", "three", "four"] {
+            store.remember_clip(binding.clone(), destination.clone(), text.to_string(), &test_audio(&quarter));
+        }
+        assert_eq!(store.clips.lock().unwrap().bytes, TTS_CLIP_CACHE_MAX_BYTES);
+
+        store.remember_clip(binding.clone(), destination.clone(), "five".to_string(), &test_audio(&[1]));
+        assert!(store.cached_clip(&binding, &destination, "one").is_none(), "oldest clip must be evicted");
+        for text in ["two", "three", "four", "five"] {
+            assert!(store.cached_clip(&binding, &destination, text).is_some(), "{text} must be retained");
+        }
+
+        let oversize = vec![0_u8; TTS_CLIP_CACHE_MAX_BYTES + 1];
+        store.remember_clip(binding.clone(), destination.clone(), "huge".to_string(), &test_audio(&oversize));
+        assert!(store.cached_clip(&binding, &destination, "huge").is_none(), "oversize clip must not be cached");
+        for text in ["two", "three", "four", "five"] {
+            assert!(store.cached_clip(&binding, &destination, text).is_some(), "oversize clip must not evict {text}");
+        }
+        assert!(store.clips.lock().unwrap().bytes <= TTS_CLIP_CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    fn invalidate_owner_set_clears_only_matching_clips() {
+        let store = PendingTtsStore::new();
+        let destination = clip_destination("af_heart");
+        let set = SetId::new();
+        let other_set = SetId::new();
+        let target = set_binding("alice", set, PrivacyLevel::Standard);
+        let target_other_level = set_binding("alice", set, PrivacyLevel::NonPrivate);
+        let kept = [
+            set_binding("alice", other_set, PrivacyLevel::Standard),
+            set_binding("bob", set, PrivacyLevel::Standard),
+            TtsBinding::LegacyPrivate { owner: "alice".to_string() },
+        ];
+        for binding in [&target, &target_other_level].into_iter().chain(kept.iter()) {
+            store.remember_clip(binding.clone(), destination.clone(), "Hello.".to_string(), &test_audio(&[3]));
+        }
+
+        store.invalidate_owner_set(" Alice ", set);
+
+        assert!(store.cached_clip(&target, &destination, "Hello.").is_none());
+        assert!(store.cached_clip(&target_other_level, &destination, "Hello.").is_none());
+        for binding in &kept {
+            assert!(store.cached_clip(binding, &destination, "Hello.").is_some(), "{binding:?}");
+        }
+        assert_eq!(store.clips.lock().unwrap().bytes, kept.len());
     }
 }
