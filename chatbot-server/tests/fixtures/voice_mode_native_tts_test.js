@@ -251,10 +251,10 @@ const cases = [
     assert.equal(p.state.pauses, 1);
     assert.equal(p.state.nativePaused, true, 'the native player is paused, not stopped');
     assert.equal(p.state.nativeStops, stopsBefore);
+    assert.deepEqual(p.state.posts.map(post => post.text), ['One.', 'Two. Three.']);
     p.state.posts[1].resolve(tokenResponse(p.state, 'tok1', false));
-    p.state.posts[2].resolve(tokenResponse(p.state, 'tok2', false));
     await flush();
-    assert.deepEqual(p.state.enqueued, ['tok0', 'tok1', 'tok2'], 'clips keep queueing during the pause');
+    assert.deepEqual(p.state.enqueued, ['tok0', 'tok1'], 'clips keep queueing during the pause');
     assert.equal(p.lifecycle.isCurrentButton(p.button), true, 'the play button stays live');
     assert(!p.state.resets.includes(p.button));
     p.lifecycle.resumeAfterBargeIn();

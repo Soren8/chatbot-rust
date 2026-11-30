@@ -67,8 +67,56 @@
 
   const MAX_TTS_SENTENCE_RETRIES = 3;
   const MAX_NATIVE_TTS_LOOKAHEAD = 4;
+  const MAX_TTS_OUTSTANDING_BATCHES = 2;
+  const MAX_TTS_BATCH_CHARS = 600;
   const MAX_TTS_CLIP_ATTEMPTS = 2;
   const TTS_CLIP_RETRY_BACKOFF_MS = 400;
+
+  // Leading sentences joined with single spaces up to maxChars; always at
+  // least one sentence, never split.
+  function takeTtsBatch(sentences, maxChars) {
+    var limit = (maxChars == null) ? MAX_TTS_BATCH_CHARS : maxChars;
+    var text = '';
+    var count = 0;
+    while (count < sentences.length) {
+      var sentence = String(sentences[count] || '').trim();
+      var joined = (text && sentence) ? text + ' ' + sentence : (text || sentence);
+      if (text && joined.length > limit) break;
+      text = joined;
+      count++;
+    }
+    return { count: count, text: text };
+  }
+
+  // Per-play batch former. The first batch is one sentence; later batches
+  // take every queued sentence up to MAX_TTS_BATCH_CHARS. With a source, the
+  // batches requested are recorded as source.ttsBatchPlan, and a play starts
+  // by regrouping along a recorded plan while its texts match, so a replay
+  // requests the same texts as the play that recorded it. A play that
+  // follows the plan only replaces it once it goes further; one that
+  // diverged records its own batches.
+  function createTtsBatcher(source) {
+    var recorded = (source && Array.isArray(source.ttsBatchPlan)) ? source.ttsBatchPlan : [];
+    var following = recorded.length > 0;
+    var plan = [];
+    function next(queue) {
+      var batch = null;
+      if (following && plan.length < recorded.length) {
+        var step = recorded[plan.length];
+        if (step && step.count <= queue.length) {
+          var candidate = takeTtsBatch(queue.slice(0, step.count), Infinity);
+          if (candidate.text === step.text) batch = candidate;
+        }
+        if (!batch) following = false;
+      }
+      if (!batch) batch = takeTtsBatch(plan.length === 0 ? queue.slice(0, 1) : queue);
+      queue.splice(0, batch.count);
+      plan.push({ count: batch.count, text: batch.text });
+      if (source && (!following || plan.length > recorded.length)) source.ttsBatchPlan = plan.slice();
+      return batch.text;
+    }
+    return { next: next };
+  }
 
   function desktopSentenceRetryDelay(retries, isVoiceModeActive, isLive) {
     if (!(retries < MAX_TTS_SENTENCE_RETRIES || (isVoiceModeActive() && isLive()))) return null;
@@ -360,10 +408,18 @@
     var isVoiceModeActive = deps.isVoiceModeActive;
 
     var queue = (sentences || []).slice();
+    var batcher = createTtsBatcher(null);
+    var batches = [];
     var sentenceRetries = 0;
     var cancelled = false;
     var retryTimer = null;
     var queueEntry = { sessionId: sessionId, cancel: function () { dispose(); } };
+
+    function issueBatch() {
+      if (batches.length || !queue.length) return;
+      batches.push(batcher.next(queue));
+      preload(sessionId, batches[0]);
+    }
 
     function dispose() {
       cancelled = true;
@@ -382,22 +438,21 @@
 
     function pump() {
       if (cancelled || !isLive(sessionId)) return;
-      if (!queue.length) {
+      issueBatch();
+      if (!batches.length) {
         unregisterQueue();
         onComplete(button);
         return;
       }
-      var next = queue.shift();
-      if (queue.length > 0) {
-        preload(sessionId, queue[0]);
-      }
+      var next = batches.shift();
+      issueBatch();
       playOne(sessionId, next).then(function (ok) {
         if (cancelled || !isLive(sessionId)) return;
         if (!ok) {
           var delay = desktopSentenceRetryDelay(sentenceRetries, isVoiceModeActive, function () { return isLive(sessionId); });
           if (delay !== null) {
             sentenceRetries += 1;
-            queue.unshift(next);
+            batches.unshift(next);
             retryTimer = setTimeoutFn(function () {
               retryTimer = null;
               if (cancelled || !isLive(sessionId)) return;
@@ -407,6 +462,7 @@
           }
           sentenceRetries = 0;
           queue.length = 0;
+          batches.length = 0;
           logError('Desktop TTS sentence failed after retries');
           reportVoice('VOICE-ERROR', 'TTS sentence failed (fixed list)');
           appendMessage('Voice output failed. Try again.', 'error-message');
@@ -419,9 +475,7 @@
       });
     }
 
-    if (queue.length > 0) {
-      preload(sessionId, queue[0]);
-    }
+    issueBatch();
     if (deps.registerClipCanceller) {
       try { deps.registerClipCanceller(queueEntry); } catch (e) { /* ignore */ }
     }
@@ -452,6 +506,8 @@
     // so discovery cost tracks unconsumed text, not the whole reply.
     var windowStart = 0;
     var queue = [];
+    var batcher = createTtsBatcher(source);
+    var batches = [];
     var running = false;
     var disconnectObserver = null;
     var disconnectSource = null;
@@ -485,9 +541,13 @@
         consumedLen = s.end;
         windowStart = s.start;
       }
-      if (queue.length > 0) {
-        preload(sessionId, queue[0]);
-      }
+      issueBatch();
+    }
+
+    function issueBatch() {
+      if (batches.length || !queue.length) return;
+      batches.push(batcher.next(queue));
+      preload(sessionId, batches[0]);
     }
 
     function onTextChanged() {
@@ -496,7 +556,7 @@
         return;
       }
       discoverAbsolute();
-      if (!running && queue.length) pump();
+      if (!running && batches.length) pump();
     }
 
     function teardownObserver() {
@@ -538,7 +598,7 @@
         teardownObserver();
         return;
       }
-      if (running || queue.length) return;
+      if (running || batches.length) return;
       if (isGenerating()) {
         // Source notifications wake the queue; the timer is a backstop.
         pollTimer = setTimeoutFn(function () {
@@ -550,7 +610,7 @@
         return;
       }
       discoverAbsolute();
-      if (queue.length) {
+      if (batches.length) {
         pump();
         return;
       }
@@ -562,15 +622,13 @@
     function pump() {
       if (cancelled || !isLive(sessionId) || running || retryScheduled) return;
       discoverAbsolute();
-      if (!queue.length) {
+      if (!batches.length) {
         finishIfIdle();
         return;
       }
       running = true;
-      var next = queue.shift();
-      if (queue.length > 0) {
-        preload(sessionId, queue[0]);
-      }
+      var next = batches.shift();
+      issueBatch();
       playOne(sessionId, next).then(function (ok) {
         running = false;
         if (cancelled || !isLive(sessionId)) {
@@ -581,7 +639,7 @@
           var delay = desktopSentenceRetryDelay(sentenceRetries, isVoiceModeActive, function () { return isLive(sessionId); });
           if (delay !== null) {
             sentenceRetries += 1;
-            queue.unshift(next);
+            batches.unshift(next);
             retryScheduled = true;
             retryTimer = setTimeoutFn(function () {
               retryTimer = null;
@@ -593,6 +651,7 @@
           }
           sentenceRetries = 0;
           queue.length = 0;
+          batches.length = 0;
           logError('Desktop TTS sentence failed after retries');
           reportVoice('VOICE-ERROR', 'TTS sentence failed (desktop)');
           appendMessage('Voice output failed. Try again.', 'error-message');
@@ -715,6 +774,7 @@
     var nativeRestarting = false;
     var nativeRestartPromise = null;
     var isFixedList = !!(options.sentences && options.sentences.length);
+    var batcher = createTtsBatcher(isFixedList ? null : source);
 
     var generation = voiceLifecycle.beginNativePlayback(button, function () {
       stopped = true;
@@ -751,7 +811,7 @@
         var part = parts[i];
         var isTrailingFragment = (i === parts.length - 1);
         if (isTrailingFragment && !terminator(part.text) && isGenerating()) break;
-        sentenceQueue.push(part.text);
+        pushSentence(part.text);
         consumedSentences++;
         consumedTotal++;
         last = part;
@@ -764,6 +824,11 @@
       }
     }
 
+    function pushSentence(text) {
+      var cleaned = sanitize(text || '').trim();
+      if (cleaned) sentenceQueue.push(cleaned);
+    }
+
     function ensureSession() {
       var existing = getSessionPromise ? getSessionPromise() : null;
       if (existing) return existing;
@@ -774,7 +839,7 @@
         if (!live()) return;
         var nativeSessionGen = (res && res.generation) || 0;
         nativeBackpressure = !!(res && res.maxQueuedClips > 0);
-        if (nativeBackpressure) lookahead = Math.min(MAX_NATIVE_TTS_LOOKAHEAD, res.maxQueuedClips);
+        if (nativeBackpressure) lookahead = Math.min(MAX_TTS_OUTSTANDING_BATCHES, res.maxQueuedClips);
         var nativeStarted = false;
         var listenerPromise = bridge.addListener('playbackState', function (data) {
           if (!data || !live()) return;
@@ -1071,8 +1136,7 @@
       }
       discoverSentences();
       while (sentenceQueue.length > 0 && inFlightSentences < lookahead) {
-        var text = sanitize(sentenceQueue.shift() || '').trim();
-        if (text) queueSentence(text);
+        queueSentence(batcher.next(sentenceQueue));
       }
       if (!isFixedList && isGenerating()) {
         // Source notifications and clip consumption wake the queue; the timer is a backstop.
@@ -1089,7 +1153,7 @@
 
     if (isFixedList) {
       options.sentences.forEach(function (sentence) {
-        if (sentence && String(sentence).trim()) sentenceQueue.push(String(sentence));
+        if (sentence) pushSentence(String(sentence));
       });
     }
 
@@ -1169,6 +1233,9 @@
   return {
     MAX_TTS_SENTENCE_RETRIES: MAX_TTS_SENTENCE_RETRIES,
     MAX_NATIVE_TTS_LOOKAHEAD: MAX_NATIVE_TTS_LOOKAHEAD,
+    MAX_TTS_OUTSTANDING_BATCHES: MAX_TTS_OUTSTANDING_BATCHES,
+    MAX_TTS_BATCH_CHARS: MAX_TTS_BATCH_CHARS,
+    takeTtsBatch: takeTtsBatch,
     MAX_TTS_CLIP_ATTEMPTS: MAX_TTS_CLIP_ATTEMPTS,
     TTS_CLIP_RETRY_BACKOFF_MS: TTS_CLIP_RETRY_BACKOFF_MS,
     createDesktopClipPipeline: createDesktopClipPipeline,

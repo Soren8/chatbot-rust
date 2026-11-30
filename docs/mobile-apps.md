@@ -32,15 +32,39 @@ rate remains 24 kHz. Desktop and Android retain the same `POST /tts` →
 `GET /tts_stream/{token}` flow and buffer complete sentences before playback,
 so a truncated transfer cannot cut off or repeat a partially played sentence.
 
-Android keeps a rolling window of four sentences, including pending token
-requests, downloads, ready audio, and the clip being written to AudioTrack.
-Completed sentences enter this window during LLM streaming. Token requests
-overlap, and a ready head is enqueued without waiting for later token responses.
-`TtsDownloadQueue` runs two GETs concurrently and presents their results in
-sentence order, allowing the next sentence's synthesis to overlap the current
-sentence's download. `beginSession` advertises `maxQueuedClips`; each
-generation-tagged `clipConsumed` event releases one slot. Older APKs without
-that capability continue using enqueue acknowledgements.
+Each `POST /tts` is one paid, non-streaming upstream synthesis, so both
+platforms batch sentences (`static/tts-playback.js`). The first sentence is
+requested alone so audio starts quickly, and the second request goes out as
+soon as there is text for it. After that, at most one request is outstanding
+ahead of the clip that is playing. When a request may be issued, it takes every
+sentence queued at that moment, joined with single spaces, up to
+`MAX_TTS_BATCH_CHARS` (600). A sentence is never split, so one longer than the
+cap goes alone. A streamed reply is therefore requested as roughly
+[s1] [s2] [s3..s7] [s8..]. Desktop forms a batch when it preloads, and the
+preload and the later play use the same text. Sentence-click playback uses the
+same rule.
+
+Streamed batch boundaries depend on timing, so every whole-message play
+records the batches it requested on the message's playback source
+(`ttsBatchPlan`, in memory only). A later whole-message play regroups the
+sentences along that plan while its texts still match. Its requests then carry
+exactly the original texts, which lets the server's exact-text audio cache
+answer them. A mismatch falls back to the normal rule. A replay that follows the
+plan replaces it only once it gets further than the plan, so a replay stopped
+early keeps the longer plan. A play that diverged records its own batches.
+Sentence-click lists neither use nor record a plan.
+
+On Android, a batch is one native job: one token request and one queued clip,
+covering token requests, downloads, ready audio, and the clip being written to
+AudioTrack. Token requests overlap, and a ready head is enqueued without waiting
+for later token responses. `TtsDownloadQueue` runs two GETs concurrently and
+presents their results in order, allowing the next batch's synthesis to overlap
+the current download. `beginSession` advertises `maxQueuedClips`. JS then keeps
+at most `MAX_TTS_OUTSTANDING_BATCHES` (2) jobs, the playing one and one ahead,
+and each generation-tagged `clipConsumed` event releases one slot. Older APKs
+without that capability use enqueue acknowledgements with a window of
+`MAX_NATIVE_TTS_LOOKAHEAD` (4) jobs. Because a slot frees at enqueue, they batch
+only sentences that are already queued together.
 
 Every native clip completion carries an explicit `played`, `expired`, or
 `failed` outcome. `played` releases the lookahead slot and advances in order;

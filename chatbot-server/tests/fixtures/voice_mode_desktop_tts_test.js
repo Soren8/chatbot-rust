@@ -83,12 +83,14 @@ function queueRig(opts) {
   const lifecycle = lifecycleMod.createVoiceLifecycle({
     now: () => Date.now(), createAudio: () => null, isVoiceModeActive: () => !!opts.voiceMode,
   });
-  const source = playbackSource.createMessageSource({
+  const source = opts.source || playbackSource.createMessageSource({
     sanitize: text => voiceText.sanitizeForTTS(text),
     isTrackerGenerating: () => generating, isTrackerLive: () => true, boundSeq: 1,
   });
-  source.publish({ original: opts.text || '', fallbackVisible: '' });
-  if (!generating) source.finish();
+  if (!opts.source) {
+    source.publish({ original: opts.text || '', fallbackVisible: '' });
+    if (!generating) source.finish();
+  }
   const sessionId = lifecycle.beginDesktopPlayback({ id: 'play' });
   const deps = {
     isLive: id => lifecycle.isLiveDesktop(id),
@@ -243,6 +245,64 @@ const cases = [
     await flush();
     assert.deepEqual(q.s.played, ['First one here.', 'Second one here.']);
     assert.equal(clip.s.fetches.filter(f => f.url === '/tts').length, 2, 'the prefetched clip is used, not refetched');
+  }],
+  ['streamed sentences batch behind the playing clip, one fetch per batch', async () => {
+    const clip = clipRig();
+    const q = queueRig({
+      text: 'One here. ', generating: true,
+      preload: (id, text) => clip.pipeline.preloadSentence(clip.sessionId, text),
+      playOne: (id, text) => clip.pipeline.playOne(clip.sessionId, text),
+    });
+    const ttsTexts = () => clip.s.fetches.filter(f => f.url === '/tts').map(f => f.text);
+    await flush();
+    assert.deepEqual(q.s.played, ['One here.'], 'the first sentence goes out alone at once');
+    q.publish('One here. Two here. ');
+    await flush();
+    assert.deepEqual(ttsTexts(), ['One here.', 'Two here.'], 'the second request goes out as soon as it has text');
+    q.publish('One here. Two here. Three here. Four here. Five here. ');
+    await flush();
+    assert.equal(ttsTexts().length, 2, 'nothing more is requested while one batch waits ahead of playback');
+    clip.audio.onended();
+    await flush();
+    assert.deepEqual(q.s.played, ['One here.', 'Two here.']);
+    assert.deepEqual(ttsTexts(), ['One here.', 'Two here.', 'Three here. Four here. Five here.'],
+      'the next request takes every queued sentence');
+    q.finish();
+    clip.audio.onended();
+    await flush();
+    clip.audio.onended();
+    await flush();
+    assert.deepEqual(q.s.played, ttsTexts(), 'each batch is fetched once and played with the same text');
+    assert.equal(q.s.completed, 1);
+  }],
+  ['a whole-message replay plays the recorded batches; a mismatch falls back', async () => {
+    const full = 'A1 here. B2 here. C3 here. D4 here. E5 here. F6 here.';
+    const ends = [];
+    const first = queueRig({ text: 'A1 here. ', generating: true,
+      playOne: () => new Promise(resolve => ends.push(resolve)) });
+    await flush();
+    first.publish('A1 here. B2 here. ');
+    await flush();
+    first.publish(full);
+    first.finish();
+    await flush();
+    while (ends.length) { ends.shift()(true); await flush(); }
+    assert.deepEqual(first.s.played, ['A1 here.', 'B2 here.', 'C3 here. D4 here. E5 here. F6 here.']);
+    assert.equal(first.s.completed, 1);
+
+    const replay = queueRig({ source: first.source });
+    await flush();
+    assert.deepEqual(replay.s.played, first.s.played, 'the replay requests the same texts as the streamed play');
+
+    const fresh = queueRig({ text: full });
+    await flush();
+    assert.deepEqual(fresh.s.played, ['A1 here.', 'B2 here. C3 here. D4 here. E5 here. F6 here.'],
+      'without a plan the second batch takes every queued sentence');
+
+    first.source.publish({ original: 'A1 here. Changed text. C3 here.', fallbackVisible: '' });
+    const changed = queueRig({ source: first.source });
+    await flush();
+    assert.deepEqual(changed.s.played, ['A1 here.', 'Changed text. C3 here.'], 'a stale plan falls back to normal batching');
   }],
   ['a failed sentence is requeued after its backoff, not re-posted on new text', async () => {
     const q = queueRig({ text: 'One here now. ', generating: true, outcomes: [false, true, true] });

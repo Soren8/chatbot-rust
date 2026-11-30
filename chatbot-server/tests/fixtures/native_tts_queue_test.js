@@ -34,7 +34,7 @@ async function flushUntil(predicate, label) {
 const voiceText = require(require('node:path').join(require('node:path').dirname(process.argv[2]), 'voice-text.js'));
 const activitySync = require(require('node:path').join(require('node:path').dirname(process.argv[2]), 'activity-sync.js'));
 
-function session(sentences, generating = false, modern = true, realSplit = false) {
+function session(sentences, generating = false, modern = true, realSplit = false, opts = {}) {
   const posts = [];
   const enqueued = [];
   const cancelled = [];
@@ -47,8 +47,8 @@ function session(sentences, generating = false, modern = true, realSplit = false
   // explicit source, fed the way chat feeds it (bind, publish, finish);
   // the queue reads only the source.
   const chatRequests = conversationState.createChatRequestTracker();
-  if (generating) chatRequests.begin();
-  const source = playbackSource.createMessageSource({
+  const seq = generating ? chatRequests.begin() : null;
+  const source = opts.source || playbackSource.createMessageSource({
     sanitize: text => text,
     isTrackerGenerating: () => chatRequests.isGenerating(),
     isTrackerLive: (s) => chatRequests.isLive(s),
@@ -149,9 +149,10 @@ function session(sentences, generating = false, modern = true, realSplit = false
     createAbortController: () => new AbortController(),
   };
   publish();
-  ttsPlayback.playNativeVoiceModeTts(deps, {}, generating ? {} : { sentences });
-  return { posts, enqueued, cancelled, state, voiceLifecycle,
+  ttsPlayback.playNativeVoiceModeTts(deps, {}, opts.options || (generating ? {} : { sentences }));
+  return { posts, enqueued, cancelled, state, voiceLifecycle, source,
     restream() { publish(); },
+    finishGeneration() { chatRequests.finish(seq); source.finish(); },
     emit(event) { state.listener(event); },
     consume(token, outcome) {
       const result = Object.assign({ type: 'clipConsumed', generation: state.generation, url: 'https://chat/tts_stream/' + token }, outcome || {});
@@ -284,33 +285,39 @@ async function messageContextInitializesAtTheOriginalPoint() {
   assert.equal(h.calls.fallback.length, 0, 'native bridge present: no fallback');
 }
 
+// ~250-char sentences: two fit one MAX_TTS_BATCH_CHARS batch, three do not.
+function longSentence(n) {
+  return 'Sentence ' + n + ' ' + 'x'.repeat(238) + '.';
+}
+
 async function readyHeadDoesNotWaitForSlowTailAndWindowRefills() {
-  const s = session(['One.', 'Two.', 'Three.', 'Four.', 'Five.', 'Six.']);
+  const l = [1, 2, 3, 4, 5, 6].map(longSentence);
+  const s = session(l);
   await flush();
-  assert.equal(s.posts.length, 4, 'only four sentences may get tokens ahead of playback');
+  assert.deepEqual(s.posts.map(p => p.text), [l[0], l[1] + ' ' + l[2]],
+    'only one batch may get a token ahead of the playing clip');
   s.posts[1].resolve('two');
   await flush();
   assert.deepEqual(s.enqueued, [], 'out-of-order token must wait for first');
   s.posts[0].resolve('one');
   await flush();
   assert.deepEqual(s.enqueued, ['one', 'two'], 'ready head must start without waiting for slow tail tokens');
-  s.posts[2].resolve('three');
-  s.posts[3].resolve('four');
-  await flush();
-  assert.equal(s.posts.length, 4, 'token responses alone must not expand the window');
+  assert.equal(s.posts.length, 2, 'token responses alone must not expand the window');
   s.consume('one', { outcome: 'played' });
   s.consume('one', { outcome: 'played' });
   await flush();
-  assert.equal(s.posts.length, 5, 'one consumed clip releases exactly one slot');
+  assert.equal(s.posts.length, 3, 'one consumed clip releases exactly one slot');
+  assert.equal(s.posts[2].text, l[3] + ' ' + l[4], 'the freed slot takes the next batch up to the cap');
   assert.equal(s.state.ended, 0, 'unknown tail cannot mark end of queue');
-  s.posts[4].resolve('five');
+  s.posts[2].resolve('three');
   s.consume('two', { outcome: 'played' });
   await flush();
-  s.posts[5].resolve('six');
+  assert.equal(s.posts[3].text, l[5]);
+  s.posts[3].resolve('four');
   await flush();
-  assert.deepEqual(s.enqueued, ['one', 'two', 'three', 'four', 'five', 'six']);
+  assert.deepEqual(s.enqueued, ['one', 'two', 'three', 'four']);
   assert.equal(s.state.ended, 0, 'end marker waits until every bounded native slot is consumed');
-  ['three', 'four', 'five', 'six'].forEach(token => s.consume(token, { outcome: 'played' }));
+  ['three', 'four'].forEach(token => s.consume(token, { outcome: 'played' }));
   await flush();
   assert.equal(s.state.ended, 1, 'end is marked after all queued clips are consumed');
 }
@@ -324,7 +331,7 @@ async function streamingTextFillsWindowWithoutWaitingForGenerationToEnd() {
   s.restream();
   s.state.observer();
   await flush();
-  assert.deepEqual(s.posts.map(p => p.text), ['One.', 'Two.', 'Three.'],
+  assert.deepEqual(s.posts.map(p => p.text), ['One.', 'Two. Three.'],
     'completed streaming sentences overlap token requests while fragments wait');
   assert.equal(s.state.ended, 0, 'generation still active');
   s.voiceLifecycle.stopAllPlayback();
@@ -369,42 +376,43 @@ async function expiredNativeTokenRenewsSameSentenceInPlace() {
   assert.equal(s.state.ended, 1, 'successful renewed clip permits queue completion');
 }
 
-async function expiredHeadRestartsFourClipWindowInOrder() {
-  const s = session(['One.', 'Two.', 'Three.', 'Four.', 'Five.']);
+async function expiredHeadRestartsBatchWindowInOrder() {
+  const l = [1, 2, 3, 4, 5].map(longSentence);
+  const s = session(l);
   await flush();
-  assert.equal(s.posts.length, 4, 'native lookahead is bounded to four sentence admissions');
-  ['old-one', 'two', 'three', 'four'].forEach((token, i) => s.posts[i].resolve(token));
-  await flushUntil(() => s.state.sessionEnqueues[0].length === 4, 'all four admitted clips to enqueue');
-  assert.deepEqual(s.state.sessionEnqueues[0], ['old-one', 'two', 'three', 'four']);
+  assert.equal(s.posts.length, 2, 'native lookahead is bounded to the playing batch plus one');
+  ['old-one', 'two'].forEach((token, i) => s.posts[i].resolve(token));
+  await flushUntil(() => s.state.sessionEnqueues[0].length === 2, 'both admitted clips to enqueue');
+  assert.deepEqual(s.state.sessionEnqueues[0], ['old-one', 'two']);
 
   // Native closes this queue on the expired first download and will not emit
   // clipConsumed for the later downloads that were ready behind it.
   s.consume('old-one', { outcome: 'expired' });
-  await flushUntil(() => s.posts.length === 5, 'same-key admission renewal');
-  assert.equal(s.posts.length, 5, 'only the expired head is renewed');
-  assert.equal(s.posts[4].text, 'One.', 'renewal keeps the failed head sentence');
-  assert.equal(s.posts[4].key, s.posts[0].key, 'renewal reuses the head operation key');
-  s.posts[4].resolve('new-one');
-  await flushUntil(() => s.state.sessionEnqueues[1] && s.state.sessionEnqueues[1].length === 4,
-    'replacement session to replay all four logical clips');
+  await flushUntil(() => s.posts.length === 3, 'same-key admission renewal');
+  assert.equal(s.posts.length, 3, 'only the expired head is renewed');
+  assert.equal(s.posts[2].text, l[0], 'renewal keeps the failed head sentence');
+  assert.equal(s.posts[2].key, s.posts[0].key, 'renewal reuses the head operation key');
+  s.posts[2].resolve('new-one');
+  await flushUntil(() => s.state.sessionEnqueues[1] && s.state.sessionEnqueues[1].length === 2,
+    'replacement session to replay both logical clips');
   assert.equal(s.state.beginSessions, 2, 'the failed native queue is replaced');
-  assert.deepEqual(s.state.sessionEnqueues[1], ['new-one', 'two', 'three', 'four'],
+  assert.deepEqual(s.state.sessionEnqueues[1], ['new-one', 'two'],
     'all outstanding logical jobs replay in original order without holes');
-  assert.equal(s.posts.length, 5, 'lookahead slot remains occupied until a clip is played');
+  assert.equal(s.posts.length, 3, 'lookahead slot remains occupied until a clip is played');
   assert.equal(s.state.ended, 0, 'no end marker is sent while replayed clips remain');
 
   s.emit({ type: 'clipConsumed', generation: 1, url: 'https://chat/tts_stream/new-one', outcome: 'played' });
   await flush();
-  assert.equal(s.posts.length, 5, 'late event from the closed native generation cannot release a current slot');
+  assert.equal(s.posts.length, 3, 'late event from the closed native generation cannot release a current slot');
 
-  ['new-one', 'two', 'three', 'four'].forEach(token => s.consume(token, { outcome: 'played' }));
-  await flushUntil(() => s.posts.length === 6, 'one freed slot to admit the fifth sentence');
-  assert.equal(s.posts.length, 6, 'a played clip releases one slot for the fifth sentence');
-  assert.equal(s.posts[5].text, 'Five.');
-  s.posts[5].resolve('five');
-  await flushUntil(() => s.state.sessionEnqueues[1].length === 5, 'fifth clip to enqueue after replayed clips');
-  assert.deepEqual(s.state.sessionEnqueues[1], ['new-one', 'two', 'three', 'four', 'five']);
-  ['five'].forEach(token => s.consume(token, { outcome: 'played' }));
+  ['new-one', 'two'].forEach(token => s.consume(token, { outcome: 'played' }));
+  await flushUntil(() => s.posts.length === 4, 'one freed slot to admit the last batch');
+  assert.equal(s.posts.length, 4, 'a played clip releases one slot for the last batch');
+  assert.equal(s.posts[3].text, l[3] + ' ' + l[4]);
+  s.posts[3].resolve('four');
+  await flushUntil(() => s.state.sessionEnqueues[1].length === 3, 'last clip to enqueue after replayed clips');
+  assert.deepEqual(s.state.sessionEnqueues[1], ['new-one', 'two', 'four']);
+  s.consume('four', { outcome: 'played' });
   await flush();
   assert.equal(s.state.ended, 1, 'end marker follows the final played clip');
 }
@@ -468,14 +476,15 @@ async function stopCancelsLateTokensWithoutEnqueueingThem() {
 }
 
 async function olderApkDoesNotWaitForUnsupportedConsumptionEvents() {
-  const s = session(['One.', 'Two.', 'Three.', 'Four.', 'Five.'], false, false);
+  const s = session([1, 2, 3, 4, 5].map(longSentence), false, false);
   await flush();
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 3; i++) {
     assert(s.posts[i], 'old APK continues issuing tokens without clipConsumed');
     s.posts[i].resolve(String(i));
     await flush();
   }
-  assert.equal(s.enqueued.length, 5);
+  assert.equal(s.posts.length, 3);
+  assert.equal(s.enqueued.length, 3);
   assert.equal(s.state.ended, 1);
 }
 
@@ -519,7 +528,147 @@ async function durableReplayFeedsRealSentenceQueueOnce() {
   assert.deepEqual(s.enqueued, ['replay-0', 'replay-1'], 'actual playback queue does not replay sentences');
 }
 
+function batchHelperJoinsUpToTheCapWithoutSplitting() {
+  const take = ttsPlayback.takeTtsBatch;
+  assert.equal(ttsPlayback.MAX_TTS_BATCH_CHARS, 600);
+  assert.deepEqual(take(['One.', ' Two. ', 'Three.']), { count: 3, text: 'One. Two. Three.' },
+    'sentences join with a single space');
+  assert.deepEqual(take(['Alpha.', 'Beta.', 'Gamma.'], 12), { count: 2, text: 'Alpha. Beta.' },
+    'the cap stops before the sentence that would exceed it');
+  const huge = 'y'.repeat(700) + '.';
+  assert.deepEqual(take([huge, 'Next.']), { count: 1, text: huge },
+    'an oversize sentence still goes out alone, unsplit');
+  assert.deepEqual(take(['Short.', huge]), { count: 1, text: 'Short.' },
+    'an oversize sentence never joins a batch');
+  const l = [1, 2, 3].map(longSentence);
+  assert.deepEqual(take(l), { count: 2, text: l[0] + ' ' + l[1] });
+  assert.deepEqual(take([]), { count: 0, text: '' });
+}
+
+const streamed = ['A1 here.', 'B2 here.', 'C3 here.', 'D4 here.', 'E5 here.', 'F6 here.'];
+
+function play(s, token) {
+  s.played = s.played || new Set();
+  s.played.add(token);
+  s.consume(token, { outcome: 'played' });
+}
+
+// Resolves posts from index `from` on and plays every enqueued clip until no
+// further request is issued.
+async function drain(s, from) {
+  let resolved = from || 0;
+  do {
+    for (; resolved < s.posts.length; resolved++) s.posts[resolved].resolve('t' + resolved);
+    await flush();
+    s.enqueued.filter(token => !(s.played && s.played.has(token))).forEach(token => play(s, token));
+    await flush();
+  } while (resolved < s.posts.length);
+}
+
+// Streams streamed[0], then [0..1], then all; returns the session after its
+// first clip was consumed (third request issued).
+async function streamBatches() {
+  const s = session([streamed[0]], true);
+  await flush();
+  assert.deepEqual(s.posts.map(p => p.text), ['A1 here.'], 'the first sentence goes out alone at once');
+  s.state.sentences = streamed.slice(0, 2);
+  s.restream();
+  await flush();
+  assert.deepEqual(s.posts.map(p => p.text), ['A1 here.', 'B2 here.'], 'the second request goes out as soon as it has text');
+  s.state.sentences = streamed.slice();
+  s.restream();
+  await flush();
+  assert.equal(s.posts.length, 2, 'later sentences wait while one request is outstanding ahead of playback');
+  s.posts[0].resolve('a');
+  s.posts[1].resolve('b');
+  await flush();
+  play(s, 'a');
+  await flush();
+  assert.deepEqual(s.posts.map(p => p.text), ['A1 here.', 'B2 here.', 'C3 here. D4 here. E5 here. F6 here.'],
+    'a freed slot takes every queued sentence in one request');
+  return s;
+}
+
+async function streamingBatchesLaterSentencesOnceASlotFrees() {
+  const s = await streamBatches();
+  s.finishGeneration();
+  await drain(s, 2);
+  assert.equal(s.posts.length, 3, 'six streamed sentences need three requests');
+  assert.equal(s.state.ended, 1);
+}
+
+async function wholeMessageReplayRequestsTheRecordedBatches() {
+  const first = await streamBatches();
+  first.finishGeneration();
+  await drain(first, 2);
+  const texts = first.posts.map(p => p.text);
+  const replay = session(streamed, false, true, false, { source: first.source, options: {} });
+  await flush();
+  await drain(replay);
+  assert.deepEqual(replay.posts.map(p => p.text), texts,
+    'a whole-message replay issues exactly the texts of the original streamed play');
+  assert.equal(replay.state.ended, 1);
+}
+
+async function replayPlanSurvivesEarlyStopAndExtendsWhenFollowed() {
+  const s = session([streamed[0]], true);
+  await flush();
+  s.state.sentences = streamed.slice(0, 2);
+  s.restream();
+  await flush();
+  s.voiceLifecycle.stopAllPlayback();
+  s.finishGeneration();
+  assert.deepEqual(s.source.ttsBatchPlan.map(step => step.text), ['A1 here.', 'B2 here.']);
+
+  const longer = session(streamed, false, true, false, { source: s.source, options: {} });
+  await flush();
+  await drain(longer);
+  assert.deepEqual(longer.posts.map(p => p.text), ['A1 here.', 'B2 here.', 'C3 here. D4 here. E5 here. F6 here.'],
+    'the recorded prefix is followed, then the remainder batches normally');
+  assert.equal(s.source.ttsBatchPlan.length, 3, 'a play that gets further extends the plan');
+
+  const short = session(streamed, false, true, false, { source: s.source, options: {} });
+  await flush();
+  assert.deepEqual(short.posts.map(p => p.text), ['A1 here.', 'B2 here.']);
+  short.voiceLifecycle.stopAllPlayback();
+  assert.equal(s.source.ttsBatchPlan.length, 3, 'an interrupted replay keeps the longer plan');
+}
+
+async function mismatchedPlanFallsBackToNormalBatching() {
+  const source = playbackSource.createMessageSource({
+    sanitize: text => text, isTrackerGenerating: () => false, isTrackerLive: () => true, boundSeq: null,
+  });
+  source.ttsBatchPlan = [{ count: 1, text: 'A1 here.' }, { count: 2, text: 'Old text. Gone now.' }, { count: 9, text: 'x' }];
+  const s = session(streamed, false, true, false, { source, options: {} });
+  await flush();
+  await drain(s);
+  assert.deepEqual(s.posts.map(p => p.text), ['A1 here.', 'B2 here. C3 here. D4 here. E5 here. F6 here.'],
+    'a plan that stops matching falls back to the normal rule');
+  assert.equal(s.state.ended, 1);
+  assert.deepEqual(source.ttsBatchPlan.map(step => step.count), [1, 5], 'the diverged play records its own batches');
+}
+
+async function sentenceClickFixedListIgnoresThePlan() {
+  const source = playbackSource.createMessageSource({
+    sanitize: text => text, isTrackerGenerating: () => false, isTrackerLive: () => true, boundSeq: null,
+  });
+  const plan = [{ count: 1, text: 'A1 here.' }, { count: 1, text: 'B2 here.' }, { count: 4, text: 'C3 here. D4 here. E5 here. F6 here.' }];
+  source.ttsBatchPlan = plan;
+  const s = session(streamed, false, true, false, { source, options: { sentences: streamed } });
+  await flush();
+  await drain(s);
+  assert.deepEqual(s.posts.map(p => p.text), ['A1 here.', 'B2 here. C3 here. D4 here. E5 here. F6 here.'],
+    'a sentence-click list batches by the normal rule');
+  assert.equal(source.ttsBatchPlan, plan, 'a sentence-click list never records a plan');
+}
+
 (async () => {
+  batchHelperJoinsUpToTheCapWithoutSplitting();
+  await streamingBatchesLaterSentencesOnceASlotFrees();
+  await wholeMessageReplayRequestsTheRecordedBatches();
+  await replayPlanSurvivesEarlyStopAndExtendsWhenFollowed();
+  await mismatchedPlanFallsBackToNormalBatching();
+  await sentenceClickFixedListIgnoresThePlan();
   await durableReplayFeedsRealSentenceQueueOnce();
   await fallbackWithoutBridgeSkipsDomAndDelegates();
   await toggleCurrentButtonStopsWithoutDomReads();
@@ -528,7 +677,7 @@ async function durableReplayFeedsRealSentenceQueueOnce() {
   await streamingTextFillsWindowWithoutWaitingForGenerationToEnd();
   await failedHeadRetriesInOrderWithoutRepostingReadyTail();
   await expiredNativeTokenRenewsSameSentenceInPlace();
-  await expiredHeadRestartsFourClipWindowInOrder();
+  await expiredHeadRestartsBatchWindowInOrder();
   await manualStopDuringRenewalDoesNotRestartOrRequeue();
   await permanentNativeClipFailureSurfacesAndStops();
   await missingOrUnknownNativeOutcomeFailsClosed();

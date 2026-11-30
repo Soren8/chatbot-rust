@@ -248,16 +248,21 @@ async function checkNative(name, raws, expected, holdFirst) {
   }
   s.finish(raws[raws.length - 1]);
   await flush();
+  // Two batches may be outstanding; consuming clips frees slots for the rest.
+  let resolved = 0;
+  let consumed = 0;
+  while (resolved < s.posts.length) {
+    for (; resolved < s.posts.length; resolved++) s.posts[resolved].resolve('tok' + resolved);
+    await flush();
+    assert.equal(s.state.ended, 0, name + ' native must wait for clip playback before ending the queue');
+    for (; consumed < s.enqueued.length; consumed++) s.state.listener({
+      type: 'clipConsumed', generation: s.state.generation,
+      url: 'https://chat/tts_stream/' + s.enqueued[consumed], outcome: 'played'
+    });
+    await flush();
+  }
   assert.deepEqual(s.posts.map(p => p.text), expected, name + ' native must request once in order: ' + JSON.stringify(s.posts.map(p => p.text)));
-  s.posts.forEach((p, i) => p.resolve('tok' + i));
-  await flush();
   assert.deepEqual(s.enqueued, s.posts.map((p, i) => 'tok' + i), name + ' native must enqueue once in order');
-  assert.equal(s.state.ended, 0, name + ' native must wait for clip playback before ending the queue');
-  s.enqueued.forEach((token) => s.state.listener({
-    type: 'clipConsumed', generation: s.state.generation,
-    url: 'https://chat/tts_stream/' + token, outcome: 'played'
-  }));
-  await flush();
   assert.equal(s.state.ended, 1, name + ' native must mark end of queue');
 }
 
