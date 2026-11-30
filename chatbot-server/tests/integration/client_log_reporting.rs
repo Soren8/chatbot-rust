@@ -22,10 +22,10 @@ fn js_global_errors_bridge_to_native_reporter() {
     );
 }
 
-/// The Voice log keeps the last reported lines in the page for browsers and
+/// The Error log keeps the last reported lines in the page for browsers and
 /// older APKs, and reads the native buffer instead when the app provides it.
 #[test]
-fn js_voice_log_buffers_lines_and_prefers_native_buffer() {
+fn js_error_log_buffers_lines_and_prefers_native_buffer() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let run = Command::new("node")
         .arg(root.join("chatbot-server/tests/fixtures/page_native_bridge_test.js"))

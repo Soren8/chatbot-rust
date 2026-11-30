@@ -683,7 +683,7 @@ body {
     color: #d0d0d0;
 }
 
-.voice-log-text {
+.error-log-text {
     max-height: 60vh;
     overflow-y: auto;
     white-space: pre-wrap;

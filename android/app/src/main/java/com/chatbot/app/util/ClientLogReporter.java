@@ -21,7 +21,7 @@ import com.chatbot.app.R;
  * field problems are visible in host logs instead of only adb logcat.
  *
  * Uploads in debug builds only ({@code BuildConfig.DEBUG}); release builds are
- * silent. Every build keeps the last lines in memory for the in-app Voice log.
+ * silent. Every build keeps the last lines in memory for the in-app Error log.
  * Lines are sanitized again server-side (defense in depth). The server
  * authorizes on the session cookie — the native side has no CSRF token.
  *

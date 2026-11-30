@@ -2296,38 +2296,38 @@ $(document).ready(function() {
     });
   });
 
-  // Voice log dialog: recent client log lines, rendered as plain text only.
-  var voiceLogText = '';
-  function renderVoiceLog() {
-    var pre = document.getElementById('voice-log-text');
+  // Error log dialog: recent client log lines, rendered as plain text only.
+  var errorLogText = '';
+  function renderErrorLog() {
+    var pre = document.getElementById('error-log-text');
     if (!pre) return Promise.resolve();
     return window.NativeBridge.recentClientLog().then(function(lines) {
-      voiceLogText = window.NativeBridge.formatClientLog(lines);
-      pre.textContent = voiceLogText || 'No log lines yet.';
+      errorLogText = window.NativeBridge.formatClientLog(lines);
+      pre.textContent = errorLogText || 'No log lines yet.';
       pre.scrollTop = pre.scrollHeight;
     });
   }
-  $('#voice-log-open').on('click', function() {
-    var modalEl = document.getElementById('voice-log-modal');
+  $('#error-log-open').on('click', function() {
+    var modalEl = document.getElementById('error-log-modal');
     if (!modalEl) return;
     bootstrap.Modal.getOrCreateInstance(modalEl).show();
-    renderVoiceLog();
+    renderErrorLog();
   });
-  $('#voice-log-modal').on('shown.bs.modal', function() {
-    var pre = document.getElementById('voice-log-text');
+  $('#error-log-modal').on('shown.bs.modal', function() {
+    var pre = document.getElementById('error-log-text');
     if (pre) pre.scrollTop = pre.scrollHeight;
   });
-  $('#voice-log-refresh').on('click', function() { renderVoiceLog(); });
-  $('#voice-log-clear').on('click', function() {
-    window.NativeBridge.clearClientLog().then(renderVoiceLog);
+  $('#error-log-refresh').on('click', function() { renderErrorLog(); });
+  $('#error-log-clear').on('click', function() {
+    window.NativeBridge.clearClientLog().then(renderErrorLog);
   });
-  $('#voice-log-copy').on('click', function() {
+  $('#error-log-copy').on('click', function() {
     var $btn = $(this);
-    copyToClipboard(voiceLogText).then(function() {
+    copyToClipboard(errorLogText).then(function() {
       $btn.addClass('copied').text('Copied');
       setTimeout(function() { $btn.removeClass('copied').text('Copy'); }, 2000);
     }).catch(function(err) {
-      console.error('Failed to copy voice log:', err);
+      console.error('Failed to copy error log:', err);
       $btn.addClass('copy-failed').text('Copy failed').attr('title', 'Copy failed — select and copy manually');
       setTimeout(function() {
         $btn.removeClass('copy-failed').text('Copy').attr('title', 'Copy to clipboard');
