@@ -73,12 +73,58 @@
   // /client_logs). Web browsers have no Capacitor bridge and stay silent.
   function reportClientError(kind, message) {
     try {
+      const text = String(message || '').slice(0, 4000);
+      recordClientLog(kind, text);
       if (!global.Capacitor || !global.Capacitor.nativePromise) return;
       global.Capacitor.nativePromise('Logger', 'report', {
         level: kind,
-        message: String(message || '').slice(0, 4000)
+        message: text
       }).catch(function () {});
     } catch (e) { /* ignore */ }
+  }
+
+  // In-memory Voice log for pages without the native Logger buffer
+  // (desktop browsers, older APKs). The native buffer already holds these.
+  const CLIENT_LOG_CAPACITY = 300;
+  const clientLog = [];
+
+  function recordClientLog(level, message) {
+    clientLog.push({ t: Date.now(), level: String(level || ''), message: String(message || '') });
+    if (clientLog.length > CLIENT_LOG_CAPACITY) clientLog.shift();
+  }
+
+  function recentClientLog() {
+    const local = function () { return clientLog.slice(); };
+    if (!isNativePlatform()) return Promise.resolve(local());
+    try {
+      return Promise.resolve(callNativePlugin('Logger', 'recent', {})).then(function (result) {
+        return result && Array.isArray(result.lines) ? result.lines : local();
+      }, local);
+    } catch (e) {
+      return Promise.resolve(local());
+    }
+  }
+
+  function clearClientLog() {
+    clientLog.length = 0;
+    if (!isNativePlatform()) return Promise.resolve();
+    try {
+      return Promise.resolve(callNativePlugin('Logger', 'clear', {})).catch(function () {});
+    } catch (e) {
+      return Promise.resolve();
+    }
+  }
+
+  function pad(value, width) {
+    return String(value).padStart(width, '0');
+  }
+
+  function formatClientLog(lines) {
+    return (lines || []).map(function (line) {
+      const d = new Date(Number(line.t));
+      return pad(d.getHours(), 2) + ':' + pad(d.getMinutes(), 2) + ':' + pad(d.getSeconds(), 2)
+        + '.' + pad(d.getMilliseconds(), 3) + ' ' + line.level + ' ' + line.message;
+    }).join('\n');
   }
 
   function installErrorReporting(target) {
@@ -103,5 +149,8 @@
     revealServerSettingsEntry,
     reportClientError,
     installErrorReporting,
+    recentClientLog,
+    clearClientLog,
+    formatClientLog,
   };
 })(window);

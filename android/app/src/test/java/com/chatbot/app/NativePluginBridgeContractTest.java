@@ -42,8 +42,8 @@ public final class NativePluginBridgeContractTest {
 
     @Test
     public void loggerBridgeLetsPageJsReportErrors() {
-        assertEquals("page JS logs locally and reports errors to the server",
-                new TreeSet<>(Set.of("log", "report")),
+        assertEquals("page JS logs locally, reports errors to the server and reads or clears the recent log",
+                new TreeSet<>(Set.of("log", "report", "recent", "clear")),
                 bridgeMethods(com.chatbot.app.Logger.LoggerPlugin.class));
     }
 

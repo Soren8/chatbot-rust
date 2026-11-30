@@ -1,7 +1,9 @@
 package com.chatbot.app.Logger;
 
 import android.util.Log;
+import com.chatbot.app.util.ClientLogBuffer;
 import com.chatbot.app.util.ClientLogReporter;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -26,6 +28,28 @@ public class LoggerPlugin extends Plugin {
         String level = call.getString("level", "ERROR");
         String message = call.getString("message", "");
         ClientLogReporter.report(level, message);
+        call.resolve();
+    }
+
+    /** Recent reported lines (JS and native), oldest first; in-memory only. */
+    @PluginMethod
+    public void recent(PluginCall call) {
+        JSArray lines = new JSArray();
+        for (ClientLogBuffer.Entry entry : ClientLogReporter.recent()) {
+            JSObject line = new JSObject();
+            line.put("t", entry.timeMillis);
+            line.put("level", entry.level);
+            line.put("message", entry.message);
+            lines.put(line);
+        }
+        JSObject result = new JSObject();
+        result.put("lines", lines);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void clear(PluginCall call) {
+        ClientLogReporter.clearRecent();
         call.resolve();
     }
 }

@@ -188,6 +188,16 @@
                         </div>
                     </div>
 
+                    <div id="voice-log-card" class="card mb-3">
+                        <div class="card-header">
+                            <h6 class="mb-0">Voice log</h6>
+                        </div>
+                        <div class="card-body d-flex flex-column gap-2">
+                            <p class="small mb-0 text-hint">Recent voice and error log lines to copy into a bug report.</p>
+                            <button id="voice-log-open" type="button" class="btn btn-outline-secondary btn-sm">Voice log</button>
+                        </div>
+                    </div>
+
                     {% if logged_in %}
                     <div class="mb-3">
                         <div class="card mb-0">
@@ -261,7 +271,26 @@
         </div>
     </div>
 
-    
+    <div id="voice-log-modal" class="modal fade" tabindex="-1" aria-labelledby="voice-log-title" aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content bg-dark text-light border-secondary">
+                <div class="modal-header">
+                    <h5 id="voice-log-title" class="modal-title">Voice log</h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <pre id="voice-log-text" class="voice-log-text small mb-0"></pre>
+                </div>
+                <div class="modal-footer">
+                    <button id="voice-log-copy" type="button" class="btn btn-outline-primary btn-sm" title="Copy to clipboard">Copy</button>
+                    <button id="voice-log-refresh" type="button" class="btn btn-outline-secondary btn-sm">Refresh</button>
+                    <button id="voice-log-clear" type="button" class="btn btn-outline-danger btn-sm">Clear</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script src="/static/tt.js"></script>
     <script src="/static/deps/jquery/jquery-3.6.0.min.js"></script>
     <script src="/static/deps/bootstrap/bootstrap.bundle.min.js"></script>

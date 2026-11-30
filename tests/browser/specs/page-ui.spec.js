@@ -99,6 +99,27 @@ test('code copy button copies and shows copy-failed when the clipboard refuses',
   await expect(btn).toHaveAttribute('title', /Copy failed/);
 });
 
+test('voice log dialog shows reported voice lines and copies them', async ({ page, context, baseURL }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseURL });
+  await signUpAndOpenChat(page, 'voicelog');
+  await page.evaluate(() => window.reportVoice('VOICE', 'x-test-line'));
+  await page.locator('#voice-log-open').click();
+  const log = page.locator('#voice-log-text');
+  await expect(page.locator('#voice-log-modal')).toBeVisible();
+  await expect(log).toContainText(/\d\d:\d\d:\d\d\.\d{3} VOICE voice: x-test-line/);
+  await expect.poll(() => log.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 1)).toBe(true);
+
+  const copy = page.locator('#voice-log-copy');
+  await copy.click();
+  await expect(copy).toHaveClass(/copied/);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/\d\d:\d\d:\d\d\.\d{3} VOICE voice: x-test-line/);
+
+  await page.locator('#voice-log-clear').click();
+  await expect(log).toHaveText('No log lines yet.');
+  await page.locator('#voice-log-modal [data-bs-dismiss="modal"]').last().click();
+  await expect(page.locator('#voice-log-modal')).toBeHidden();
+});
+
 test('page never writes hist_enc_key nor sends X-Enc-Key', async ({ page, context, diag }) => {
   await signUpAndOpenChat(page, 'enckey');
   await page.locator('#new-set').click();

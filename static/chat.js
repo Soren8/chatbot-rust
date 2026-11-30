@@ -2296,6 +2296,45 @@ $(document).ready(function() {
     });
   });
 
+  // Voice log dialog: recent client log lines, rendered as plain text only.
+  var voiceLogText = '';
+  function renderVoiceLog() {
+    var pre = document.getElementById('voice-log-text');
+    if (!pre) return Promise.resolve();
+    return window.NativeBridge.recentClientLog().then(function(lines) {
+      voiceLogText = window.NativeBridge.formatClientLog(lines);
+      pre.textContent = voiceLogText || 'No log lines yet.';
+      pre.scrollTop = pre.scrollHeight;
+    });
+  }
+  $('#voice-log-open').on('click', function() {
+    var modalEl = document.getElementById('voice-log-modal');
+    if (!modalEl) return;
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    renderVoiceLog();
+  });
+  $('#voice-log-modal').on('shown.bs.modal', function() {
+    var pre = document.getElementById('voice-log-text');
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  });
+  $('#voice-log-refresh').on('click', function() { renderVoiceLog(); });
+  $('#voice-log-clear').on('click', function() {
+    window.NativeBridge.clearClientLog().then(renderVoiceLog);
+  });
+  $('#voice-log-copy').on('click', function() {
+    var $btn = $(this);
+    copyToClipboard(voiceLogText).then(function() {
+      $btn.addClass('copied').text('Copied');
+      setTimeout(function() { $btn.removeClass('copied').text('Copy'); }, 2000);
+    }).catch(function(err) {
+      console.error('Failed to copy voice log:', err);
+      $btn.addClass('copy-failed').text('Copy failed').attr('title', 'Copy failed — select and copy manually');
+      setTimeout(function() {
+        $btn.removeClass('copy-failed').text('Copy').attr('title', 'Copy to clipboard');
+      }, 2000);
+    });
+  });
+
   // Load sets for logged-in users (HttpOnly enc_key cookie is sent automatically)
   if (window.APP_DATA.loggedIn) {
     // A mode write is never replayed after a switch, including across 401s.

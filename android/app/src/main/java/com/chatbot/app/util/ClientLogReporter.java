@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import android.content.Context;
 import android.webkit.CookieManager;
@@ -19,7 +20,8 @@ import com.chatbot.app.R;
  * Ships Android error/crash logs to the webserver's POST /client_logs so
  * field problems are visible in host logs instead of only adb logcat.
  *
- * Debug builds only ({@code BuildConfig.DEBUG}); release builds are silent.
+ * Uploads in debug builds only ({@code BuildConfig.DEBUG}); release builds are
+ * silent. Every build keeps the last lines in memory for the in-app Voice log.
  * Lines are sanitized again server-side (defense in depth). The server
  * authorizes on the session cookie — the native side has no CSRF token.
  *
@@ -33,6 +35,8 @@ public final class ClientLogReporter {
     private static final int READ_TIMEOUT_MS = 5000;
     private static final int CRASH_CONNECT_TIMEOUT_MS = 3000;
     private static final int CRASH_READ_TIMEOUT_MS = 3000;
+
+    private static final ClientLogBuffer RECENT = new ClientLogBuffer(300);
 
     private static volatile String serverUrl;
     private static volatile Context appContext;
@@ -85,6 +89,7 @@ public final class ClientLogReporter {
 
     /** Asynchronous report for non-fatal errors (Logger.report bridge, exceptions). */
     public static void report(String level, String message) {
+        RECENT.append(System.currentTimeMillis(), level, message);
         if (!enabled() || message == null || message.isEmpty()) {
             return;
         }
@@ -95,6 +100,15 @@ public final class ClientLogReporter {
         }
         post(ClientLogPayload.endpoint(target), ClientLogPayload.reportBody(level, message),
                 false, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+    }
+
+    /** Recent reported lines, oldest first, kept in memory in every build type. */
+    public static List<ClientLogBuffer.Entry> recent() {
+        return RECENT.snapshot();
+    }
+
+    public static void clearRecent() {
+        RECENT.clear();
     }
 
     /**
