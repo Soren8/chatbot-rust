@@ -14,6 +14,7 @@ function loadBridge(capacitor) {
   const listeners = {};
   const ctx = {
     addEventListener(type, fn) { listeners[type] = fn; },
+    setTimeout(fn) { setImmediate(fn); },
   };
   ctx.window = ctx;
   if (capacitor) ctx.Capacitor = capacitor;
@@ -153,6 +154,22 @@ test('client-log', 'an older APK without Logger.recent falls back to the JS buff
   }
 });
 
+test('client-log', 'a native read that never answers or comes back empty shows the JS buffer', async () => {
+  for (const capacitor of [
+    { registerPlugin: () => ({ recent: () => new Promise(() => {}) }) },
+    { nativePromise: (plugin, method) => (method === 'recent' ? new Promise(() => {}) : Promise.resolve()) },
+    { registerPlugin: () => ({ recent: () => Promise.resolve({ lines: [] }) }) },
+  ]) {
+    const { bridge } = loadBridge(Object.assign({
+      isNativePlatform: () => true,
+      nativePromise: () => Promise.resolve(),
+    }, capacitor));
+    bridge.reportClientError('VOICE', 'voice: js only');
+    const lines = await bridge.recentClientLog();
+    assert.deepEqual(plain(lines).map(l => [l.level, l.message]), [['VOICE', 'voice: js only']]);
+  }
+});
+
 test('client-log', 'lines format as local HH:MM:SS.mmm LEVEL message', async () => {
   const { bridge } = loadBridge(null);
   const t1 = new Date(2026, 0, 2, 9, 5, 7, 42).getTime();
@@ -167,9 +184,17 @@ test('client-log', 'lines format as local HH:MM:SS.mmm LEVEL message', async () 
 (async () => {
   const failures = [];
   assert(cases.length > 0, 'no cases in group ' + group);
+  let running = null;
+  process.on('exit', () => {
+    if (running === null) return;
+    console.error('native bridge FAILED:\n' + running + ': never finished');
+    process.exitCode = 1;
+  });
   for (const [name, fn] of cases) {
+    running = name;
     try { await fn(); console.log('PASS ' + name); } catch (error) { failures.push(name + ': ' + (error && error.stack || error)); }
   }
+  running = null;
   if (failures.length) {
     console.error('native bridge FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;

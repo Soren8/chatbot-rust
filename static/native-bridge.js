@@ -93,26 +93,34 @@
     if (clientLog.length > CLIENT_LOG_CAPACITY) clientLog.shift();
   }
 
+  // An APK without Logger.recent never answers the call, so the native read is
+  // bounded; a silent or empty native buffer shows the page's own lines.
+  const NATIVE_CLIENT_LOG_TIMEOUT_MS = 1500;
+
   function recentClientLog() {
     const local = function () { return clientLog.slice(); };
     if (!isNativePlatform()) return Promise.resolve(local());
-    try {
-      return Promise.resolve(callNativePlugin('Logger', 'recent', {})).then(function (result) {
-        return result && Array.isArray(result.lines) ? result.lines : local();
-      }, local);
-    } catch (e) {
-      return Promise.resolve(local());
-    }
+    return new Promise(function (resolve) {
+      global.setTimeout(function () { resolve(local()); }, NATIVE_CLIENT_LOG_TIMEOUT_MS);
+      try {
+        Promise.resolve(callNativePlugin('Logger', 'recent', {})).then(function (result) {
+          const lines = result && Array.isArray(result.lines) ? result.lines : [];
+          resolve(lines.length ? lines : local());
+        }, function () { resolve(local()); });
+      } catch (e) {
+        resolve(local());
+      }
+    });
   }
 
   function clearClientLog() {
     clientLog.length = 0;
-    if (!isNativePlatform()) return Promise.resolve();
-    try {
-      return Promise.resolve(callNativePlugin('Logger', 'clear', {})).catch(function () {});
-    } catch (e) {
-      return Promise.resolve();
+    if (isNativePlatform()) {
+      try {
+        Promise.resolve(callNativePlugin('Logger', 'clear', {})).catch(function () {});
+      } catch (e) { /* ignore */ }
     }
+    return Promise.resolve();
   }
 
   function pad(value, width) {
