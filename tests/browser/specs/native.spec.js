@@ -36,6 +36,27 @@ test.describe('with a stubbed Capacitor bridge', () => {
     await expect.poll(() => page.evaluate(() => window.__nativeCalls.some((c) => c[0] === 'NativeVoiceTts' && c[1] === 'beginSession'))).toBe(true);
   });
 
+  test('debug log shows page lines when the app never answers Logger.recent', async ({ page }) => {
+    await page.addInitScript(() => {
+      const answer = window.Capacitor.nativePromise;
+      window.Capacitor.nativePromise = function (plugin, method, args) {
+        if (plugin === 'Logger' && (method === 'recent' || method === 'clear')) {
+          window.__nativeCalls.push([plugin, method, args || {}]);
+          return new Promise(() => {});
+        }
+        return answer(plugin, method, args);
+      };
+    });
+    await page.goto('/');
+    await page.evaluate(() => window.reportVoice('VOICE', 'x-old-apk-line'));
+    await page.locator('#debug-log-open').click();
+    const log = page.locator('#debug-log-text');
+    await expect(log).toContainText(/\d\d:\d\d:\d\d\.\d{3} VOICE voice: x-old-apk-line/);
+    expect(await page.evaluate(() => window.__nativeCalls.some((c) => c[0] === 'Logger' && c[1] === 'recent'))).toBe(true);
+    await page.locator('#debug-log-clear').click();
+    await expect(log).toHaveText('No log lines yet.');
+  });
+
   test('uncaught page errors are reported through Logger.report', async ({ page }) => {
     await page.goto('/');
     await page.evaluate(() => {
