@@ -38,6 +38,8 @@ If a test fails because implementation code needs fixing, fix the code and re-ru
 
 First-party `static/*.js` is parsed by the `js_syntax` cargo test (`oxc_parser`, locked in `Cargo.lock`). Do not install Node/npm for this, and do not add hand-rolled brace scanners.
 
+Node fixtures under `chatbot-server/tests/fixtures/` (`static/chat.js` is loaded by the `page_chat` fixture) register completion through `lib/settle_guard.js` when async; the process fails if it exits before `done()` or on an unhandled rejection.
+
 Logs: `temp/test-logs/`. Caches: `temp/.cargo/`, `temp/.docker/tests/`.
 
 ## Build & Run Commands
