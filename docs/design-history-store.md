@@ -227,7 +227,7 @@ Default set: fixed well-known `set_id` is **not** derived from the string `"defa
 
 Single DB file: `{HOST_DATA_DIR}/history/redb` (or `data/history.redb`). One process, one writer (Axum single binary — matches current deploy).
 
-**File-format compatibility:** redb 4 only opens format v3. On `HistoryService` / `RedbHistoryStore::open`, if the file is still v2 (redb 2.x default), startup runs an in-place upgrade via the pinned `redb` 2.6 crate (`Database::upgrade`) before reopening with redb 4. No operator step is required; data (including AEAD blobs) is preserved.
+**File-format compatibility:** redb 5 only opens format v3. On `HistoryService` / `RedbHistoryStore::open`, if the file is still v2 (redb 2.x default), startup runs an in-place upgrade via the pinned `redb` 2.6 crate (`Database::upgrade`) before reopening with redb 5. No operator step is required; data (including AEAD blobs) is preserved.
 
 ```text
 // Pseudocode table layout
@@ -501,15 +501,15 @@ Details:
 
 Chunked sets use redb schema 3 and `BlobFormat::AeadChunkedV2`. `SETS_META` keeps plaintext ownership, timestamps, default flag, CAS version, format, and format-2 `header_generation` / `pair_count` (the latter is only a hint). `SETS_HEADER` and `SETS_MANIFEST` use `set_id` keys; `PAIR_BLOBS`, `IMAGE_BLOBS`, and `THUMB_BLOBS` use `set_id || stable UUID` keys. `SETS_NAME` separately seals the display name; `SETS_POLICY` seals the canonical privacy level (format-versioned policy record). Legacy `SETS_BLOB` remains readable for formats 0/1 and is removed when the set becomes chunked.
 
-The sealed header contains memory and system prompt. The sealed manifest contains ordered pair IDs, pair generations, and each pair’s image IDs. Each pair blob contains user/assistant text, with image references rather than embedded image bytes; image and thumbnail blobs hold MIME plus raw bytes. Image/thumb plaintext uses `u16` little-endian MIME length, MIME UTF-8, then bytes; all ciphertext is nonce (12 bytes) plus AES-GCM ciphertext/tag. Format-2 pair writes normalize image payloads to references; image thumbs are generated at write time (384px maximum edge, JPEG quality 70).
+The sealed header contains memory and system prompt. The sealed manifest contains ordered pair IDs, pair generations, and each pair’s image IDs. Each pair blob contains user/assistant text, with image references rather than embedded image bytes; image and thumbnail blobs hold MIME plus raw bytes. Image/thumb plaintext uses `u16` little-endian MIME length, MIME UTF-8, then bytes; all ciphertext is nonce (12 bytes) plus AES-GCM ciphertext/tag. Format-2 pair writes normalize image payloads to references; image thumbs are generated at write time (384px maximum edge, JPEG quality 70). Decoding for thumbnails and for the resized images sent to models applies the image's EXIF orientation.
 
 AAD binds user, set, blob kind, and stable identity: header uses header generation; manifest uses the full little-endian `u64` set version; pairs use pair ID and generation; images and thumbnails use image ID. Names and policies have distinct AAD kinds. HKDF-SHA256 derives the AES-256-GCM key from the request key. History API operations commit changes through atomic redb transactions with ownership and expected-version checks. Payload changes reseal the manifest and advance the set version; unchanged pair/image ciphertext is retained. Header edits advance header generation. A plaintext snapshot cache with TTL, capacity and byte-budget eviction holds shared `Arc<LogicalSnapshot>` values; it is process-local and non-authoritative.
 
-The first authenticated payload operation on a format-0/1 set takes its per-set migration lock, reads and splits `SETS_BLOB`, then writes header, manifest, pair/image/thumb rows, format-2 metadata, and removes `SETS_BLOB` atomically in one redb write transaction. Listing sets does not trigger this migration. Failure leaves the old representation intact. New data is chunked by subsequent mutations.
+The first authenticated payload operation on a format-0/1 set takes its per-set migration lock, reads and splits `SETS_BLOB`, then writes header, manifest, pair/image/thumb rows, format-2 metadata, and removes `SETS_BLOB` atomically in one redb write transaction. Listing sets does not trigger this migration. Failure leaves the old representation intact. New data is chunked by subsequent mutations. Migration keeps the set version, so a privacy change or whole-blob commit prepared against format 0/1 also checks the stored `blob_format` at commit and returns a version conflict when the set was migrated in between.
 
 Chunked `load_page` opens header, manifest, and only the requested pair range. `limit`/`before` use the shared history-page rules (default 40, maximum 200); `history_total` comes from the manifest. With thumbnails enabled, pair images are deferred for the client’s thumbnail requests; otherwise full images for the page are materialized. `load_pair` opens one pair and its image payloads; `/history_pair` can also request an individual image. `/history_image/{set}/{version}/{pair}/{image}` loads one image, or `?size=thumb` loads the stored thumbnail (falling back to resizing the full image if the thumb row is absent). The URL version is a browser cache key, not CAS. Materialization replaces missing image references with `[IMAGE:unavailable]`, never exposing internal `img:` references on the wire. Compatibility `load()` materializes the full history; guests remain RAM-only.
 
-Pair removal and replacement delete the set's own media rows referenced by the prior manifest; set deletion attempts a set-prefix range cleanup after removing the set metadata. There is no separate background orphan collector, and the post-delete range cleanup is best-effort.
+Pair removal and replacement delete the set's own media rows referenced by the prior manifest. Set deletion removes the set metadata, releases its held references and range-deletes its set-prefix chunk rows in the same write transaction; if the chunk cleanup fails, the delete fails and the set is kept. There is no separate background orphan collector.
 
 ### Copy-on-write forks
 
@@ -667,7 +667,7 @@ Alerting (ops, single-node): process crash loops; disk full on `data/`; elevated
 ## Not implemented
 
 - Multi-instance shared database/session storage; deployment remains single-node.
-- Background collection of orphaned chunk/media rows; set-prefix cleanup after deletion is best-effort.
+- Background collection of orphaned chunk/media rows.
 
 ---
 

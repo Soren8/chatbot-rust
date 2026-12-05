@@ -81,7 +81,8 @@ plaintext durable store.
 `GET /generations/{id}/events?after=N` uses fetch with NDJSON. It replays buffered
 events after `N`, then tails new events. Subscribe first, then reread the buffer
 to avoid a replay/tail gap. Sequence numbers let the client discard overlap.
-A slow subscriber is dropped and reconnects; it never stalls inference.
+A subscriber that lags the broadcast channel stays connected and catches up from
+the buffer; it never stalls inference.
 
 Use fetch, not EventSource: custom headers, abort support, session restore and
 WebView parity are required. Responses send `Cache-Control: no-store` and
@@ -96,8 +97,9 @@ recover even when the admission response was lost.
 `POST /generations/{id}/stop {operation_id}` is the only cancellation action.
 Switching chats, detaching, dropping a connection or closing a tab does not Stop.
 
-A server restart mid-generation loses that generation, as it does today. The
-client shows it as interrupted and offers Retry. It must not represent a missing
+A worker that panics is settled as `failed` and leaves the registry after the
+replay grace. A server restart mid-generation loses that generation, as it does
+today. The client shows it as interrupted and offers Retry. It must not represent a missing
 worker as a completed or saved turn, or attempt upstream-stream resumption.
 
 ## Idempotent mutations
@@ -125,7 +127,8 @@ credentials/session state and resends that ID. Validation and CAS rejections
 are recorded; changing a rejected payload, including its expected version,
 creates a new operation ID rather than overwriting the recorded intent.
 
-Receipts are retained for 24 hours. Client pending operations live only while
+Receipts are retained for 24 hours, except STT receipts (see Voice and TTS).
+Client pending operations live only while
 the page is open. Read-only POSTs such as `load_set` and `history_pair` are safe
 reads with retry, not mutations requiring receipts.
 
@@ -142,7 +145,9 @@ Set mutations remain ordered; Stop, TTS admission and STT use independent lanes
 so unresolved voice work cannot delay cancellation. Phase 4 device validation and
 page-level replay coverage are not implied by the transport adapter tests.
 Network errors use exponential full-jitter backoff, approximately 500 ms initially
-with a 30-second cap and no fixed give-up. Online, focus, visibility and resume
+with a 30-second cap and no fixed give-up. Ordered set writes stop retrying 408
+and 5xx responses after four attempts and surface that response, so one failing
+write cannot block later ones; network errors and safe reads keep retrying. Online, focus, visibility and resume
 triggers are coalesced rather than starting competing recovery loops.
 
 Recovery order is restore session/CSRF, resend unresolved operations, attach
@@ -180,7 +185,8 @@ a reload does not autoplay.
 TTS admission receipts are owner-scoped RAM records retained for 24 hours; a
 replay rechecks authorization and returns the valid token, or replaces an expired
 token for that same sentence. STT receipts fingerprint audio bytes, codec and set
-binding, and replay the transcript without a second backend call. A dedicated
+binding, and replay the transcript without a second backend call; they expire
+after 10 minutes and their transcript bytes are zeroized on drop. A dedicated
 STT receipt owner in `AppServices` keeps transcripts and in-flight serialization
 separate from generation lifetime. Composed page tests drive STT response-loss
 replay through speech submission and verify one chat turn; queue tests feed
