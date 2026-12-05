@@ -14,9 +14,19 @@ use chatbot_core::{config::PrivacyLevel, history::SetId};
 use crate::policy::TtsSynthesis;
 
 const MAX_PENDING_TTS: usize = 128;
+/// Unsynthesized tokens one owner may hold. Voice mode keeps at most four
+/// sentences in flight per device, so this leaves room for several devices
+/// while stopping one owner from filling the shared store.
+const MAX_PENDING_TTS_PER_OWNER: usize = 16;
+/// Age after which an unstarted token may be evicted to admit a new one.
+const STALE_UNGENERATED_AFTER: Duration = Duration::from_secs(60);
 const TTS_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 // Initial transfer plus three retries, matching NativeVoiceTts MAX_CLIP_ATTEMPTS.
 const MAX_TTS_REPLAYS: u8 = 3;
+/// Failed or abandoned syntheses after which a token is removed. Like the
+/// replay budget, this is the initial attempt plus three retries, so the
+/// native client's retries all reach the backend.
+const MAX_TTS_FAILED_SYNTHESES: u8 = MAX_TTS_REPLAYS + 1;
 const TTS_CLIP_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const TTS_CLIP_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -37,6 +47,8 @@ struct PendingTts {
     generating: bool,
     binding: TtsBinding,
     destination: TtsDestination,
+    owner: String,
+    failed_attempts: u8,
 }
 
 /// Who a pending TTS token may synthesize for. The decryption key is never
@@ -266,14 +278,22 @@ impl PendingTtsStore {
     /// Admit a fresh token. Returns false when full with nothing safe to
     /// evict. Reinserting an existing token overwrites it.
     pub(crate) fn insert(&self, token: String, text: String) -> bool {
-        self.insert_bound(token, text, TtsBinding::Guest, TtsDestination::fallback())
+        self.insert_bound(
+            token,
+            String::new(),
+            text,
+            TtsBinding::Guest,
+            TtsDestination::fallback(),
+        )
     }
 
     /// Admit a fresh token with its privacy binding and captured synthesis
-    /// destination. Returns false when full with nothing safe to evict.
+    /// destination. Returns false when the store or the owner's share is full
+    /// with nothing safe to evict.
     pub(crate) fn insert_bound(
         &self,
         token: String,
+        owner: String,
         text: String,
         binding: TtsBinding,
         destination: TtsDestination,
@@ -290,6 +310,8 @@ impl PendingTtsStore {
                 generating: false,
                 binding,
                 destination,
+                owner,
+                failed_attempts: 0,
             },
         )
     }
@@ -370,10 +392,20 @@ impl PendingTtsStore {
         map.remove(token);
     }
 
-    fn reset_generating(&self, token: &str) {
+    fn record_failed_synthesis(&self, token: &str) {
         let mut map = self.map.write().expect("tts lock");
-        if let Some(pending) = map.get_mut(token) {
-            pending.generating = false;
+        settle_failed_synthesis(&mut map, token);
+    }
+}
+
+/// Release the generating flag after a synthesis that cached nothing and
+/// remove the token once its failure budget is spent.
+fn settle_failed_synthesis(map: &mut HashMap<String, PendingTts>, token: &str) {
+    if let Some(pending) = map.get_mut(token) {
+        pending.generating = false;
+        pending.failed_attempts = pending.failed_attempts.saturating_add(1);
+        if pending.failed_attempts >= MAX_TTS_FAILED_SYNTHESES {
+            map.remove(token);
         }
     }
 }
@@ -401,10 +433,11 @@ impl GenerationLease<'_> {
         audio
     }
 
-    /// Release the flag without caching so the token stays retryable.
+    /// Release the flag without caching. The token stays retryable until
+    /// its failure budget is spent.
     pub(crate) fn fail(mut self) {
         self.active = false;
-        self.store.reset_generating(&self.token);
+        self.store.record_failed_synthesis(&self.token);
     }
 }
 
@@ -413,9 +446,7 @@ impl Drop for GenerationLease<'_> {
         if self.active {
             // A poisoned lock must not panic in Drop.
             if let Ok(mut map) = self.store.map.write() {
-                if let Some(pending) = map.get_mut(&self.token) {
-                    pending.generating = false;
-                }
+                settle_failed_synthesis(&mut map, &self.token);
             }
         }
     }
@@ -431,6 +462,9 @@ fn insert_pending_tts(
     pending: PendingTts,
 ) -> bool {
     prune_pending_tts(map);
+    if !map.contains_key(&token) && !admit_for_owner(map, &pending.owner) {
+        return false;
+    }
     if !map.contains_key(&token) && map.len() >= MAX_PENDING_TTS {
         let oldest_cached = map
             .iter()
@@ -445,7 +479,7 @@ fn insert_pending_tts(
                 .filter(|(_, pending)| {
                     pending.audio.is_none()
                         && !pending.generating
-                        && pending.created_at.elapsed() >= Duration::from_secs(60)
+                        && pending.created_at.elapsed() >= STALE_UNGENERATED_AFTER
                 })
                 .min_by_key(|(_, pending)| pending.created_at)
                 .map(|(token, _)| token.clone());
@@ -460,9 +494,173 @@ fn insert_pending_tts(
     true
 }
 
+/// Make room under the owner's share of unsynthesized tokens by evicting
+/// that owner's oldest stale unstarted token. Returns false when the share is
+/// full with nothing safe to evict.
+fn admit_for_owner(map: &mut HashMap<String, PendingTts>, owner: &str) -> bool {
+    let unsynthesized = |pending: &PendingTts| pending.owner == owner && pending.audio.is_none();
+    if map.values().filter(|pending| unsynthesized(pending)).count() < MAX_PENDING_TTS_PER_OWNER {
+        return true;
+    }
+    let stale = map
+        .iter()
+        .filter(|(_, pending)| {
+            unsynthesized(pending)
+                && !pending.generating
+                && pending.created_at.elapsed() >= STALE_UNGENERATED_AFTER
+        })
+        .min_by_key(|(_, pending)| pending.created_at)
+        .map(|(token, _)| token.clone());
+    match stale {
+        Some(stale) => {
+            map.remove(&stale);
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A distinct owner per entry, so capacity tests exercise only the
+    /// global cap.
+    fn unique_owner() -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        format!("owner-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn insert_owned(store: &PendingTtsStore, token: &str, owner: &str) -> bool {
+        store.insert_bound(
+            token.to_string(),
+            owner.to_string(),
+            "queued".to_string(),
+            TtsBinding::Guest,
+            TtsDestination::fallback(),
+        )
+    }
+
+    #[test]
+    fn audit_voice_failed_synthesis_budget_removes_token() {
+        let store = PendingTtsStore::new();
+        insert_text(&store, "token", "hello");
+
+        for attempt in 1..=MAX_TTS_FAILED_SYNTHESES {
+            let BeginOutcome::Begin { lease, .. } = store.begin("token") else {
+                panic!("failed attempt {attempt} must stay retryable");
+            };
+            lease.fail();
+        }
+        assert!(
+            matches!(store.begin("token"), BeginOutcome::Missing),
+            "a token whose syntheses keep failing must be removed"
+        );
+    }
+
+    #[test]
+    fn audit_voice_abandoned_syntheses_count_toward_failure_budget() {
+        let store = PendingTtsStore::new();
+        insert_text(&store, "token", "hello");
+
+        for attempt in 1..=MAX_TTS_FAILED_SYNTHESES {
+            let begun = store.begin("token");
+            assert!(
+                matches!(begun, BeginOutcome::Begin { .. }),
+                "abandoned attempt {attempt} must stay retryable"
+            );
+            drop(begun);
+        }
+        assert!(matches!(store.begin("token"), BeginOutcome::Missing));
+    }
+
+    #[test]
+    fn audit_voice_success_after_failures_keeps_replay_budget() {
+        let store = PendingTtsStore::new();
+        insert_text(&store, "token", "hello");
+        for _ in 1..MAX_TTS_FAILED_SYNTHESES {
+            let BeginOutcome::Begin { lease, .. } = store.begin("token") else {
+                panic!("token must stay retryable within the failure budget");
+            };
+            lease.fail();
+        }
+        let BeginOutcome::Begin { lease, .. } = store.begin("token") else {
+            panic!("last attempt within the budget must begin");
+        };
+        lease.complete(test_audio(&[1]));
+        for replay in 1..=MAX_TTS_REPLAYS {
+            assert!(
+                matches!(store.begin("token"), BeginOutcome::Cached(_)),
+                "replay {replay} must serve cached audio"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_voice_per_owner_cap_rejects_without_affecting_other_owners() {
+        let store = PendingTtsStore::new();
+        for index in 0..MAX_PENDING_TTS_PER_OWNER {
+            assert!(insert_owned(&store, &format!("flood-{index}"), "guest:flood"));
+        }
+        assert!(
+            !insert_owned(&store, "flood-over", "guest:flood"),
+            "an owner past its share must be rejected"
+        );
+        for index in 0..MAX_PENDING_TTS_PER_OWNER {
+            assert!(
+                store.snapshot(&format!("flood-{index}")).is_some(),
+                "the owner's queued tokens must not be evicted"
+            );
+        }
+        assert!(
+            insert_owned(&store, "other", "user:other"),
+            "another owner must still be admitted"
+        );
+    }
+
+    #[test]
+    fn audit_voice_per_owner_cap_ignores_synthesized_tokens() {
+        let store = PendingTtsStore::new();
+        for index in 0..MAX_PENDING_TTS_PER_OWNER {
+            let token = format!("done-{index}");
+            assert!(insert_owned(&store, &token, "user:voice"));
+            let BeginOutcome::Begin { lease, .. } = store.begin(&token) else {
+                panic!("first stream must start generation");
+            };
+            lease.complete(test_audio(&[1]));
+        }
+        assert!(
+            insert_owned(&store, "next", "user:voice"),
+            "played sentences must not count toward the owner's queue"
+        );
+    }
+
+    #[test]
+    fn audit_voice_per_owner_cap_evicts_owner_stale_unstarted_token() {
+        let mut map = HashMap::new();
+        let pending = |owner: &str, age: Duration| PendingTts {
+            text: "queued".to_string(),
+            audio: None,
+            created_at: Instant::now() - age,
+            replay_count: 0,
+            generating: false,
+            binding: TtsBinding::Guest,
+            destination: TtsDestination::fallback(),
+            owner: owner.to_string(),
+            failed_attempts: 0,
+        };
+        map.insert("other-stale".to_string(), pending("guest:other", Duration::from_secs(5 * 60)));
+        map.insert("stale".to_string(), pending("guest:flood", Duration::from_secs(2 * 60)));
+        for index in 1..MAX_PENDING_TTS_PER_OWNER {
+            map.insert(format!("fresh-{index}"), pending("guest:flood", Duration::ZERO));
+        }
+
+        assert!(insert_pending_tts(&mut map, "new".to_string(), pending("guest:flood", Duration::ZERO)));
+        assert!(!map.contains_key("stale"), "the owner's stale token makes room");
+        assert!(map.contains_key("other-stale"), "other owners' tokens are untouched");
+        assert!(map.contains_key("new"));
+    }
 
     #[test]
     fn pending_tts_capacity_does_not_evict_oldest_pending_entry() {
@@ -479,6 +677,8 @@ mod tests {
                     generating: false,
                     binding: TtsBinding::Guest,
                     destination: TtsDestination::fallback(),
+                    owner: unique_owner(),
+                    failed_attempts: 0,
                 },
             );
         }
@@ -499,6 +699,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
 
@@ -528,6 +730,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         map.insert(
@@ -540,6 +744,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         map.insert(
@@ -552,6 +758,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
 
@@ -584,6 +792,8 @@ mod tests {
                     generating: false,
                     binding: TtsBinding::Guest,
                     destination: TtsDestination::fallback(),
+                    owner: unique_owner(),
+                    failed_attempts: 0,
                 },
             );
         }
@@ -597,6 +807,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         assert_eq!(map.len(), MAX_PENDING_TTS);
@@ -612,6 +824,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
 
@@ -639,6 +853,8 @@ mod tests {
                     generating: false,
                     binding: TtsBinding::Guest,
                     destination: TtsDestination::fallback(),
+                    owner: unique_owner(),
+                    failed_attempts: 0,
                 },
             );
         }
@@ -656,6 +872,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         map.insert(
@@ -672,6 +890,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         map.insert(
@@ -684,6 +904,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         assert_eq!(map.len(), MAX_PENDING_TTS);
@@ -699,6 +921,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
 
@@ -734,6 +958,8 @@ mod tests {
                     generating: false,
                     binding: TtsBinding::Guest,
                     destination: TtsDestination::fallback(),
+                    owner: unique_owner(),
+                    failed_attempts: 0,
                 },
             );
         }
@@ -747,6 +973,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         assert_eq!(map.len(), MAX_PENDING_TTS);
@@ -762,6 +990,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
 
@@ -789,6 +1019,8 @@ mod tests {
                     generating: false,
                     binding: TtsBinding::Guest,
                     destination: TtsDestination::fallback(),
+                    owner: unique_owner(),
+                    failed_attempts: 0,
                 },
             );
         }
@@ -802,6 +1034,8 @@ mod tests {
                 generating: true,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         map.insert(
@@ -818,6 +1052,8 @@ mod tests {
                 generating: true,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
         assert_eq!(map.len(), MAX_PENDING_TTS);
@@ -833,6 +1069,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
 
@@ -860,6 +1098,8 @@ mod tests {
                     generating: false,
                     binding: TtsBinding::Guest,
                     destination: TtsDestination::fallback(),
+                    owner: unique_owner(),
+                    failed_attempts: 0,
                 },
             );
         }
@@ -876,6 +1116,8 @@ mod tests {
                 generating: false,
                 binding: TtsBinding::Guest,
                 destination: TtsDestination::fallback(),
+                owner: unique_owner(),
+                failed_attempts: 0,
             },
         );
 

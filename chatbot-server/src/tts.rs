@@ -75,7 +75,7 @@ pub async fn handle_tts(request: Request<Body>) -> Result<Response<Body>, HttpEr
     )?;
     let ip = crate::request_context::get_ip(&headers, &parts.extensions);
 
-    tracing::info!(username = %username, ip = %ip, "TTS token request");
+    debug!(username = %username, ip = %ip, "TTS token request");
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -240,7 +240,7 @@ pub async fn handle_tts(request: Request<Body>) -> Result<Response<Body>, HttpEr
     debug!(target: "tts::admission", "TTS token admission complete; inserting token");
     let inserted = services
         .pending_tts()
-        .insert_bound(token.clone(), cleaned, binding, destination);
+        .insert_bound(token.clone(), owner.clone(), cleaned, binding, destination);
     // Queued tokens need no permit once they are visible to mode-change invalidation.
     drop(admission_permit);
     if !inserted {
