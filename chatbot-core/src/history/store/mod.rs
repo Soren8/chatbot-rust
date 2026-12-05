@@ -325,10 +325,11 @@ impl RedbHistoryStore {
         let _ = self.load_meta(user_id, set_id)?;
         let txn = self.db.begin_read()?;
         let table = txn.open_table(SETS_POLICY)?;
-        match table.get(set_id_key(set_id).as_slice())? {
-            Some(blob) => Ok(crypto::open_policy_v1(user_id, set_id, blob.value(), key)?),
-            None => Ok(PrivacyLevel::Private),
-        }
+        let level = match table.get(set_id_key(set_id).as_slice())? {
+            Some(blob) => crypto::open_policy_v1(user_id, set_id, blob.value(), key)?,
+            None => PrivacyLevel::Private,
+        };
+        Ok(level)
     }
 
     pub fn load_meta_policy(
@@ -778,7 +779,8 @@ impl RedbHistoryStore {
         let txn = self.db.begin_read()?;
         let meta = txn.open_table(META)?;
         let key = migrated_user_meta_key(user_id);
-        Ok(meta.get(key.as_str())?.is_some())
+        let migrated = meta.get(key.as_str())?.is_some();
+        Ok(migrated)
     }
 
     /// Insert many sets and mark the user migrated in a single write transaction.
