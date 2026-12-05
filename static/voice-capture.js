@@ -384,6 +384,8 @@ DesktopUtteranceVAD.prototype.constructor = DesktopUtteranceVAD;
 DesktopUtteranceVAD.prototype.onFrame = function (frame, probability) {
   const copy = frame.slice();
   this.preRollBuffer.push(copy);
+  const voiceLifecycle = this._host.voiceLifecycle;
+  if (!voiceLifecycle.hasActiveVoiceSession() && voiceLifecycle.isInCooldown()) return;
   this._onSileroFrame(copy, probability,
     frame.length * 1000 / this._host.nativeAudio.NATIVE_MIC_SAMPLE_RATE);
 };

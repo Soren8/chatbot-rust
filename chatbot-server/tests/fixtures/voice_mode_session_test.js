@@ -382,11 +382,52 @@ const turnsCases = [
     assert.equal(turn.call.url, '/stt');
     assert.deepEqual(turn.call.options.body.fields.map(f => f[0]), ['set_id', 'audio']);
     assert.equal(turn.call.options.body.fields[0][1], 'set-A');
-    assert.equal(turn.call.options.signal, r.s.sttAbort.signal, 'upload is abortable by voice-mode stop');
+    assert.equal(turn.call.options.signal.aborted, false, 'upload starts live');
+    r.s.sttAbort.abort();
+    assert.equal(turn.call.options.signal.aborted, true, 'the live session controller still aborts the upload');
     await turn.respond({ net: { bytes: 4000, upMs: 100 } });
     assert(r.s.reports.includes('VOICE:STT net: bytes=4000 upMs=100 upKbps=320.0'), r.s.reports.join('\n'));
     assert.deepEqual(r.s.inputs, ['hello there']);
     assert.equal(r.s.sent.length, 1);
+  }],
+  ['an upload after a reply cleared the session controller is still aborted by stop or a phone call', async () => {
+    for (const end of ['stop', 'call']) {
+      const r = await startedRig();
+      // Each TTS start aborts and clears the shared STT controller (chat's
+      // abortStt hook).
+      r.s.sttAbort.abort();
+      r.s.sttAbort = null;
+      const turn = await speak(r, 'hello');
+      // A later TTS start runs the hook again; it must not reach this upload.
+      if (r.s.sttAbort) r.s.sttAbort.abort();
+      r.s.sttAbort = null;
+      assert.equal(turn.call.options.signal.aborted, false, end + ': a TTS start never drops the follow-up upload');
+      const signal = turn.call.options.signal;
+      assert(signal, end + ': the upload carries a signal');
+      assert.equal(signal.aborted, false, end + ': the upload starts live');
+      if (end === 'stop') r.voiceMode.stop();
+      else r.voiceMode.pauseForPhoneCall(1);
+      assert.equal(signal.aborted, true, end + ': the in-flight upload is aborted');
+    }
+  }],
+  ['stop and a phone-call pause cancel a pending amend and the barge-in resume check', async () => {
+    for (const end of ['stop', 'call']) {
+      const r = await startedRig();
+      r.chatRequests.begin();
+      r.voiceMode.submitUtterance('and blue', { lastSpeechEndedAt: 10000, utteranceStartedAt: 11999 }, binding);
+      if (end === 'stop') r.voiceMode.stop();
+      else r.voiceMode.pauseForPhoneCall(1);
+      r.runTimers();
+      assert.deepEqual(r.s.amends, [], end + ': no amend after the session ended');
+      assert.deepEqual(r.s.regenerations, [], end + ': no regeneration after the session ended');
+      assert.deepEqual(r.s.sent, [], end + ': nothing is sent after the session ended');
+
+      const barged = await bargedRig(2001);
+      if (end === 'stop') barged.voiceMode.stop();
+      else barged.voiceMode.pauseForPhoneCall(1);
+      assert.equal(barged.s.timers.filter(t => t.ms === VoiceMode.VOICE_BARGE_IN_RESUME_MS && !t.cancelled).length, 0,
+        end + ': the barge-in resume check is cancelled');
+    }
   }],
   ['an STT upload failure is shown in the chat', async () => {
     const r = await startedRig();

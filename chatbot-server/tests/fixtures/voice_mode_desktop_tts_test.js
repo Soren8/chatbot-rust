@@ -41,6 +41,7 @@ function clipRig(opts) {
     getAbortSignal: () => lifecycle.getDesktopAbortSignal(),
     fetchVoiceRetry(url, options, attempts) {
       s.fetches.push({ url, attempts, text: options.body ? JSON.parse(options.body).text : null });
+      if (opts.fetch) return opts.fetch(url);
       if (url === '/tts') {
         const text = JSON.parse(options.body).text;
         return Promise.resolve({ json: async () => ({ token: 'tok-' + text }) });
@@ -198,9 +199,51 @@ const cases = [
     blocked.name = 'NotAllowedError';
     const r = clipRig({ play: () => Promise.reject(blocked) });
     const done = r.pipeline.playOne(r.sessionId, 'Hello there.');
-    assert.equal(await done, false);
+    assert.equal(await done, ttsPlayback.TTS_PLAY_PERMANENT_FAILURE, 'an autoplay block is a permanent failure');
     assert.equal(r.s.urls.length, 1);
     assert.deepEqual(r.s.timers, []);
+  }],
+  ['permanent clip failures end voice-mode playback at once; transient ones keep retrying', async () => {
+    const httpError = status => Object.assign(new Error('{"error":"tts"}'), { status });
+    const blocked = new Error('blocked');
+    blocked.name = 'NotAllowedError';
+    const kinds = {
+      'HTTP 403': { fetch: () => Promise.reject(httpError(403)) },
+      'HTTP 400': { fetch: () => Promise.reject(httpError(400)) },
+      'autoplay block': { play: () => Promise.reject(blocked) },
+      'undecodable clip': { decodeError: true },
+    };
+    for (const [kind, clipOpts] of Object.entries(kinds)) {
+      const clip = clipRig(Object.assign({ voiceMode: true }, clipOpts));
+      const q = queueRig({ voiceMode: true, text: 'One here now.',
+        playOne: (id, text) => clip.pipeline.playOne(clip.sessionId, text) });
+      await flush();
+      if (clipOpts.decodeError) {
+        for (let n = 0; n < ttsPlayback.MAX_TTS_CLIP_ATTEMPTS; n++) {
+          mediaError(clip.audio, 3);
+          clip.runTimers();
+          await flush();
+        }
+      }
+      assert.deepEqual(q.s.timers, [], kind + ': no sentence retry is scheduled');
+      assert.deepEqual(q.s.played, ['One here now.'], kind + ': the sentence is not requested again');
+      assert.deepEqual(q.s.messages, ['Voice output failed. Try again.'], kind + ': the failure is shown');
+      assert.equal(q.s.completed, 1, kind + ': playback ends');
+    }
+
+    for (const transient of [httpError(503), new TypeError('Failed to fetch')]) {
+      const clip = clipRig({ voiceMode: true, fetch: () => Promise.reject(transient) });
+      const q = queueRig({ voiceMode: true, text: 'One here now.',
+        playOne: (id, text) => clip.pipeline.playOne(clip.sessionId, text) });
+      await flush();
+      for (let n = 0; n < ttsPlayback.MAX_TTS_SENTENCE_RETRIES + 2; n++) {
+        assert.equal(q.s.timers.length, 1, transient.message + ': voice mode keeps retrying a transient failure');
+        q.runTimers();
+        await flush();
+      }
+      assert.deepEqual(q.s.messages, [], transient.message + ': nothing is shown while retrying');
+      assert.equal(q.s.completed, 0);
+    }
   }],
   ['other play() rejections are logged with their reason and retried', async () => {
     const unplayable = new Error('no supported source');
