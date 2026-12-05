@@ -100,7 +100,7 @@ COPY capacitor.config.json package.json package-lock.json .gitignore /app/
 COPY deploy/helm/chatbot /app/deploy/helm/chatbot
 COPY .config.yml.example /app/.config.yml.example
 # docker_build.rs guards the image build recipe itself.
-COPY Dockerfile docker-compose.yml /app/
+COPY Dockerfile docker-compose.yml .config-version /app/
 COPY dns /app/dns
 ENV CHATBOT_STATIC_ROOT="/app/static"
 ENV CARGO_TARGET_DIR=/app/.cargo/target
@@ -117,7 +117,7 @@ ARG RUST_BUILD_PROFILE=debug
 ENV RUST_BUILD_PROFILE=${RUST_BUILD_PROFILE}
 # Minimum config schema version this image requires; read by the deploy
 # side (iac) via `docker image inspect` to gate config/image ordering.
-ARG CONFIG_VERSION=1
+ARG CONFIG_VERSION=6
 LABEL chat.config_version=${CONFIG_VERSION}
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libopus0 && rm -rf /var/lib/apt/lists/*
