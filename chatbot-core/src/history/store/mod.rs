@@ -116,11 +116,11 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// Open (or create) a redb 4 database, upgrading legacy v2 files in place when needed.
+/// Open (or create) a redb 5 database, upgrading legacy v2 files in place when needed.
 ///
-/// redb 4 only supports file format v3. Databases created with redb 2.x default to v2 and
+/// redb 5 only supports file format v3. Databases created with redb 2.x default to v2 and
 /// return [`DatabaseError::UpgradeRequired`]. redb 2.6 can still open those files and rewrite
-/// them to v3 via [`redb2::Database::upgrade`]; redb 4 then opens the upgraded file.
+/// them to v3 via [`redb2::Database::upgrade`]; redb 5 then opens the upgraded file.
 fn open_database(path: &Path) -> Result<Database, StoreError> {
     match Database::create(path) {
         Ok(db) => Ok(db),
@@ -164,7 +164,7 @@ fn upgrade_legacy_redb_file(path: &Path, from_version: u8) -> Result<(), StoreEr
             path.display()
         ))
     })?;
-    // Release the file lock before redb 4 reopens.
+    // Release the file lock before redb 5 reopens.
     drop(db);
     if upgraded {
         info!(
@@ -186,6 +186,15 @@ const FORK_RECEIPT_TIMES: redb::TableDefinition<'_, &str, u64> =
     redb::TableDefinition::new("fork_receipt_times");
 const FORK_RECEIPTS: redb::TableDefinition<'_, &str, &[u8]> =
     redb::TableDefinition::new("fork_operation_receipts");
+
+/// A privacy change sealed for one stored `blob_format`, ready to commit.
+struct PolicyChange {
+    next: SetVersion,
+    blob_format: BlobFormat,
+    policy: Vec<u8>,
+    blob: Option<Vec<u8>>,
+    manifest: Option<Vec<u8>>,
+}
 
 pub struct RedbHistoryStore {
     db: Arc<Database>,
@@ -327,7 +336,7 @@ impl RedbHistoryStore {
         let table = txn.open_table(SETS_POLICY)?;
         let level = match table.get(set_id_key(set_id).as_slice())? {
             Some(blob) => crypto::open_policy_v1(user_id, set_id, blob.value(), key)?,
-            None => PrivacyLevel::Private,
+            None => PrivacyLevel::default_chat(),
         };
         Ok(level)
     }
@@ -363,6 +372,22 @@ impl RedbHistoryStore {
         level: PrivacyLevel,
         key: &EncryptionKey,
     ) -> Result<SetVersion, StoreError> {
+        match self.prepare_policy_change(user_id, set_id, expected, level, key)? {
+            Some(change) => self.commit_policy_change(user_id, set_id, expected, change),
+            None => Ok(expected),
+        }
+    }
+
+    /// Seal the policy and the content AAD-bound to `expected.next()`.
+    /// `None` when `level` is already the stored policy.
+    fn prepare_policy_change(
+        &self,
+        user_id: &str,
+        set_id: SetId,
+        expected: SetVersion,
+        level: PrivacyLevel,
+        key: &EncryptionKey,
+    ) -> Result<Option<PolicyChange>, StoreError> {
         let (meta, current_policy) = self.load_meta_policy(user_id, set_id, key)?;
         if meta.version != expected {
             return Err(StoreError::Conflict {
@@ -370,7 +395,7 @@ impl RedbHistoryStore {
             });
         }
         if current_policy == level {
-            return Ok(expected);
+            return Ok(None);
         }
         let next = expected.next();
         if next == expected {
@@ -396,6 +421,29 @@ impl RedbHistoryStore {
         } else {
             None
         };
+        Ok(Some(PolicyChange {
+            next,
+            blob_format: meta.blob_format,
+            policy,
+            blob,
+            manifest,
+        }))
+    }
+
+    fn commit_policy_change(
+        &self,
+        user_id: &str,
+        set_id: SetId,
+        expected: SetVersion,
+        change: PolicyChange,
+    ) -> Result<SetVersion, StoreError> {
+        let PolicyChange {
+            next,
+            blob_format,
+            policy,
+            blob,
+            manifest,
+        } = change;
         let id = set_id_key(set_id);
         let txn = self.db.begin_write()?;
         {
@@ -406,7 +454,8 @@ impl RedbHistoryStore {
             if current.user_id != user_id {
                 return Err(StoreError::Forbidden);
             }
-            if current.version != expected {
+            // A chunk migration keeps the version but changes what must be resealed.
+            if current.version != expected || current.blob_format != blob_format {
                 return Err(StoreError::Conflict {
                     current: current.version,
                 });
@@ -652,13 +701,13 @@ impl RedbHistoryStore {
         known: Option<&SetSnapshot>,
     ) -> Result<(SetVersion, LogicalSnapshot), StoreError> {
         let set_id = snapshot.set_id;
-        match self.load_meta(user_id, set_id) {
+        let read_format = match self.load_meta(user_id, set_id) {
             Ok(meta) if meta.blob_format.is_chunked() => {
                 return self.commit_chunked(user_id, expected, snapshot, key, known);
             }
-            Ok(_) => (),
+            Ok(meta) => meta.blob_format,
             Err(err) => return Err(err),
-        }
+        };
         let new_version = expected.next();
         if new_version.get() == expected.get() {
             // overflow
@@ -696,7 +745,8 @@ impl RedbHistoryStore {
             if meta.user_id != user_id {
                 return Err(StoreError::Forbidden);
             }
-            if meta.version != expected {
+            // A chunk migration keeps the version; a whole blob must not replace its chunks.
+            if meta.version != expected || meta.blob_format != read_format {
                 return Err(StoreError::Conflict {
                     current: meta.version,
                 });
@@ -770,8 +820,8 @@ impl RedbHistoryStore {
             let mut user_table = txn.open_table(USER_SETS)?;
             user_table.remove(user_set_key(user_id, set_id).as_slice())?;
         }
+        Self::delete_chunks_for_set(&txn, set_id)?;
         txn.commit()?;
-        let _ = self.delete_chunks_for_set(set_id);
         Ok(())
     }
 

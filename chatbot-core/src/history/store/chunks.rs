@@ -1104,10 +1104,13 @@ impl RedbHistoryStore {
         Ok((new_version, LogicalSnapshot::from_normalized(snapshot)))
     }
 
-    pub fn delete_chunks_for_set(&self, set_id: SetId) -> Result<(), StoreError> {
-        let txn = self.db.begin_write()?;
-        shared::preserve_all(&txn, set_id)?;
-        shared::release_all(&txn, set_id)?;
+    /// Remove `set_id`'s chunk rows and held references inside `txn`.
+    pub(super) fn delete_chunks_for_set(
+        txn: &redb::WriteTransaction,
+        set_id: SetId,
+    ) -> Result<(), StoreError> {
+        shared::preserve_all(txn, set_id)?;
+        shared::release_all(txn, set_id)?;
         {
             let id_key = set_id_key(set_id);
             let mut header = txn.open_table(SETS_HEADER)?;
@@ -1122,7 +1125,6 @@ impl RedbHistoryStore {
                 }
             }
         }
-        txn.commit()?;
         Ok(())
     }
 }
@@ -1326,5 +1328,173 @@ mod tests {
                 "index {index}"
             );
         }
+    }
+
+    /// Tables still holding a row keyed by `set_id` (as the set itself or as a
+    /// reference holder).
+    fn set_rows(store: &RedbHistoryStore, set_id: SetId) -> Vec<&'static str> {
+        let txn = store.db.begin_read().unwrap();
+        let id = set_id_key(set_id);
+        let mut found = Vec::new();
+        for (name, def) in [
+            ("sets_meta", SETS_META),
+            ("sets_blob", SETS_BLOB),
+            ("sets_name", SETS_NAME),
+            ("sets_policy", SETS_POLICY),
+            ("sets_header", SETS_HEADER),
+            ("sets_manifest", SETS_MANIFEST),
+        ] {
+            let table = txn.open_table(def).unwrap();
+            let present = table.get(id.as_slice()).unwrap().is_some();
+            if present {
+                found.push(name);
+            }
+        }
+        for (name, def) in [
+            ("pair_blobs", PAIR_BLOBS),
+            ("image_blobs", IMAGE_BLOBS),
+            ("thumb_blobs", THUMB_BLOBS),
+        ] {
+            let table = txn.open_table(def).unwrap();
+            if !collect_prefix_keys(&table, set_id).unwrap().is_empty() {
+                found.push(name);
+            }
+        }
+        let held = txn.open_table(super::super::tables::HELD_REFS).unwrap();
+        let holds = held
+            .iter()
+            .unwrap()
+            .any(|entry| entry.unwrap().0.value().starts_with(set_id.as_bytes()));
+        if holds {
+            found.push("held_refs");
+        }
+        found
+    }
+
+    /// Reference-count and preserved rows for blobs whose origin is `set_id`.
+    fn shared_rows(store: &RedbHistoryStore, set_id: SetId) -> Vec<&'static str> {
+        let txn = store.db.begin_read().unwrap();
+        let mut found = Vec::new();
+        let refs = txn.open_table(super::super::tables::BLOB_REFS).unwrap();
+        let counted = refs
+            .iter()
+            .unwrap()
+            .any(|entry| &entry.unwrap().0.value()[1..17] == set_id.as_bytes());
+        if counted {
+            found.push("blob_refs");
+        }
+        let preserved = txn.open_table(PRESERVED_BLOBS).unwrap();
+        let kept = preserved
+            .iter()
+            .unwrap()
+            .any(|entry| &entry.unwrap().0.value()[1..17] == set_id.as_bytes());
+        if kept {
+            found.push("preserved_blobs");
+        }
+        found
+    }
+
+    fn fork(store: &RedbHistoryStore, source: SetId, pair_count: usize, key: &EncryptionKey) -> SetId {
+        let fork_id = SetId::new();
+        let version = store.load_meta(USER, source).unwrap().version;
+        let spec = ForkSpec {
+            set_id: fork_id,
+            version: SetVersion(1),
+            display_name: "fork",
+            privacy_level: PrivacyLevel::default_chat(),
+        };
+        store
+            .create_chunked_fork(USER, source, version, pair_count, &spec, key, None)
+            .unwrap();
+        fork_id
+    }
+
+    /// A privacy change prepared against the whole blob must not commit once
+    /// the set migrated to chunks: its manifest would stay sealed for the old
+    /// version and the set would never decrypt again.
+    #[test]
+    fn audit_store_policy_change_racing_chunk_migration_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let history = pairs(3);
+        let set_id = whole_set(&store, &history, &key);
+        let version = store.load_meta(USER, set_id).unwrap().version;
+
+        let change = store
+            .prepare_policy_change(USER, set_id, version, PrivacyLevel::NonPrivate, &key)
+            .unwrap()
+            .expect("policy differs");
+        assert!(store.migrate_set_to_chunks(USER, set_id, &key).unwrap());
+        let result = store.commit_policy_change(USER, set_id, version, change);
+        assert!(
+            matches!(result, Err(StoreError::Conflict { current }) if current == version),
+            "stale-format policy change must conflict, got {result:?}"
+        );
+
+        let meta = store.load_meta(USER, set_id).unwrap();
+        assert!(meta.blob_format.is_chunked());
+        assert_eq!(meta.version, version);
+        assert!(!set_rows(&store, set_id).contains(&"sets_blob"));
+        let snap = store.load_snapshot(USER, set_id, &key).unwrap();
+        assert_eq!(snap.history, history);
+        assert_eq!(snap.privacy_level, PrivacyLevel::default_chat());
+
+        let next = store
+            .change_policy(USER, set_id, version, PrivacyLevel::NonPrivate, &key)
+            .unwrap();
+        let snap = store.load_snapshot(USER, set_id, &key).unwrap();
+        assert_eq!(snap.version, next);
+        assert_eq!(snap.history, history);
+        assert_eq!(snap.privacy_level, PrivacyLevel::NonPrivate);
+    }
+
+    /// Chunk cleanup is part of the delete: when it fails, nothing is deleted.
+    #[test]
+    fn audit_store_failed_chunk_cleanup_keeps_the_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let history = pairs(2);
+        let set_id = chunked_set(&store, &history, &key);
+        let version = store.load_meta(USER, set_id).unwrap().version;
+
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut held = txn.open_table(super::super::tables::HELD_REFS).unwrap();
+            let mut corrupt = set_id.as_bytes().to_vec();
+            corrupt.push(1);
+            held.insert(corrupt.as_slice(), ()).unwrap();
+        }
+        txn.commit().unwrap();
+
+        assert!(store.delete_set(USER, set_id, version).is_err());
+        assert_eq!(store.load_snapshot(USER, set_id, &key).unwrap().history, history);
+        assert!(store.list_set_ids(USER).unwrap().iter().any(|(id, _)| *id == set_id));
+    }
+
+    #[test]
+    fn audit_store_delete_removes_every_chunk_row_of_source_and_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let history = pairs(3);
+
+        let source = chunked_set(&store, &history, &key);
+        let forked = fork(&store, source, 2, &key);
+        let version = store.load_meta(USER, source).unwrap().version;
+        store.delete_set(USER, source, version).unwrap();
+        assert_eq!(set_rows(&store, source), Vec::<&str>::new());
+        assert_eq!(store.load_snapshot(USER, forked, &key).unwrap().history, history[..2].to_vec());
+        store.delete_set(USER, forked, SetVersion(1)).unwrap();
+        assert_eq!(set_rows(&store, forked), Vec::<&str>::new());
+        assert_eq!(shared_rows(&store, source), Vec::<&str>::new());
+
+        let source = chunked_set(&store, &history, &key);
+        let forked = fork(&store, source, 2, &key);
+        store.delete_set(USER, forked, SetVersion(1)).unwrap();
+        assert_eq!(set_rows(&store, forked), Vec::<&str>::new());
+        assert_eq!(shared_rows(&store, source), Vec::<&str>::new());
+        assert_eq!(store.load_snapshot(USER, source, &key).unwrap().history, history);
     }
 }
