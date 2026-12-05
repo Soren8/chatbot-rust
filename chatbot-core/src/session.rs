@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -34,7 +34,8 @@ use crate::{
     enc_key::EncryptionKey,
     fernet_crypto::{self, FernetError},
     history::{
-        HistoryError, HistoryService, PrepareCapture, SetId, SetPage, SetSnapshot, SetVersion,
+        HistoryError, HistoryService, PrepareCapture, SetId, SetPage, SetSnapshot, SetSummary,
+        SetVersion,
     },
     user_store::{UserStoreError, DEFAULT_TIER},
 };
@@ -278,6 +279,12 @@ fn render_finalize_outcome_compat(outcome: &FinalizeOutcome) -> Vec<String> {
     }
 }
 
+/// Guest RAM history cap, matching the durable per-set pair cap.
+const GUEST_HISTORY_MAX_PAIRS: usize = 2_000;
+/// Guest RAM history byte budget; fits one turn of two maximum-size
+/// (5 MiB) messages.
+const GUEST_HISTORY_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 struct SessionData {
     memory: String,
     system_prompt: String,
@@ -289,6 +296,26 @@ struct SessionData {
     last_used: Instant,
     cipher_blob: Option<Vec<u8>>,
     requires_cipher: bool,
+}
+
+/// Drop the oldest guest pairs until the pair cap and byte budget hold; a
+/// single turn larger than the budget is not retained.
+fn bound_guest_history(history: &mut Vec<(String, String)>) {
+    let mut bytes: usize = history.iter().map(|(u, a)| u.len() + a.len()).sum();
+    let mut excess = history.len().saturating_sub(GUEST_HISTORY_MAX_PAIRS);
+    bytes -= history[..excess]
+        .iter()
+        .map(|(u, a)| u.len() + a.len())
+        .sum::<usize>();
+    while bytes > GUEST_HISTORY_MAX_BYTES {
+        let (u, a) = &history[excess];
+        bytes -= u.len() + a.len();
+        excess += 1;
+    }
+    if excess > 0 {
+        warn!(dropped = excess, "trimmed guest history to its memory budget");
+        history.drain(..excess);
+    }
 }
 
 struct SessionEntry {
@@ -312,6 +339,12 @@ impl SessionEntry {
             }),
             locked: AtomicBool::new(false),
         }
+    }
+
+    /// Session data guard; a panic while another holder had it must not
+    /// wedge this session or the store-wide purge that visits it.
+    fn lock_data(&self) -> MutexGuard<'_, SessionData> {
+        self.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn try_lock(&self) -> bool {
@@ -380,7 +413,7 @@ impl ChatSessionStore {
             if entry.locked.load(Ordering::SeqCst) {
                 return true;
             }
-            let data = entry.data.lock().unwrap();
+            let data = entry.lock_data();
             let expired = now.duration_since(data.last_used) > timeout;
             if expired {
                 debug!(session_id, "dropping expired session from store");
@@ -418,7 +451,7 @@ impl ChatSessionStore {
         self.entries
             .get(session_id)
             .map(|entry| {
-                let data = entry.data.lock().unwrap();
+                let data = entry.lock_data();
                 data.history.clone()
             })
             .unwrap_or_default()
@@ -428,7 +461,7 @@ impl ChatSessionStore {
     /// default prompt) when missing.
     pub fn update_history(&self, session_id: &str, history: &[(String, String)]) {
         let entry = self.entry(session_id);
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         data.history = history.to_owned();
         data.initialised = true;
         data.last_used = Instant::now();
@@ -438,14 +471,14 @@ impl ChatSessionStore {
     pub fn memory(&self, session_id: &str) -> String {
         self.entries
             .get(session_id)
-            .map(|entry| entry.data.lock().unwrap().memory.clone())
+            .map(|entry| entry.lock_data().memory.clone())
             .unwrap_or_default()
     }
 
     /// Owned memory replace. No-op when the session does not exist.
     pub fn update_memory(&self, session_id: &str, memory: &str) {
         if let Some(entry) = self.entries.get(session_id) {
-            let mut data = entry.data.lock().unwrap();
+            let mut data = entry.lock_data();
             data.memory = memory.to_owned();
             data.initialised = true;
             data.last_used = Instant::now();
@@ -457,14 +490,14 @@ impl ChatSessionStore {
     pub fn system_prompt(&self, session_id: &str) -> String {
         self.entries
             .get(session_id)
-            .map(|entry| entry.data.lock().unwrap().system_prompt.clone())
+            .map(|entry| entry.lock_data().system_prompt.clone())
             .unwrap_or_default()
     }
 
     /// Owned system-prompt replace. No-op when the session does not exist.
     pub fn update_system_prompt(&self, session_id: &str, prompt: &str) {
         if let Some(entry) = self.entries.get(session_id) {
-            let mut data = entry.data.lock().unwrap();
+            let mut data = entry.lock_data();
             data.system_prompt = prompt.to_owned();
             data.initialised = true;
             data.last_used = Instant::now();
@@ -947,8 +980,7 @@ impl ChatService {
         encryption_key: Option<&EncryptionKey>,
         expected_version: Option<u64>,
     ) -> Result<ChatContext, PrepareError> {
-        let _default_prompt = self.default_prompt_resolved();
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         data.last_used = Instant::now();
         if expected_version.is_some() {
             self.ensure_model_allowed(provider, session.username.as_deref())?;
@@ -1211,7 +1243,7 @@ impl ChatService {
     ) -> FinalizeOutcome {
         let mut outcome = FinalizeOutcome::NoSession;
         {
-            let mut data = entry.data.lock().unwrap();
+            let mut data = entry.lock_data();
             data.last_used = Instant::now();
 
             if let Some(username) = session.username.as_deref() {
@@ -1282,6 +1314,7 @@ impl ChatService {
             } else {
                 data.history
                     .push((user_message.to_owned(), assistant_response.to_owned()));
+                bound_guest_history(&mut data.history);
                 outcome = FinalizeOutcome::GuestUpdated;
             }
         }
@@ -1366,7 +1399,7 @@ impl ChatService {
         encryption_key: Option<&EncryptionKey>,
         expected_version: Option<u64>,
     ) -> Result<(ChatContext, Option<usize>), PrepareError> {
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         data.last_used = Instant::now();
         if expected_version.is_some() {
             self.ensure_model_allowed(provider, session.username.as_deref())?;
@@ -1717,7 +1750,7 @@ impl ChatService {
     ) -> FinalizeOutcome {
         let mut outcome = FinalizeOutcome::NoSession;
         {
-            let mut data = entry.data.lock().unwrap();
+            let mut data = entry.lock_data();
             data.last_used = Instant::now();
 
             if let Some(username) = session.username.as_deref() {
@@ -1795,6 +1828,7 @@ impl ChatService {
                 } else {
                     data.history.push(pair);
                 }
+                bound_guest_history(&mut data.history);
                 outcome = FinalizeOutcome::GuestUpdated;
             }
         }
@@ -1979,7 +2013,7 @@ impl ChatService {
     ) -> Result<(), SessionOperationError> {
         let store = self.sessions();
         let entry = store.entry(session_id);
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         self.require_encryption_key(Some(username), Some(key))?;
         data.requires_cipher = true;
         let key_bytes = key.as_bytes();
@@ -2006,7 +2040,7 @@ impl ChatService {
     ) -> Result<(), SessionOperationError> {
         let store = self.sessions();
         let entry = store.entry(session_id);
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         self.require_encryption_key(Some(username), Some(key))?;
         data.requires_cipher = true;
         let key_bytes = key.as_bytes();
@@ -2035,7 +2069,7 @@ impl ChatService {
     ) -> Result<(), SessionOperationError> {
         let store = self.sessions();
         let entry = store.entry(session_id);
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         if username.is_some() {
             self.require_encryption_key(username, key)?;
         }
@@ -2068,7 +2102,7 @@ impl ChatService {
         let Some(entry) = store.entries.get(session_id) else {
             return Ok(Vec::new());
         };
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         if username.is_some() {
             self.require_encryption_key(username, key)?;
         }
@@ -2094,7 +2128,7 @@ impl ChatService {
         let Some(entry) = store.entries.get(session_id) else {
             return Ok(());
         };
-        let mut data = entry.data.lock().unwrap();
+        let mut data = entry.lock_data();
         if username.is_some() {
             self.require_encryption_key(username, key)?;
         }
@@ -2203,25 +2237,26 @@ impl From<EncryptionKeyValidationError> for MutationMirrorError {
 }
 
 impl ChatService {
-    fn resolve_mutation_snapshot(
+    fn resolve_mutation_summary(
         &self,
         history: &HistoryService,
         username: &str,
         set_id_raw: Option<&str>,
         set_name: Option<&str>,
         key: &EncryptionKey,
-    ) -> Result<SetSnapshot, MutationMirrorError> {
+    ) -> Result<SetSummary, MutationMirrorError> {
         if let Some(raw) = set_id_raw {
             let id = SetId::parse(raw).map_err(|_| MutationMirrorError::InvalidSetId)?;
             return history
-                .load(username, id, key)
+                .set_summary(username, id, key)
                 .map_err(MutationMirrorError::History);
         }
         let name = set_name.unwrap_or("default");
-        match history.find_by_display_name(username, name, key) {
-            Ok(Some(snap)) => Ok(snap),
+        match history.find_summary_by_display_name(username, name, key) {
+            Ok(Some(summary)) => Ok(summary),
             Ok(None) if name == "default" => history
-                .ensure_default_set(username, key)
+                .ensure_default_set_id(username, key)
+                .and_then(|id| history.set_summary(username, id, key))
                 .map_err(MutationMirrorError::History),
             Ok(None) => Err(MutationMirrorError::SetNotFound),
             Err(err) => Err(MutationMirrorError::History(err)),
@@ -2280,7 +2315,7 @@ impl ChatService {
         let (username, key) = self.authed_parts(session, key)?;
         let history = self.history().map_err(MutationMirrorError::History)?;
         let snap =
-            self.resolve_mutation_snapshot(history, username, set_id_raw, Some(set_name), key)?;
+            self.resolve_mutation_summary(history, username, set_id_raw, Some(set_name), key)?;
         let expected = expected_version.unwrap_or(snap.version);
         let version = history
             .update_memory(username, snap.set_id, expected, memory, key)
@@ -2320,7 +2355,7 @@ impl ChatService {
         let (username, key) = self.authed_parts(session, key)?;
         let history = self.history().map_err(MutationMirrorError::History)?;
         let snap =
-            self.resolve_mutation_snapshot(history, username, set_id_raw, Some(set_name), key)?;
+            self.resolve_mutation_summary(history, username, set_id_raw, Some(set_name), key)?;
         let expected = expected_version.unwrap_or(snap.version);
         let version = history
             .update_system_prompt(username, snap.set_id, expected, prompt, key)
@@ -2373,7 +2408,7 @@ impl ChatService {
             Some(v) => v,
             None => {
                 history
-                    .load(username, set_id, key)
+                    .set_summary(username, set_id, key)
                     .map_err(MutationMirrorError::History)?
                     .version
             }
@@ -3722,5 +3757,162 @@ mod tests {
         );
         fresh.unlock();
         store.entries.remove(session_id);
+    }
+}
+
+#[cfg(test)]
+mod audit_session_tests {
+    use std::{panic, sync::Arc};
+
+    use super::*;
+
+    fn guest_service() -> (tempfile::TempDir, ChatService, Arc<ChatSessionStore>) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("legacy");
+        std::fs::create_dir_all(&data_dir).expect("legacy dir");
+        let history = HistoryService::open_with_data_dir(
+            temp.path().join("history.redb"),
+            &data_dir,
+            "You are helpful.".to_string(),
+        )
+        .expect("open history");
+        let sessions = Arc::new(ChatSessionStore::new(3600, "You are helpful.".to_string()));
+        let service = ChatService::new(
+            Arc::clone(&sessions),
+            Arc::new(history),
+            temp.path().join("accounts"),
+            "secret".to_string(),
+        );
+        (temp, service, sessions)
+    }
+
+    fn guest(session_id: &str) -> SessionContext {
+        SessionContext {
+            session_id: session_id.to_string(),
+            username: None,
+        }
+    }
+
+    fn history_bytes(history: &[(String, String)]) -> usize {
+        history.iter().map(|(u, a)| u.len() + a.len()).sum()
+    }
+
+    #[test]
+    fn audit_session_guest_chat_history_bytes_bounded() {
+        let (_temp, service, sessions) = guest_service();
+        let session_id = "guest_audit_bytes";
+        sessions.entry(session_id);
+        let session = guest(session_id);
+        let filler = "a".repeat(1024 * 1024);
+        let turns = 40;
+        for i in 0..turns {
+            let outcome = service.chat_finalize_outcome_with_capture(
+                &session,
+                "default",
+                &format!("{i}:{filler}"),
+                "ok",
+                None,
+                None,
+            );
+            assert_eq!(outcome, FinalizeOutcome::GuestUpdated);
+        }
+        let history = sessions.history(session_id);
+        assert!(
+            history_bytes(&history) <= GUEST_HISTORY_MAX_BYTES,
+            "guest history holds {} bytes, budget {}",
+            history_bytes(&history),
+            GUEST_HISTORY_MAX_BYTES
+        );
+        let newest = history.last().expect("newest turn retained");
+        assert!(newest.0.starts_with(&format!("{}:", turns - 1)));
+    }
+
+    #[test]
+    fn audit_session_guest_chat_history_pairs_bounded() {
+        let (_temp, service, sessions) = guest_service();
+        let session_id = "guest_audit_pairs";
+        sessions.entry(session_id);
+        let session = guest(session_id);
+        let turns = GUEST_HISTORY_MAX_PAIRS + 50;
+        for i in 0..turns {
+            service.chat_finalize_outcome_with_capture(
+                &session,
+                "default",
+                &format!("u{i}"),
+                "a",
+                None,
+                None,
+            );
+        }
+        let history = sessions.history(session_id);
+        assert_eq!(history.len(), GUEST_HISTORY_MAX_PAIRS);
+        assert_eq!(history.first().unwrap().0, "u50");
+        assert_eq!(history.last().unwrap().0, format!("u{}", turns - 1));
+    }
+
+    #[test]
+    fn audit_session_guest_regenerate_history_bounded() {
+        let (_temp, service, sessions) = guest_service();
+        let session_id = "guest_audit_regen";
+        let full: Vec<(String, String)> = (0..GUEST_HISTORY_MAX_PAIRS)
+            .map(|i| (format!("u{i}"), "a".to_string()))
+            .collect();
+        sessions.update_history(session_id, &full);
+        let session = guest(session_id);
+        let filler = "b".repeat(1024 * 1024);
+        for i in 0..20 {
+            let outcome = service.regenerate_finalize_outcome_with_capture(
+                &session,
+                "default",
+                &format!("r{i}:{filler}"),
+                "ok",
+                None,
+                None,
+                None,
+            );
+            assert_eq!(outcome, FinalizeOutcome::GuestUpdated);
+        }
+        let history = sessions.history(session_id);
+        assert!(history.len() <= GUEST_HISTORY_MAX_PAIRS);
+        assert!(history_bytes(&history) <= GUEST_HISTORY_MAX_BYTES);
+        assert!(history.last().unwrap().0.starts_with("r19:"));
+    }
+
+    #[test]
+    fn audit_session_guest_oversized_turn_keeps_memory_bounded() {
+        let (_temp, service, sessions) = guest_service();
+        let session_id = "guest_audit_oversized";
+        sessions.entry(session_id);
+        let session = guest(session_id);
+        service.chat_finalize_outcome_with_capture(&session, "default", "small", "ok", None, None);
+        let huge = "c".repeat(GUEST_HISTORY_MAX_BYTES + 1);
+        let outcome =
+            service.chat_finalize_outcome_with_capture(&session, "default", &huge, "ok", None, None);
+        assert_eq!(outcome, FinalizeOutcome::GuestUpdated);
+        let history = sessions.history(session_id);
+        assert!(history_bytes(&history) <= GUEST_HISTORY_MAX_BYTES);
+    }
+
+    #[test]
+    fn audit_session_poisoned_entry_does_not_break_other_sessions() {
+        let store = ChatSessionStore::new(3600, "prompt".to_string());
+        let poisoned_id = "guest_audit_poisoned";
+        let entry = store.entry(poisoned_id);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _guard = entry.data.lock().unwrap();
+            panic!("poison the session mutex");
+        }));
+        assert!(result.is_err());
+        assert!(entry.data.is_poisoned());
+
+        let survived = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            store.purge_expired();
+            store.update_history("guest_audit_other", &[("u".into(), "a".into())]);
+            assert_eq!(store.history("guest_audit_other").len(), 1);
+            store.history(poisoned_id);
+            store.update_memory(poisoned_id, "m");
+            store.purge_expired()
+        }));
+        assert!(survived.is_ok(), "poisoned entry must not break later operations");
     }
 }
