@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, info, warn};
 
-#[path = "agent_egress.rs"]
-pub mod agent_egress;
+pub use crate::agent_egress;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExternalConnectionsConfig {
@@ -198,7 +197,11 @@ impl ProviderConfig {
             .tier
             .map(|tier| tier.trim().to_ascii_lowercase());
 
-        if self.base_url.contains("openrouter.ai") {
+        let host = url::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+
+        if host.as_deref() == Some("openrouter.ai") {
             if let Ok(openrouter_key) = env::var("OPENROUTER_API_KEY") {
                 if !openrouter_key.trim().is_empty() {
                     self.api_key = Some(openrouter_key);
@@ -206,7 +209,7 @@ impl ProviderConfig {
             }
         }
 
-        if self.provider_type == "xai" || self.base_url.contains("api.x.ai") {
+        if self.provider_type == "xai" || host.as_deref() == Some("api.x.ai") {
             if let Ok(xai_key) = env::var("XAI_API_KEY") {
                 if !xai_key.trim().is_empty() {
                     self.api_key = Some(xai_key);
@@ -365,7 +368,6 @@ pub struct AppConfig {
     pub external_connections: ExternalConnectionsConfig,
     pub secret_key: String,
     pub host_data_dir: PathBuf,
-    pub log_level: String,
     pub tts: TtsConfig,
     pub stt: SttConfig,
     /// Wire codec for /tts_stream responses: "opus" (Ogg-Opus, default) or
@@ -494,6 +496,15 @@ struct RawConfig {
     rate_limit_global_per_minute: Option<u32>,
 }
 
+/// Strict on/off/true/false flag (trimmed, case-insensitive).
+fn parse_on_off(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" => Some(true),
+        "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 fn deserialize_bool_flexible<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -518,14 +529,9 @@ where
         where
             E: serde::de::Error,
         {
-            match value.to_lowercase().as_str() {
-                "on" | "true" => Ok(Some(true)),
-                "off" | "false" => Ok(Some(false)),
-                _ => Err(serde::de::Error::custom(format!(
-                    "invalid boolean string: {}",
-                    value
-                ))),
-            }
+            parse_on_off(value)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom(format!("invalid boolean string: {}", value)))
         }
 
         fn visit_none<E>(self) -> Result<Self::Value, E>
@@ -546,8 +552,8 @@ where
     deserializer.deserialize_any(BoolVisitor)
 }
 
-/// Reserved placeholder secret key; never accepted as the configured `SECRET_KEY`.
-const FORBIDDEN_SECRET_KEYS: &[&str] = &["default_secret_key"];
+/// Reserved placeholder secret keys; never accepted as the configured `SECRET_KEY`.
+const FORBIDDEN_SECRET_KEYS: &[&str] = &["default_secret_key", "your-secret-key-here"];
 
 /// Require a non-default `SECRET_KEY` from the environment. Fail closed at boot.
 fn require_secret_key() -> String {
@@ -580,7 +586,6 @@ fn load_app_config() -> AppConfig {
     let secret_key = require_secret_key();
     let host_data_dir =
         PathBuf::from(env::var("HOST_DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
-    let log_level = env::var("LOG_LEVEL").unwrap_or_else(|_| "INFO".to_string());
     let raw_config = load_yaml_config().unwrap_or_default();
 
     let mut providers = raw_config
@@ -625,8 +630,9 @@ fn load_app_config() -> AppConfig {
 
     let session_timeout = raw_config.session_timeout.unwrap_or(3600);
     let csrf = if let Ok(env_csrf) = env::var("CSRF") {
-        let lowered = env_csrf.to_lowercase();
-        lowered == "on" || lowered == "true"
+        parse_on_off(&env_csrf).unwrap_or_else(|| {
+            panic!("invalid CSRF value '{env_csrf}'; expected one of: on, off, true, false")
+        })
     } else {
         raw_config.csrf.unwrap_or(true)
     };
@@ -686,7 +692,6 @@ fn load_app_config() -> AppConfig {
         external_connections: raw_config.external_connections.validate().unwrap_or_else(|e| panic!("{e}")),
         secret_key,
         host_data_dir,
-        log_level,
         tts: raw_config.tts.clone(),
         stt: raw_config.stt.clone(),
         tts_codec,
@@ -848,6 +853,9 @@ fn validate_raw_config(config: &RawConfig) {
         }
         if provider.model_name.trim().is_empty() {
             panic!("llms[{idx}].model_name must not be empty");
+        }
+        if provider_type == "openai" && provider.base_url.trim().is_empty() {
+            warn!(provider = %provider.provider_name, "openai provider has no base_url; requests to it will fail");
         }
         if let Some(tier) = provider.tier.as_deref() {
             let normalized = tier.trim().to_lowercase();
@@ -2021,5 +2029,112 @@ mod tests {
         assert_eq!(config.session_timeout, 120);
         assert_eq!(config.default_provider().request_timeout, Some(30.5));
         reset();
+    }
+
+    #[test]
+    fn audit_config_csrf_env_accepts_strict_spellings() {
+        let _lock = test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _cwd_guard = CwdGuard::change_to(dir.path());
+        let _secret_guard = EnvVarGuard::set("SECRET_KEY", "unit_test_secret");
+        for (value, expected) in [
+            ("on", true),
+            ("ON", true),
+            ("true", true),
+            (" True ", true),
+            ("off", false),
+            ("OFF", false),
+            ("false", false),
+            ("false ", false),
+        ] {
+            let _csrf_guard = EnvVarGuard::set("CSRF", value);
+            reset();
+            assert_eq!(app_config().csrf, expected, "CSRF={value:?}");
+        }
+        reset();
+    }
+
+    #[test]
+    fn audit_config_csrf_env_rejects_unknown_spelling() {
+        let _lock = test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _cwd_guard = CwdGuard::change_to(dir.path());
+        let _secret_guard = EnvVarGuard::set("SECRET_KEY", "unit_test_secret");
+        for value in ["1", "yes", "enabled", "0", ""] {
+            let _csrf_guard = EnvVarGuard::set("CSRF", value);
+            reset();
+            let payload = std::panic::catch_unwind(|| {
+                let _ = app_config();
+            })
+            .expect_err(&format!("CSRF={value:?} must be rejected"));
+            let msg = panic_message(payload.as_ref());
+            assert!(msg.contains("invalid CSRF value"), "{msg}");
+        }
+        reset();
+    }
+
+    fn finalized_key(provider_type: &str, base_url: &str) -> Option<String> {
+        let mut provider = fallback_provider();
+        provider.provider_type = provider_type.to_string();
+        provider.base_url = base_url.to_string();
+        provider.finalize().api_key
+    }
+
+    #[test]
+    fn audit_config_provider_key_injection_requires_exact_host() {
+        let _lock = test_lock();
+        let _openrouter_guard = EnvVarGuard::set("OPENROUTER_API_KEY", "or-key");
+        let _xai_guard = EnvVarGuard::set("XAI_API_KEY", "xai-key");
+
+        for base_url in [
+            "https://openrouter.ai.example.net/v1",
+            "https://evil.example/openrouter.ai/v1",
+            "https://evil.example/v1?h=openrouter.ai",
+            "https://api.x.ai.example.net/v1",
+            "https://evil.example/api.x.ai/v1",
+            "https://notopenrouter.ai/v1",
+            "not a url openrouter.ai api.x.ai",
+        ] {
+            assert_eq!(finalized_key("openai", base_url), None, "{base_url}");
+        }
+
+        assert_eq!(
+            finalized_key("openai", "https://openrouter.ai/api/v1").as_deref(),
+            Some("or-key")
+        );
+        assert_eq!(
+            finalized_key("openai", "https://api.x.ai/v1").as_deref(),
+            Some("xai-key")
+        );
+        assert_eq!(
+            finalized_key("xai", "https://proxy.example/v1").as_deref(),
+            Some("xai-key")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "SECRET_KEY must not be the insecure default value")]
+    fn audit_config_refuses_env_example_placeholder_secret_key() {
+        let _lock = test_lock();
+        let _secret_guard = EnvVarGuard::set("SECRET_KEY", "your-secret-key-here");
+        let _ = require_secret_key();
+    }
+
+    #[test]
+    fn audit_config_example_openai_providers_have_base_url() {
+        let value: Value =
+            serde_yaml::from_str(&config_yml_example_contents()).expect("parse example YAML");
+        let user_vars = extract_user_vars(&value);
+        let config: RawConfig =
+            serde_yaml::from_value(replace_vars(value, &user_vars)).expect("deserialize example");
+        for provider in &config.llms {
+            if provider.provider_type.trim().eq_ignore_ascii_case("openai") {
+                assert!(
+                    !provider.base_url.trim().is_empty(),
+                    "{} has no base_url",
+                    provider.provider_name
+                );
+            }
+        }
     }
 }

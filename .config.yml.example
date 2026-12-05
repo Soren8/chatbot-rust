@@ -85,6 +85,7 @@ llms:
 
   - provider_name: "GPT-4 (Premium)"
     type: "openai"
+    base_url: "https://api.openai.com/v1"
     api_key: "${OPENAI_API_KEY}"
     model_name: "gpt-4-turbo"
     tier: "premium"
