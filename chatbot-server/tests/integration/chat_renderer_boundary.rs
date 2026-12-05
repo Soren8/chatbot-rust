@@ -13,6 +13,7 @@ fn chat_renderer_projects_untrusted_text_as_text() {
         .arg(root.join("chatbot-server/tests/fixtures/chat_renderer_test.js"))
         .arg(root.join("static/chat-renderer.js"))
         .arg(root.join("static/stream-decoder.js"))
+        .arg(root.join("static/deps/marked/marked.min.js"))
         .output()
         .expect("test image must provide the JS behavior-test runtime");
     assert!(

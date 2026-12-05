@@ -398,6 +398,26 @@
         return '<div class="code-block-container"><div class="code-block-header"><span>' + escapeHTML(language) + '</span><button class="copy-code-button" type="button" title="Copy to clipboard"><i class="bi bi-clipboard"></i></button></div><pre><code class="hljs language-' + escapeHTML(language) + '">' + highlighted + '</code></pre></div>';
       };
 
+      // Input is escaped before parsing, so decode once before escaping.
+      renderer.codespan = function (token) {
+        return '<code>' + escapeHTML(decodeHTMLEntities(token && token.text)) + '</code>';
+      };
+
+      // Model output must not trigger requests: a same-origin <img> would GET
+      // routes such as /logout on render. Show the alt text instead.
+      renderer.image = function (token) {
+        return escapeHTML(decodeHTMLEntities(token && token.text));
+      };
+
+      var defaultLink = markedLib.Renderer.prototype.link;
+      renderer.link = function (token) {
+        var href = decodeHTMLEntities(token && token.href).trim();
+        if (/^(https?|mailto):/i.test(href)) {
+          return defaultLink.call(this, token);
+        }
+        return this.parser.parseInline(token.tokens);
+      };
+
       markedLib.use({
         renderer: renderer,
         gfm: true,

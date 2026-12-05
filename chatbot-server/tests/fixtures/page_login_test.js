@@ -246,6 +246,33 @@ test('a typed password with a cached account posts the password login', async ()
   assertNoKeyLeak(page);
 });
 
+test('server-side derivation still records the account for the login picker', async () => {
+  // Plain-HTTP LAN origin: no Web Crypto, the server derives the key.
+  const insecure = await load({
+    username: 'carol', remember: true,
+    route: url => url.startsWith('/auth/salt/') ? response(200, { json: async () => ({ salt: SALT }) }) : response(200),
+  });
+  insecure.ctx.isSecureContext = false;
+  insecure.els.password.value = 'pw';
+  await submit(insecure);
+  assert.deepEqual(insecure.fetches.map(c => c.url), ['/auth/salt/carol', '/login']);
+  assert.equal(body(insecure.fetches[1]).get('storage_key'), null, 'no client-derived key is sent');
+  assert.equal(insecure.ctx.location.href, '/');
+  assert.deepEqual(insecure.ctx.EncKey.stored.map(s => [s.username, s.remembered]), [['carol', true]],
+    'a remembered server-derived login is listed in the picker');
+
+  // Salt fetch failure falls back to server derivation the same way.
+  const noSalt = await load({
+    username: 'dave',
+    route: url => url.startsWith('/auth/salt/') ? response(500) : response(200),
+  });
+  noSalt.els.password.value = 'pw';
+  await submit(noSalt);
+  assert.deepEqual(noSalt.fetches.map(c => c.url), ['/auth/salt/dave', '/login']);
+  assert.deepEqual(noSalt.ctx.EncKey.stored.map(s => [s.username, s.remembered]), [['dave', false]],
+    'the fallback login records the account like a derived login');
+});
+
 test('rejected credentials stay on the page with the server error', async () => {
   const page = await load({
     username: 'bob',

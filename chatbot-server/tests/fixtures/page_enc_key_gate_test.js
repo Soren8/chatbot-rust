@@ -48,6 +48,19 @@ test('automatic attempts stop after two consecutive failures in a session', asyn
   assert.equal(s.ui.at(-1), 'error:Could not load your chats. Sign out and log in with your password.');
 });
 
+test('page loads that end before the load settles do not spend the budget', async () => {
+  // Reloads while /get_sets is still pending (a deploy, a slow server) are
+  // not failures: the next automatic load must still try.
+  let pending = true;
+  const s = session(() => (pending ? new Promise(() => {}) : Promise.resolve()));
+  for (let i = 0; i < 3; i++) s.pageLoad().begin().catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  pending = false;
+  await s.pageLoad().begin();
+  assert.equal(s.loads(), 4, 'every page load attempted the load');
+  assert.equal(s.ui.at(-1), 'hidden');
+});
+
 test('a success clears the failure count', async () => {
   let fail = true;
   const s = session(() => (fail ? unauthorized() : Promise.resolve()));
