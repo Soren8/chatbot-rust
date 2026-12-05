@@ -5,6 +5,9 @@ pub use chatbot_test_support::*;
 mod mock_upstream;
 pub use mock_upstream::*;
 
+mod owned_router;
+pub use owned_router::*;
+
 use std::path::PathBuf;
 
 use axum::{

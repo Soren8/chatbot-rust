@@ -2,7 +2,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
-use chatbot_server::{build_router, resolve_static_root};
+use chatbot_server::resolve_static_root;
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -12,8 +12,8 @@ use crate::common;
 async fn api_errors_return_json_body() {
     common::init_tracing();
 
-    let static_root = resolve_static_root();
-    let app = build_router(static_root);
+    let router = common::owned_router(resolve_static_root());
+    let app = router.app.clone();
 
     let response = app
         .oneshot(
@@ -54,8 +54,8 @@ async fn api_errors_return_json_body() {
 async fn regenerate_out_of_range_is_saved_as_chat_turn() {
     common::init_tracing();
 
-    let static_root = resolve_static_root();
-    let app = build_router(static_root);
+    let router = common::owned_router(resolve_static_root());
+    let app = router.app.clone();
 
     let home = app
         .clone()
