@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -51,6 +51,9 @@ pub(crate) const SESSION_GUEST_PREFIX: &str = "guest_";
 const CSRF_TOKEN_BYTES: usize = 32;
 const COOKIE_TOKEN_BYTES: usize = 32;
 const GUEST_TOKEN_BYTES: usize = 16;
+/// Upper bound on unauthenticated HTTP session records; the oldest guest
+/// records are evicted first. Authenticated sessions are never evicted.
+const MAX_GUEST_RECORDS: usize = 50_000;
 
 #[derive(Clone)]
 struct HttpSessionRecord {
@@ -60,11 +63,88 @@ struct HttpSessionRecord {
     last_used: Instant,
 }
 
+/// Cookie-indexed records plus the guest insertion order used to cap
+/// unauthenticated records. A record's guest/user status never changes after
+/// insertion (login and logout mint new cookies), so `guest_count` stays exact.
+struct SessionTable {
+    records: HashMap<String, HttpSessionRecord>,
+    /// Guest cookies, oldest first; may still name records already removed.
+    guest_order: VecDeque<String>,
+    guest_count: usize,
+    max_guests: usize,
+}
+
+impl SessionTable {
+    fn new(max_guests: usize) -> Self {
+        SessionTable {
+            records: HashMap::new(),
+            guest_order: VecDeque::new(),
+            guest_count: 0,
+            max_guests,
+        }
+    }
+
+    fn get(&self, cookie_value: &str) -> Option<&HttpSessionRecord> {
+        self.records.get(cookie_value)
+    }
+
+    fn get_mut(&mut self, cookie_value: &str) -> Option<&mut HttpSessionRecord> {
+        self.records.get_mut(cookie_value)
+    }
+
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    fn remove(&mut self, cookie_value: &str) {
+        if let Some(record) = self.records.remove(cookie_value) {
+            if record.username.is_none() {
+                self.guest_count -= 1;
+            }
+        }
+    }
+
+    /// Insert, then evict the oldest guest records beyond the cap. Each
+    /// guest cookie enters `guest_order` once, so eviction is amortized O(1).
+    fn insert(&mut self, cookie_value: String, record: HttpSessionRecord) {
+        self.remove(&cookie_value);
+        if record.username.is_none() {
+            self.guest_order.push_back(cookie_value.clone());
+            self.guest_count += 1;
+        }
+        self.records.insert(cookie_value, record);
+
+        while self.guest_count > self.max_guests {
+            let Some(oldest) = self.guest_order.pop_front() else {
+                break;
+            };
+            if self.records.get(&oldest).is_some_and(|r| r.username.is_none()) {
+                self.remove(&oldest);
+            }
+        }
+        if self.guest_order.len() > 2 * self.max_guests {
+            self.compact_guest_order();
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&HttpSessionRecord) -> bool) {
+        self.records.retain(|_, record| keep(record));
+        self.guest_count = self.records.values().filter(|r| r.username.is_none()).count();
+        self.compact_guest_order();
+    }
+
+    fn compact_guest_order(&mut self) {
+        let records = &self.records;
+        self.guest_order
+            .retain(|cookie| records.get(cookie).is_some_and(|r| r.username.is_none()));
+    }
+}
+
 /// Owned HTTP identity state: cookie-indexed session records plus the
 /// resolved HTTP timeout. Two instances share nothing; production keeps one
 /// process-global instance behind the free functions below.
 pub struct HttpSessionStore {
-    sessions: Mutex<HashMap<String, HttpSessionRecord>>,
+    sessions: Mutex<SessionTable>,
     timeout: Duration,
 }
 
@@ -79,7 +159,7 @@ impl HttpSessionStore {
     #[doc(hidden)]
     pub fn with_timeout(timeout: Duration) -> Self {
         HttpSessionStore {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(SessionTable::new(MAX_GUEST_RECORDS)),
             timeout,
         }
     }
@@ -103,7 +183,7 @@ impl HttpSessionStore {
     /// absent; the background purge removes them.
     fn live_record<'a>(
         &self,
-        sessions: &'a mut HashMap<String, HttpSessionRecord>,
+        sessions: &'a mut SessionTable,
         cookie_value: &str,
         now: Instant,
     ) -> Option<&'a mut HttpSessionRecord> {
@@ -115,8 +195,8 @@ impl HttpSessionStore {
         Some(record)
     }
 
-    fn clean_expired(&self, sessions: &mut HashMap<String, HttpSessionRecord>, now: Instant) {
-        sessions.retain(|_, record| self.is_live(record, now));
+    fn clean_expired(&self, sessions: &mut SessionTable, now: Instant) {
+        sessions.retain(|record| self.is_live(record, now));
     }
 
     /// Owned purge hook. Public so composed servers can purge the same
@@ -153,7 +233,7 @@ impl HttpSessionStore {
 
     fn ensure_record(
         &self,
-        sessions: &mut HashMap<String, HttpSessionRecord>,
+        sessions: &mut SessionTable,
         cookie_header: Option<&str>,
         now: Instant,
     ) -> (String, bool) {
@@ -270,10 +350,10 @@ impl HttpSessionStore {
         })
     }
 
-    /// Stable rate-limit identity without creating a session.
-    /// Prefers `user:{username}`, then `guest:{session_id}` for known cookies,
-    /// then `guest:{cookie}` for presented-but-unknown cookies. Callers should
-    /// fall back to an IP key when this returns `None`.
+    /// Stable rate-limit identity without creating a session:
+    /// `user:{username}` or `guest:{session_id}` for live cookies, `None` for
+    /// missing, unknown or expired ones (a client could mint those freely).
+    /// Callers should fall back to an IP key when this returns `None`.
     pub fn rate_limit_identity(&self, cookie_header: Option<&str>) -> Option<String> {
         let cookie_value = extract_session_cookie(cookie_header)?;
         let sessions = self.sessions.lock().unwrap();
@@ -287,7 +367,7 @@ impl HttpSessionStore {
             }
             return Some(format!("guest:{}", session_identifier(record)));
         }
-        Some(format!("guest:{cookie_value}"))
+        None
     }
 
     pub fn finalize_login(
@@ -413,10 +493,10 @@ pub fn session_context(cookie_header: Option<&str>) -> Result<SessionContext, Se
     HttpSessionStore::global().session_context(cookie_header)
 }
 
-/// Stable rate-limit identity without creating a session.
-/// Prefers `user:{username}`, then `guest:{session_id}` for known cookies,
-/// then `guest:{cookie}` for presented-but-unknown cookies. Callers should
-/// fall back to an IP key when this returns `None`.
+/// Stable rate-limit identity without creating a session:
+/// `user:{username}` or `guest:{session_id}` for live cookies, `None` for
+/// missing, unknown or expired ones. Callers should fall back to an IP key
+/// when this returns `None`.
 ///
 /// Production entry point: delegates to the single process-global store.
 /// Missing/malformed headers return before the global store initializes,
@@ -475,8 +555,8 @@ mod tests {
 
         assert!(!store.validate_csrf_token(header, Some(&csrf), true).unwrap());
         assert!(store.session_context(header).unwrap().username.is_none());
-        assert_eq!(store.rate_limit_identity(header).as_deref(), Some("guest:expired"));
-        assert!(store.sessions.lock().unwrap().contains_key("other-expired"));
+        assert_eq!(store.rate_limit_identity(header), None);
+        assert!(store.sessions.lock().unwrap().get("other-expired").is_some());
 
         assert_eq!(store.purge_expired(), 2);
         assert_eq!(store.record_count(), 0);
@@ -512,5 +592,46 @@ mod tests {
         assert!(first.username.is_none() && first.session_id.starts_with(SESSION_GUEST_PREFIX));
         assert!(unknown.username.is_none() && unknown.session_id.starts_with(SESSION_GUEST_PREFIX));
         assert_eq!(store.record_count(), 0);
+    }
+
+    #[test]
+    fn rate_limit_identity_ignores_unknown_cookies() {
+        let store = HttpSessionStore::new(60);
+        assert_eq!(store.rate_limit_identity(Some("session=random-1")), None);
+        assert_eq!(store.rate_limit_identity(Some("session=random-2")), None);
+
+        let guest = store.prepare_home_context(None, true).unwrap();
+        let guest_cookie = guest.set_cookie.split(';').next().unwrap().to_string();
+        assert_eq!(
+            store.rate_limit_identity(Some(&guest_cookie)),
+            Some(format!("guest:{}", guest.session_id))
+        );
+    }
+
+    #[test]
+    fn guest_records_are_capped_oldest_first_and_users_are_kept() {
+        let store = HttpSessionStore::new(3600);
+        let user = store.finalize_login(None, "alice", true).unwrap();
+        let user_cookie = user.set_cookie.split(';').next().unwrap().to_string();
+        let oldest = store.prepare_home_context(None, true).unwrap();
+        let oldest_cookie = oldest.set_cookie.split(';').next().unwrap().to_string();
+
+        let mut newest = None;
+        for _ in 0..MAX_GUEST_RECORDS {
+            newest = Some(store.prepare_home_context(None, true).unwrap());
+        }
+        let newest = newest.unwrap();
+        let newest_cookie = newest.set_cookie.split(';').next().unwrap().to_string();
+
+        assert_eq!(store.record_count(), MAX_GUEST_RECORDS + 1);
+        assert_eq!(
+            store.rate_limit_identity(Some(&user_cookie)).as_deref(),
+            Some("user:alice")
+        );
+        assert_eq!(store.rate_limit_identity(Some(&oldest_cookie)), None);
+        assert_eq!(
+            store.rate_limit_identity(Some(&newest_cookie)),
+            Some(format!("guest:{}", newest.session_id))
+        );
     }
 }
