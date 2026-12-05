@@ -41,7 +41,8 @@
   // isLive(sessionId), onComplete(button), source (explicit per-message
   // playback source: getText()/isGenerating()/subscribe()),
   // split(text), terminator(text), preload(sessionId, text),
-  // playOne(sessionId, text), reportVoice(kind, msg), appendMessage(text, cls),
+  // playOne(sessionId, text) -> true | false (transient failure) |
+  // TTS_PLAY_PERMANENT_FAILURE, reportVoice(kind, msg), appendMessage(text, cls),
   // logError(msg...), setTimeout(fn, ms), clearTimeout(id),
   // isVoiceModeActive(), observeChanges(onChange) -> disconnect|null,
   // registerClipCanceller(entry), unregisterClipCanceller(entry).
@@ -71,6 +72,13 @@
   const MAX_TTS_BATCH_CHARS = 600;
   const MAX_TTS_CLIP_ATTEMPTS = 2;
   const TTS_CLIP_RETRY_BACKOFF_MS = 400;
+  // playOne outcome for a failure that replaying the sentence cannot fix
+  // (HTTP 4xx other than 408/429, autoplay block, undecodable clip).
+  const TTS_PLAY_PERMANENT_FAILURE = 'permanent-failure';
+
+  function isPermanentHttpStatus(status) {
+    return status >= 400 && status < 500 && status !== 408 && status !== 429;
+  }
 
   // Leading sentences joined with single spaces up to maxChars; always at
   // least one sentence, never split.
@@ -118,7 +126,8 @@
     return { next: next };
   }
 
-  function desktopSentenceRetryDelay(retries, isVoiceModeActive, isLive) {
+  function desktopSentenceRetryDelay(retries, isVoiceModeActive, isLive, outcome) {
+    if (outcome === TTS_PLAY_PERMANENT_FAILURE) return null;
     if (!(retries < MAX_TTS_SENTENCE_RETRIES || (isVoiceModeActive() && isLive()))) return null;
     retries += 1;
     return isVoiceModeActive()
@@ -300,6 +309,7 @@
               if (typeof notifyEnded === 'function') notifyEnded();
             }
             if (opts.silent || opts.forceFalse) resolve(false);
+            else if (opts.permanent && isLive(sessionId)) resolve(TTS_PLAY_PERMANENT_FAILURE);
             else resolve(!!ok && isLive(sessionId));
           };
 
@@ -322,11 +332,11 @@
               attemptFailed = true;
               if (err && err.name === 'NotAllowedError') {
                 logError('TTS audio.play() failed:', err);
-                finish(false);
+                finish(false, { permanent: true });
                 return;
               }
               if (clipAttempt >= MAX_TTS_CLIP_ATTEMPTS || !isLive(sessionId)) {
-                finish(false);
+                finish(false, { permanent: !!(err && err.undecodable) });
                 return;
               }
               retryTimer = setTimeoutFn(function () {
@@ -350,12 +360,15 @@
             adoptBlobUrl(clip.blobUrl);
             onEndedHandler = function () { finish(true); };
             onErrorHandler = function () {
+              var undecodable = false;
               try {
                 var mediaErr = audio.error;
                 logError('TTS clip media error:',
                   mediaErr && mediaErr.code, mediaErr && mediaErr.message);
+                // MEDIA_ERR_DECODE (3) / MEDIA_ERR_SRC_NOT_SUPPORTED (4).
+                undecodable = !!mediaErr && (mediaErr.code === 3 || mediaErr.code === 4);
               } catch (e) { /* ignore */ }
-              failAttempt(null);
+              failAttempt(undecodable ? { undecodable: true } : null);
             };
             audio.onended = onEndedHandler;
             audio.onerror = onErrorHandler;
@@ -382,7 +395,7 @@
           return false;
         }
         logError('TTS error:', err && err.name);
-        return false;
+        return (err && isPermanentHttpStatus(err.status)) ? TTS_PLAY_PERMANENT_FAILURE : false;
       });
     }
 
@@ -448,8 +461,8 @@
       issueBatch();
       playOne(sessionId, next).then(function (ok) {
         if (cancelled || !isLive(sessionId)) return;
-        if (!ok) {
-          var delay = desktopSentenceRetryDelay(sentenceRetries, isVoiceModeActive, function () { return isLive(sessionId); });
+        if (ok !== true) {
+          var delay = desktopSentenceRetryDelay(sentenceRetries, isVoiceModeActive, function () { return isLive(sessionId); }, ok);
           if (delay !== null) {
             sentenceRetries += 1;
             batches.unshift(next);
@@ -635,8 +648,8 @@
           teardownObserver();
           return;
         }
-        if (!ok) {
-          var delay = desktopSentenceRetryDelay(sentenceRetries, isVoiceModeActive, function () { return isLive(sessionId); });
+        if (ok !== true) {
+          var delay = desktopSentenceRetryDelay(sentenceRetries, isVoiceModeActive, function () { return isLive(sessionId); }, ok);
           if (delay !== null) {
             sentenceRetries += 1;
             batches.unshift(next);
@@ -977,8 +990,7 @@
         if (!live()) return Promise.resolve(null);
         return postOneToken(text, sentenceOperation).catch(function (err) {
           if (!live() || (err && err.message === 'Session expired')) throw err;
-          var match = /request failed \((\d+)\)/.exec((err && err.message) || '');
-          var status = match ? Number(match[1]) : 0;
+          var status = (err && err.status) || 0;
           if (n >= MAX_TTS_SENTENCE_RETRIES || (status && !isRetryableVoiceStatus(status))) throw err;
           return sleepMs(400 * (n + 1)).then(function () { return attempt(n + 1); });
         });
@@ -997,9 +1009,8 @@
       if (job.failed || !live()) return;
       var detail = reason;
       if (reason === 'request' || reason === 'restart') {
-        var statusMatch = /request failed \((\d+)\)/.exec((err && err.message) || '');
-        detail += statusMatch
-          ? ' status=' + statusMatch[1]
+        detail += (err && err.status)
+          ? ' status=' + Number(err.status)
           : ' name=' + String((err && err.name) || 'none').replace(/[^A-Za-z0-9_]/g, '');
       }
       detail += ' textLen=' + ((job.text && job.text.length) || 0) + ' outstanding=' + inFlightSentences;
@@ -1246,6 +1257,7 @@
     takeTtsBatch: takeTtsBatch,
     MAX_TTS_CLIP_ATTEMPTS: MAX_TTS_CLIP_ATTEMPTS,
     TTS_CLIP_RETRY_BACKOFF_MS: TTS_CLIP_RETRY_BACKOFF_MS,
+    TTS_PLAY_PERMANENT_FAILURE: TTS_PLAY_PERMANENT_FAILURE,
     createDesktopClipPipeline: createDesktopClipPipeline,
     createDesktopPlaybackController: createDesktopPlaybackController,
     playFixedSentenceList: playFixedSentenceList,

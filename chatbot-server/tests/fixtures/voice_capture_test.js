@@ -99,7 +99,7 @@ function readyVad(tts, hooks) {
 // segmenter events are dispatched too, as MicVAD.handleFrameProcessorEvent does.
 async function desktopVad(tts, hooks) {
   hooks = hooks || {};
-  const lifecycle = makeLifecycle(tts);
+  const lifecycle = makeLifecycle(tts, hooks.now);
   const host = makeHost(lifecycle, hooks);
   let probability = 0;
   let options;
@@ -433,6 +433,26 @@ const groups = {
       assert.equal(barges, 0);
       await talk.feed(0.6, 1);
       assert.equal(barges, 1, 'third likely-speech frame interrupts');
+    }],
+
+    ['desktop post-playback cooldown ignores speech while no TTS session is active, like native', async () => {
+      let now = 50000;
+      const ended = [];
+      const d = await desktopVad(false, { now: () => now, onSpeechEnd: (audio) => ended.push(audio) });
+      d.lifecycle.armListenCooldown();
+      await d.feed(0.9, 20);
+      await d.feed(0, 50);
+      assert.equal(ended.length, 0, 'echo tail during cooldown never starts capture');
+      now += 1000;
+      await d.feed(0.9, 20);
+      await d.feed(0, 50);
+      assert.equal(ended.length, 1, 'speech after the cooldown is captured');
+
+      let barges = 0;
+      const talk = await desktopVad(true, { now: () => now, onBargeIn: () => { barges++; } });
+      talk.lifecycle.armListenCooldown();
+      await talk.feed(0.6, 3);
+      assert.equal(barges, 1, 'the cooldown never delays barge-in while TTS is active');
     }],
 
     ['desktop VAD construction failure rejects with the original error', async () => {
