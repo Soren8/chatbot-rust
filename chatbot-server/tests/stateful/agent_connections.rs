@@ -459,7 +459,7 @@ async fn offline_check_is_bounded_and_home_still_works() {
     assert_error(&result, StatusCode::BAD_GATEWAY, "agent_unavailable");
     let (status, list) = setup.call(Some(&alice), Method::GET, "/agent_connections", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(list[0]["last_check"], Value::Null);
+    assert_eq!(list[0]["last_check"]["status"], "unreachable");
     assert_eq!(setup.call(Some(&alice), Method::GET, "/", Value::Null).await.0, StatusCode::OK);
 }
 
