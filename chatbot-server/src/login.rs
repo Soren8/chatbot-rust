@@ -29,6 +29,9 @@ pub async fn handle_get_salt(
     Path(username): Path<String>,
     Extension(services): Extension<AppServices>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
+    if normalise_username(&username).is_err() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid username"));
+    }
     let store = services.accounts().users().map_err(|err| {
         map_user_store_err(err, "login::get_salt", "Unable to log in")
     })?;
@@ -134,8 +137,11 @@ pub async fn handle_login_post(
                 _ => Zeroizing::new(store.derive_encryption_key(&username, password)?),
             };
 
-            store.ensure_key_verifier(&username, encryption_key.as_slice())?;
-            Ok(Some(encryption_key))
+            match store.ensure_key_verifier(&username, encryption_key.as_slice()) {
+                Ok(()) => Ok(Some(encryption_key)),
+                Err(UserStoreError::Crypto(msg)) if msg == "Encryption key mismatch" => Ok(None),
+                Err(err) => Err(err),
+            }
         },
     )
     .await
@@ -276,35 +282,67 @@ fn attach_enc_key_cookies(
     persist_account: bool,
     config: &ConfigSource,
 ) -> axum::http::response::Builder {
-    if let Ok(value) = HeaderValue::from_str(
-        &crate::chat_utils::build_enc_key_set_cookie_with_csrf(
+    for cookie in enc_key_set_cookies(username, key_str, max_age, persist_account, config) {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            builder = builder.header(header::SET_COOKIE, value);
+        }
+    }
+    builder
+}
+
+fn enc_key_set_cookies(
+    username: &str,
+    key_str: &str,
+    max_age: u64,
+    persist_account: bool,
+    config: &ConfigSource,
+) -> Vec<String> {
+    let last = crate::chat_utils::build_enc_key_set_cookie_with_csrf(
+        key_str,
+        max_age,
+        config.csrf(),
+    );
+    let account = if persist_account {
+        crate::chat_utils::build_enc_key_account_set_cookie_with_csrf(
+            username,
             key_str,
             max_age,
             config.csrf(),
-        ),
-    ) {
-        builder = builder.header(header::SET_COOKIE, value);
+        )
+    } else {
+        crate::chat_utils::build_enc_key_account_clear_cookie_with_csrf(username, config.csrf())
+    };
+    vec![last, account]
+}
+
+/// Enc-key cookies for a remember-token restore: the presented key (test
+/// `X-Enc-Key`, `enc_key-{username}`, then `enc_key`) is re-emitted with the
+/// remember lifetime only when it verifies against the user's verifier.
+pub(crate) fn remembered_enc_key_set_cookies(
+    headers: &axum::http::HeaderMap,
+    username: &str,
+    cookie_header: Option<&str>,
+    accounts: &AccountService,
+    config: &ConfigSource,
+) -> Vec<String> {
+    let Some(enc_key) = presented_enc_key_string(headers, username, cookie_header) else {
+        return Vec::new();
+    };
+    let verified = accounts
+        .users()
+        .ok()
+        .and_then(|store| store.verify_encryption_key(username, enc_key.as_bytes()).ok())
+        .unwrap_or(false);
+    if !verified {
+        return Vec::new();
     }
-    if persist_account {
-        if let Ok(value) = HeaderValue::from_str(
-            &crate::chat_utils::build_enc_key_account_set_cookie_with_csrf(
-                username,
-                key_str,
-                max_age,
-                config.csrf(),
-            ),
-        ) {
-            builder = builder.header(header::SET_COOKIE, value);
-        }
-    } else if let Ok(value) = HeaderValue::from_str(
-        &crate::chat_utils::build_enc_key_account_clear_cookie_with_csrf(
-            username,
-            config.csrf(),
-        ),
-    ) {
-        builder = builder.header(header::SET_COOKIE, value);
-    }
-    builder
+    enc_key_set_cookies(
+        username,
+        &enc_key,
+        remember_store::REMEMBER_MAX_AGE_SECS,
+        true,
+        config,
+    )
 }
 
 fn presented_enc_key_string(
@@ -487,22 +525,15 @@ pub async fn handle_login_remember_post(
                 }
             }
 
-            if let Some(enc_key) = presented_enc_key_string(&headers, &username, cookie_header.as_deref())
-            {
-                if let Ok(store) = accounts.users() {
-                    if store
-                        .verify_encryption_key(&username, enc_key.as_bytes())
-                        .unwrap_or(false)
-                    {
-                        builder = attach_enc_key_cookies(
-                            builder,
-                            &username,
-                            &enc_key,
-                            remember_store::REMEMBER_MAX_AGE_SECS,
-                            true,
-                            &services.config_source(),
-                        );
-                    }
+            for cookie in remembered_enc_key_set_cookies(
+                &headers,
+                &username,
+                cookie_header.as_deref(),
+                &accounts,
+                &services.config_source(),
+            ) {
+                if let Ok(value) = HeaderValue::from_str(&cookie) {
+                    builder = builder.header(header::SET_COOKIE, value);
                 }
             }
 
@@ -599,7 +630,9 @@ pub async fn handle_login_forget_post(
         .header(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
-        );
+        )
+        // Decrypted history images are cached `immutable`; drop them.
+        .header("Clear-Site-Data", HeaderValue::from_static("\"cache\""));
     // Each emitted clear cookie resolves CSRF at its own site.
     let request_config = services.config_source();
     if let Ok(value) = HeaderValue::from_str(

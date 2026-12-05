@@ -28,7 +28,9 @@ pub async fn handle_logout(request: Request<Body>) -> Result<Response<Body>, Htt
 
     let mut builder = Response::builder()
         .status(StatusCode::FOUND)
-        .header(header::LOCATION, HeaderValue::from_static("/login"));
+        .header(header::LOCATION, HeaderValue::from_static("/login"))
+        // Decrypted history images are cached `immutable`; drop them.
+        .header("Clear-Site-Data", HeaderValue::from_static("\"cache\""));
 
     let set_cookie = HeaderValue::from_str(&finalize.set_cookie).map_err(|err| {
         log_and_api_error(

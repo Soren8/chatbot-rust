@@ -367,6 +367,7 @@ pub fn build_router_with_services(
             "/login/forget",
             post(login::handle_login_forget_post),
         )
+        .route("/auth/salt/{username}", get(login::handle_get_salt))
         .route("/chat", post(chat::handle_chat))
         .route("/tts", post(tts::handle_tts))
         .route(
@@ -392,7 +393,6 @@ pub fn build_router_with_services(
         .route("/generations/{id}/stop", post(generations::stop))
         .route("/activity", get(generations::activity))
         .route("/", get(home::handle_home))
-        .route("/auth/salt/{username}", get(login::handle_get_salt))
         .route("/logout", get(logout::handle_logout))
         .route("/reset_chat", post(reset_chat::handle_reset_chat))
         .route("/get_sets", get(sets::handle_get_sets))
