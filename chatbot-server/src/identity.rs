@@ -171,9 +171,8 @@ impl RequestIdentity {
         }
     }
 
-    /// Stable rate-limit identity without creating a session. Preserves the
-    /// unknown-cookie fallback (`guest:{cookie}`); callers fall back to an
-    /// IP key when this returns `None`.
+    /// Stable rate-limit identity without creating a session. Unknown or
+    /// expired cookies return `None`; callers fall back to an IP key.
     pub fn rate_limit_identity(&self, cookie_header: Option<&str>) -> Option<String> {
         match &self.store {
             None => session_identity::rate_limit_identity(cookie_header),
@@ -182,8 +181,8 @@ impl RequestIdentity {
     }
 
     /// Check for a live HTTP session without bootstrapping one. The rate-limit
-    /// identity is expiry-aware and uses `guest:{cookie}` only for unknown or
-    /// expired cookies, so no store sweep is needed here.
+    /// identity is expiry-aware and is `None` for unknown or expired cookies,
+    /// so no store sweep is needed here.
     pub fn has_live_session(&self, cookie_header: Option<&str>) -> bool {
         let cookie = cookie_header.and_then(|header| {
             header.split(';').map(str::trim).find_map(|part| {
