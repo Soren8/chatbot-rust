@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('voice_capture_test');
 // static/voice-capture.js on the real native-audio and voice-lifecycle units.
 // Native capture is driven with the 20 ms PCM events and sparse 32 ms Silero
 // metadata NativeMic emits; desktop capture runs the real vad-web
@@ -480,4 +481,4 @@ const groups = {
     return;
   }
   console.log('voice capture (' + group + '): ' + cases.length + ' cases passed');
-})().catch((e) => { console.error(e); process.exitCode = 1; });
+})().then(done).catch((e) => { console.error(e); process.exitCode = 1; });
