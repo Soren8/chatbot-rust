@@ -417,6 +417,28 @@ async function scenarioPairPreread() {
   assert(!g.appended.some((a) => a.className === 'user-message'), 'pair: ghost resend reuses the existing bubble');
 }
 
+// The regenerate button does nothing while a reply streams: it must not
+// cancel following the live generation or post a conflicting /regenerate.
+async function scenarioRegenIgnoredWhileGenerating() {
+  const w = world();
+  w.userInput._val = 'hello A';
+  w.gen.sendMessage({ message: 'hello A' });
+  await flush();
+  assert.equal(w.chatRequests.isGenerating(), true, 'busy-regen: chat streams');
+  const live = lastFetch(w);
+  w.env.__domList = [w.userFake];
+  w.userFake._attrs['data-local-only'] = '0';
+  w.userFake._attrs['data-original'] = 'earlier question';
+  const btn = makeFake('regen-button');
+  btn._closest = w.aiFake;
+  w.aiFake._prev = w.userFake;
+  w.gen.regenerateMessage(btn);
+  await flush();
+  assert.deepEqual(w.fetchCalls.map((c) => c.url), ['/chat'], 'busy-regen: no request while generating');
+  assert.equal(live.init.signal.aborted, false, 'busy-regen: the live generation keeps streaming');
+  assert.equal(w.chatRequests.isGenerating(), true, 'busy-regen: the live generation stays owned');
+}
+
 async function scenarioPagination() {
   const w = world();
   w.historyWindow.applyPage({ history: [['u', 'a']], history_start: 8, history_total: 10, has_more: true }, 'replace');
@@ -1084,6 +1106,7 @@ runCases('conversation application', [
   ['prompt-retry', scenarioSystemPromptRetry],
   ['memory-error-ui', scenarioMemoryErrorUi],
   ['pair-preread', scenarioPairPreread],
+  ['regen-ignored-while-generating', scenarioRegenIgnoredWhileGenerating],
   ['pagination', scenarioPagination],
   ['blocked-send', scenarioBlockedSendWithoutPolicy],
   ['privacy-controls', scenarioGuestPrivacyControls],

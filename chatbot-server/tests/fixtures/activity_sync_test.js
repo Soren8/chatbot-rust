@@ -118,6 +118,24 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   await h.sync.request('/get_sets'); assert.deepEqual(h.waits.slice(0, 3), [250, 500, 1000]); assert.equal(h.waits.at(-1), 15000);
   console.log('PASS full jitter exponential capped delay');
 
+  // A deterministic 5xx on an ordered write resolves to its caller after a few
+  // attempts, so later writes are not blocked behind it until reload; network
+  // errors keep retrying.
+  const writes = [];
+  h = harness(async url => { writes.push(url); return url === '/delete_message' ? response(500, { error: 'boom' }) : response(200, { ok: true }); },
+    { sleep: () => (writes.length > 50 ? new Promise(() => {}) : Promise.resolve()) });
+  const failedWrite = h.sync.request('/delete_message', { method: 'POST', body: '{}' });
+  const laterWrite = h.sync.request('/rename_set', { method: 'POST', body: '{}' });
+  for (let i = 0; i < 20 && !writes.includes('/rename_set'); i++) await tick();
+  assert.equal(writes.filter(u => u === '/delete_message').length, 4, 'a persistent 5xx write is attempted four times, got ' + writes.join(','));
+  assert.equal((await failedWrite).status, 500, 'the 5xx reaches the caller as an error response');
+  assert.equal((await laterWrite).status, 200, 'a later write proceeds after the failed one');
+  n = 0;
+  h = harness(async () => { if (++n < 8) throw new TypeError('offline'); return response(200, {}); });
+  assert.equal((await h.sync.request('/set_memory', { method: 'POST', body: '{}' })).status, 200, 'network errors still retry until delivered');
+  assert.equal(n, 8);
+  console.log('PASS persistent 5xx write is capped and unblocks later writes');
+
   keys = []; let refreshes = 0; n = 0;
   h = harness(async (url, init) => { keys.push(init.headers['Idempotency-Key']); return response(++n === 1 ? 401 : 200, {}); }, { refreshSession: async () => { refreshes++; return true; } });
   await h.sync.request('/fork_set', { method: 'POST', body: '{}' }); assert.equal(keys[0], keys[1]); assert.equal(refreshes, 1);

@@ -46,11 +46,15 @@
     function aborted() { var e = new Error('View detached'); e.name = 'AbortError'; return e; }
     function backoff(attempt) { return rng() * Math.min(30000, 500 * Math.pow(2, Math.min(attempt, 16))); }
     function retryable(status) { return status === 408 || status >= 500; }
+    // An ordered write that keeps failing with an HTTP error would block every
+    // later write; network errors still retry until delivered.
+    var ORDERED_HTTP_ATTEMPTS = 4;
     function safeRead(url) {
       return /^\/(get_sets|load_set|history_pair|history_image(?:\/|$)|activity(?:\?|$))/.test(url) || (url === '/agent_connections');
     }
-    async function send(url, init, signal) {
+    async function send(url, init, signal, maxHttpAttempts) {
       var attempt = 0;
+      var httpAttempts = 0;
       var refreshed = false;
       while (true) {
         if (signal && signal.aborted) throw aborted();
@@ -65,6 +69,7 @@
             state('needs-action'); return response;
           }
           if (!retryable(response.status) && !(response.status === 429 && /^\/(tts(?:_stream\/|$)|stt$)/.test(url))) return response;
+          if (retryable(response.status) && ++httpAttempts >= (maxHttpAttempts || Infinity)) return response;
           if (response.body && response.body.cancel) await response.body.cancel();
         } catch (e) {
           if (signal && signal.aborted) throw aborted();
@@ -99,7 +104,7 @@
       var key = mutation && init.headers['Idempotency-Key'];
       var pending = { url: url, init: init, promise: null };
       function run() {
-        pending.promise = send(url, init, controller.signal).then(async function (response) {
+        pending.promise = send(url, init, controller.signal, ordered ? ORDERED_HTTP_ATTEMPTS : 0).then(async function (response) {
           if (!createName) return response;
           var body;
           try { body = await (response.clone ? response.clone() : response).json(); } catch (e) { return response; }

@@ -220,6 +220,7 @@
     }
 
     function regenerateMessage(button) {
+      if (chatRequests.isGenerating()) return;
       var app = deps.getAppData();
       if (app && (app.autoplayTTS || deps.isVoiceModeActive())) {
         deps.primeDesktopTtsAudioFromGesture();

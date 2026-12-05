@@ -91,9 +91,7 @@ try {
     const tpl = document.getElementById('app-data');
     if (tpl) {
       const rawText = (tpl.textContent || tpl.innerHTML || '').trim();
-      console.debug('Raw app-data text:', rawText);
       const cfg = JSON.parse(rawText || '{}');
-      console.debug('Parsed config object:', cfg);
       window.APP_DATA = {
         userTier: (cfg && cfg.userTier) || 'free',
         availableModels: (cfg && cfg.availableModels) || [],
@@ -110,12 +108,6 @@ try {
         lastSet: (cfg && cfg.lastSet) || null,
         lastModel: (cfg && cfg.lastModel) || null,
       };
-      console.debug('Initialized APP_DATA:', { 
-          save: window.APP_DATA.saveThoughts, 
-          send: window.APP_DATA.sendThoughts,
-          set: window.APP_DATA.lastSet,
-          model: window.APP_DATA.lastModel
-      });
       window.DEFAULT_SYSTEM_PROMPT = (cfg && cfg.defaultSystemPrompt) || window.DEFAULT_SYSTEM_PROMPT || '';
     } else {
       window.APP_DATA = { userTier: 'free', availableModels: [], loggedIn: false, saveThoughts: true, sendThoughts: false, renderMarkdown: true, autoplayTTS: false, webSearch: false, voiceMode: false };
@@ -271,7 +263,7 @@ var activitySync = ChatActivitySync.createActivitySync({
     if (!setId || setId !== currentSetId()) return;
     var response = await activitySync.request('/load_set', {
       method: 'POST', headers: withCsrf({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ set_id: setId, limit: historyWindow.getPageSize(), thumbnails: true })
+      body: JSON.stringify({ set_id: setId, limit: 1, thumbnails: true })
     });
     if (response.ok && setId === currentSetId()) noteSetVersionFromResponse(await response.json());
   }
@@ -1894,8 +1886,8 @@ $(document).ready(function() {
       const $removeBtn = $('<button class="btn btn-sm btn-danger" style="position: absolute; top: -8px; right: -8px; border-radius: 50%; width: 24px; height: 24px; padding: 0; line-height: 24px;">&times;</button>');
       $preview.append($img).append($removeBtn);
 
-      // Remove existing preview if any
-      $('#image-preview').remove();
+      // Replace the existing preview if any
+      $('#chat-area .image-preview-container').remove();
       chatGeneration.setPendingImage(imgData, $preview);
 
       // Insert preview before the input group
@@ -2211,6 +2203,7 @@ $(document).ready(function() {
 
     const saveEditBtn = target.closest && target.closest('.save-edit');
     if (saveEditBtn) {
+      if (chatRequests.isGenerating()) return;
       const $messageElement = $(saveEditBtn).closest('.message.user-message');
       const textOnly = $messageElement.find('.edit-textarea').val();
       // jQuery .data() returns undefined if never set; null means user removed the image.
