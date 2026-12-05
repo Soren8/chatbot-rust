@@ -11,8 +11,9 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
 use image::DynamicImage;
-use image::{ImageFormat, ImageReader, Limits};
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::collections::HashMap;
 use std::io::Cursor;
 use tracing::debug;
@@ -182,7 +183,27 @@ fn decode_bounded_image(bytes: &[u8]) -> Option<DynamicImage> {
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(image_decode_limits());
-    reader.decode().ok()
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(Orientation::NoTransforms);
+    // Same pixel-buffer reservation `ImageReader::decode` makes; a rotation
+    // that copies the buffer must fit the allocation budget twice.
+    let mut limits = image_decode_limits();
+    limits.reserve(decoder.total_bytes()).ok()?;
+    if !matches!(
+        orientation,
+        Orientation::NoTransforms
+            | Orientation::Rotate180
+            | Orientation::FlipHorizontal
+            | Orientation::FlipVertical
+    ) {
+        limits.reserve(decoder.total_bytes()).ok()?;
+    }
+    decoder.set_limits(limits).ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some(image)
 }
 
 fn resize_within_bounds(img: DynamicImage, max_width: u32, max_height: u32) -> DynamicImage {
@@ -944,6 +965,41 @@ mod tests {
 
     fn large_jpeg_data_url() -> String {
         fixture_jpeg_data_url(400, 400)
+    }
+
+    /// JPEG with an EXIF APP1 segment carrying Orientation = 6 (rotate 90 CW).
+    fn rotated_exif_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let (_, jpeg) = decode_image_data_url(&fixture_jpeg_data_url(width, height)).unwrap();
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend_from_slice(b"MM\0\x2A\0\0\0\x08");
+        exif.extend_from_slice(&[0x00, 0x01]);
+        exif.extend_from_slice(&[0x01, 0x12, 0x00, 0x03, 0, 0, 0, 1, 0x00, 0x06, 0, 0]);
+        exif.extend_from_slice(&[0, 0, 0, 0]);
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn audit_stores_decode_applies_exif_orientation() {
+        let image = decode_bounded_image(&rotated_exif_jpeg(4, 2)).expect("decode");
+        assert_eq!((image.width(), image.height()), (2, 4));
+    }
+
+    #[test]
+    fn audit_stores_resized_model_image_and_thumb_keep_exif_orientation() {
+        let bytes = rotated_exif_jpeg(1200, 600);
+        let payload = format!("data:image/jpeg;base64,{}", STANDARD.encode(&bytes));
+        let url = model_bounded_image_data_url(&payload).expect("model image");
+        let (_, png) = decode_image_data_url(&url).unwrap();
+        assert_eq!(raster_image_dimensions(&png), Some((512, 1024)));
+
+        let thumb = model_thumb_data_url(&bytes).expect("thumb");
+        let (_, jpeg) = decode_image_data_url(&thumb).unwrap();
+        assert_eq!(raster_image_dimensions(&jpeg), Some((128, 256)));
     }
 
     #[test]
