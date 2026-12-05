@@ -299,6 +299,74 @@ class ForwarderServerTests(unittest.TestCase):
                 sock.recvfrom(65535)
 
 
+class ShortQueryTests(unittest.TestCase):
+    def test_udp_query_shorter_than_dns_header_is_not_relayed(self):
+        upstream = UdpServer(("127.0.0.1", 0), FakeUdpUpstream)
+        start(upstream, hits=[])
+        self.addCleanup(upstream.shutdown)
+        self.addCleanup(upstream.server_close)
+        short = b"\x12\x34\x01\x00shortq"  # 10 bytes: no full 12-byte header
+        self.assertIsNone(
+            forward_udp(
+                short, ["127.0.0.1"], timeout=0.3, port=upstream.server_address[1]
+            )
+        )
+        self.assertEqual(upstream.hits, [])
+
+
+class HandlerCapTests(unittest.TestCase):
+    """Concurrent handler threads are capped; excess requests are dropped."""
+
+    CAP = 2
+
+    def _serve(self, upstream_port):
+        with mock.patch.object(forwarder, "MAX_HANDLER_THREADS", self.CAP, create=True):
+            udp, tcp = make_servers(
+                "127.0.0.1", 0, SharedState(["127.0.0.1"], timeout=1, port=upstream_port)
+            )
+        for server in (udp, tcp):
+            start(server)
+            self.addCleanup(server.shutdown)
+            self.addCleanup(server.server_close)
+        return udp, tcp
+
+    def test_udp_flood_with_silent_upstream_spawns_at_most_cap_handlers(self):
+        silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        silent.bind(("127.0.0.1", 0))
+        self.addCleanup(silent.close)
+        udp, _ = self._serve(silent.getsockname()[1])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            for index in range(self.CAP + 3):
+                query = bytes([0x40, index]) + b"\x01\x00question"
+                client.sendto(query, ("127.0.0.1", udp.server_address[1]))
+        silent.settimeout(0.5)
+        forwarded = 0
+        while True:
+            try:
+                silent.recv(65535)
+            except socket.timeout:
+                break
+            forwarded += 1
+        self.assertEqual(forwarded, self.CAP)
+
+    def test_tcp_connection_over_cap_is_closed(self):
+        _, tcp = self._serve(9)
+        address = ("127.0.0.1", tcp.server_address[1])
+        idle = []
+        for _ in range(self.CAP):
+            conn = socket.create_connection(address, timeout=3)
+            self.addCleanup(conn.close)
+            idle.append(conn)
+        time.sleep(0.2)  # let the server hand both idle connections to handlers
+        with socket.create_connection(address, timeout=3) as extra:
+            extra.settimeout(2)
+            try:
+                data = extra.recv(1)
+            except ConnectionResetError:
+                data = b""
+        self.assertEqual(data, b"")
+
+
 class RecvnTests(unittest.TestCase):
     class FakeConnection:
         def __init__(self, chunks):

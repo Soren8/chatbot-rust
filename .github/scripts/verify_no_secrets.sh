@@ -7,6 +7,13 @@ if grep -RinE "api_key|['\"]?Authorization['\"]?[[:space:]]*:|Bearer |OPENAI|OPE
   exit 1
 fi
 
+# Key values by provider prefix. Case-sensitive, and the prefix must start a
+# token, so identifiers such as `task-list-...` do not match.
+if grep -RnE '(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,}|sk-or-v1-|xai-[A-Za-z0-9]{20,}|BSA[A-Za-z0-9_-]{20,})' static ; then
+  echo "Error: potential API key value detected in served assets." >&2
+  exit 1
+fi
+
 # `base_url` is also the intentionally exposed field name of a user's own
 # encrypted agent connection. Allow only the metadata uses in that UI; keep
 # rejecting provider/operator endpoint configuration everywhere else. This is

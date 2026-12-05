@@ -11,4 +11,4 @@ services:
     environment:
       LOG_FORMAT: json
       LOG_ANSI: "false"
-      LOG_LEVEL: ${LOG_LEVEL:-info}
+      RUST_LOG: ${LOG_LEVEL:-info}

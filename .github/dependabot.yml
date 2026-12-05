@@ -36,6 +36,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /
+      - /dns
     schedule:
       interval: weekly
       day: monday
@@ -50,7 +51,24 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: npm
-    directory: /
+    directories:
+      - /
+      - /tests/browser
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "deps"
+      include: scope
+    groups:
+      all:
+        patterns: ["*"]
+
+  - package-ecosystem: gradle
+    directory: /android
     schedule:
       interval: weekly
       day: monday

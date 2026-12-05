@@ -41,6 +41,10 @@ Behaviour notes:
 * Host files are polled, not watched with inotify: polling also follows
   atomic renames (write-temp-and-rename) and symlink swaps through the
   bind-mounted directories, and needs only the standard library.
+* Queries shorter than the 12-byte DNS header are dropped on both
+  transports. Each server runs at most ``MAX_HANDLER_THREADS`` handlers at
+  once; further UDP datagrams are dropped and further TCP connections
+  closed, so a flood against dead upstreams cannot grow threads unbounded.
 
 Environment:
 
@@ -65,6 +69,8 @@ import threading
 import time
 
 MAX_UPSTREAMS = 3  # match glibc MAXNS
+MAX_HANDLER_THREADS = 64  # per server (UDP, TCP)
+DNS_HEADER_BYTES = 12
 READ_BYTES = 1 << 20
 _LINK_DEPTH = 8
 
@@ -268,7 +274,7 @@ def _txid_ok(data: bytes, txid: bytes) -> bool:
 
 
 def _query_txid(query: bytes, upstreams: list[str]) -> bytes | None:
-    if len(query) < 2 or not upstreams:
+    if len(query) < DNS_HEADER_BYTES or not upstreams:
         return None
     return query[:2]
 
@@ -366,7 +372,7 @@ class _TcpHandler(socketserver.BaseRequestHandler):
             if len(header) != 2:
                 return
             (length,) = struct.unpack("!H", header)
-            if length < 12 or length > 65535:
+            if length < DNS_HEADER_BYTES or length > 65535:
                 return
             query = _recvn(conn, length)
             if len(query) != length:
@@ -380,13 +386,37 @@ class _TcpHandler(socketserver.BaseRequestHandler):
                 return
 
 
-class _UdpServer(socketserver.ThreadingMixIn, socketserver.UDPServer):
+class _BoundedThreadingMixIn(socketserver.ThreadingMixIn):
+    """Thread per request, capped at ``MAX_HANDLER_THREADS``; excess is shed."""
+
     daemon_threads = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class _UdpServer(_BoundedThreadingMixIn, socketserver.UDPServer):
     allow_reuse_address = True
 
 
-class _TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-    daemon_threads = True
+class _TcpServer(_BoundedThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
 

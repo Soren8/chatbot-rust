@@ -9,7 +9,8 @@
 # provider `base_url` configuration and every other original keyword
 # (api_key, Bearer + space, OPENAI, OPENROUTER) still FAIL in first-party AND
 # vendored paths. The real Authorization header shape (quoted/unquoted/mixed-
-# case + colon) FAILS.
+# case + colon) FAILS. Provider key values (sk-, sk-or-v1-, xai-, Brave BSA)
+# FAIL; look-alike identifiers and short prefixes PASS.
 #
 # All token-like values below are synthetic (TESTFIXTURE), never real secrets.
 set -euo pipefail
@@ -132,6 +133,34 @@ check "mixed-case Authorization header fails" "$R" 1
 R="$(new_root)"
 printf '%s\n' 'headers: { "Authorization" : "Basic TESTFIXTURE0123456789" }' > "$R/static/app.js"
 check "whitespace-before-colon Authorization header fails" "$R" 1
+
+# --- Key values by provider prefix (synthetic): fail first-party and vendored,
+# --- while look-alike identifiers and short prefixes pass. ---
+R="$(new_root)"
+printf '%s\n' 'const k = "sk-TESTFIXTURE0123456789abcdef";' > "$R/static/app.js"
+check "sk- key value first-party fails" "$R" 1
+
+R="$(new_root)"
+printf '%s\n' 'const k = "sk-or-v1-TESTFIXTURE";' > "$R/static/app.js"
+check "sk-or-v1- key value fails" "$R" 1
+
+R="$(new_root)"
+printf '%s\n' '// vendored bundle' 'var k="xai-TESTFIXTURE0123456789abcd";' > "$R/static/deps/bundle.min.js"
+check "xai- key value vendored fails" "$R" 1
+
+R="$(new_root)"
+printf '%s\n' 'const k = "BSATESTFIXTURE0123456789abcd";' > "$R/static/app.js"
+check "Brave BSA key value fails" "$R" 1
+
+R="$(new_root)"
+cat > "$R/static/style.css" <<'EOF'
+.task-list-item-container-wide { display: block; }
+.desk-TESTFIXTURE0123456789abcd { color: red; }
+.mask-xai-TESTFIXTURE0123456789abcd { color: red; }
+.SK-TESTFIXTURE0123456789abcd { color: red; }
+EOF
+printf '%s\n' 'const s = "sk-short"; const b = "BSAshort"; const x = "xai-short";' > "$R/static/app.js"
+check "look-alike identifiers and short prefixes pass" "$R" 0
 
 echo "---"
 echo "pass=$PASS fail=$FAIL"
