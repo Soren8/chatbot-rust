@@ -19,6 +19,7 @@ mod audit_tests_idor;
 mod browser_glue;
 mod chat_renderer_boundary;
 mod client_log_reporting;
+mod conversation_mutation_feedback;
 mod conversation_request_application;
 mod conversation_request_binding;
 mod conversation_state;

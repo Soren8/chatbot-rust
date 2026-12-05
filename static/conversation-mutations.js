@@ -208,7 +208,7 @@
         }))
       })
       .then(r => {
-        if (r.status === 401) { deps.redirectHomeOnAuthFailure(); return null; }
+        if (r.status === 401 && deps.redirectHomeOnAuthFailure()) return null;
         return r.json().then(data => ({ ok: r.ok, status: r.status, data }));
       })
       .then(result => {
@@ -288,7 +288,7 @@
       const pairIndex = deps.liveUserPairIndex($user);
       if (pairIndex < 0) return;
       const $btn = $(buttonElement).prop('disabled', true);
-      request('/fork_set', {
+      return request('/fork_set', {
         method: 'POST',
         headers: withCsrf({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(CS.buildActiveSetPayload(target, { pair_index: pairIndex }))
