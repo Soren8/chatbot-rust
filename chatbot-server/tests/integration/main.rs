@@ -42,6 +42,7 @@ mod js_syntax;
 mod native_audio_wav;
 mod native_vad_speech_like;
 mod operation_receipts;
+mod page_chat;
 mod phase3_client_characterization;
 mod playback_source_boundary;
 mod provider_timeouts;
