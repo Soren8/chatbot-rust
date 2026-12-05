@@ -32,6 +32,7 @@ const SALT_LEN: usize = 16;
 const KEY_LEN: usize = 32;
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const KEY_VERIFIER_LABEL: &[u8] = b"chatbot-enc-key-v1";
+const DECOY_SALT_LABEL: &[u8] = b"chatbot-client-salt-decoy-v1\0";
 
 #[derive(Serialize, Deserialize)]
 struct KeyVerifierRecord {
@@ -195,7 +196,7 @@ impl UserStore {
         let normalised = normalise_username(username).map_err(UserStoreError::Crypto)?;
         let file_lock = self.users_file_lock();
         let _guard = file_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut users = self.load_users()?;
+        let mut users = self.load_users_for_write()?;
         if users.contains_key(&normalised) {
             return Ok(CreateOutcome::AlreadyExists);
         }
@@ -225,6 +226,7 @@ impl UserStore {
             verify(password, &record.password)
                 .map_err(|err| UserStoreError::Crypto(err.to_string()))
         } else {
+            let _ = verify(password, decoy_password_hash());
             Ok(false)
         }
     }
@@ -272,25 +274,14 @@ impl UserStore {
     ) -> Result<Option<KeyVerifierRecord>, UserStoreError> {
         let path = self.key_verifier_path(normalised_username);
         if path.exists() {
-            let contents = fs::read_to_string(&path)?;
-            let record: KeyVerifierRecord = serde_json::from_str(&contents)
-                .map_err(|e| UserStoreError::Crypto(format!("corrupt key verifier: {e}")))?;
-            return Ok(Some(record));
+            return read_key_verifier_record(&path).map(Some);
         }
 
         let legacy = self.legacy_key_verifier_path(normalised_username);
         if !legacy.exists() {
             return Ok(None);
         }
-        let mut stored = <[u8; 32]>::default();
-        let mut file = File::open(&legacy)?;
-        file.read_exact(&mut stored)?;
-        let record = KeyVerifierRecord {
-            verifier: stored.to_vec(),
-        };
-        fs::write(&path, serde_json::to_string(&record)?)?;
-        let _ = fs::remove_file(&legacy);
-        Ok(Some(record))
+        migrate_legacy_key_verifier(&path, &legacy).map(Some)
     }
 
     pub fn ensure_key_verifier(&self, username: &str, key: &[u8]) -> Result<(), UserStoreError> {
@@ -389,9 +380,18 @@ impl UserStore {
         let users = self.load_users()?;
 
         if !users.contains_key(&normalised) {
-            let mut salt = <[u8; SALT_LEN]>::default();
-            rand::rng().fill_bytes(&mut salt);
-            return Ok(STANDARD.encode(salt));
+            // Stable per-name decoy so repeated lookups cannot tell unknown
+            // users from real ones. Nothing is written for unknown names.
+            let secret = match self.verifier_secret.clone() {
+                Some(secret) => secret.to_string(),
+                None => config::app_config().secret_key.clone(),
+            };
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+                .expect("HMAC accepts arbitrary key lengths");
+            mac.update(DECOY_SALT_LABEL);
+            mac.update(normalised.as_bytes());
+            let digest = mac.finalize().into_bytes();
+            return Ok(STANDARD.encode(&digest[..SALT_LEN]));
         }
 
         let salt = self.get_or_create_salt(&normalised)?;
@@ -434,7 +434,7 @@ impl UserStore {
         let normalised = normalise_username(username).map_err(UserStoreError::Crypto)?;
         let file_lock = self.users_file_lock();
         let _guard = file_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut users = self.load_users()?;
+        let mut users = self.load_users_for_write()?;
 
         if let Some(record) = users.get_mut(&normalised) {
             if let Some(set) = last_set {
@@ -489,23 +489,49 @@ impl UserStore {
     }
 
     fn load_users(&self) -> Result<HashMap<String, UserRecord>, UserStoreError> {
+        Ok(self.read_users_file()?.0)
+    }
+
+    /// Load for a read-modify-save. Saving a map that is missing unreadable
+    /// entries would delete those accounts, so refuse instead.
+    fn load_users_for_write(&self) -> Result<HashMap<String, UserRecord>, UserStoreError> {
+        let (users, complete) = self.read_users_file()?;
+        if !complete {
+            return Err(UserStoreError::Json(serde::de::Error::custom(
+                "users.json has unreadable entries; refusing to rewrite it",
+            )));
+        }
+        Ok(users)
+    }
+
+    /// Returns the records that parse and whether every entry did.
+    fn read_users_file(&self) -> Result<(HashMap<String, UserRecord>, bool), UserStoreError> {
         let mut file = File::open(&self.users_file)?;
         let mut contents = String::new();
         file.read_to_string(&mut contents)?;
         if contents.trim().is_empty() {
-            return Ok(HashMap::new());
+            return Ok((HashMap::new(), true));
         }
 
         let raw: Value = serde_json::from_str(&contents)?;
-        let mut users = HashMap::new();
-        if let Value::Object(map) = raw {
-            for (key, value) in map.into_iter() {
-                if let Ok(record) = serde_json::from_value::<UserRecord>(value) {
+        let Value::Object(map) = raw else {
+            tracing::error!("users.json is not a JSON object");
+            return Ok((HashMap::new(), false));
+        };
+        let mut users = HashMap::with_capacity(map.len());
+        let mut complete = true;
+        for (key, value) in map {
+            match serde_json::from_value::<UserRecord>(value) {
+                Ok(record) => {
                     users.insert(key, record);
+                }
+                Err(_) => {
+                    tracing::error!(username = %key, "unreadable users.json record");
+                    complete = false;
                 }
             }
         }
-        Ok(users)
+        Ok((users, complete))
     }
 
     fn save_users(&self, users: &HashMap<String, UserRecord>) -> Result<(), UserStoreError> {
@@ -542,6 +568,37 @@ impl UserStore {
         }
         result
     }
+}
+
+fn migrate_legacy_key_verifier(path: &Path, legacy: &Path) -> Result<KeyVerifierRecord, UserStoreError> {
+    let mut stored = <[u8; 32]>::default();
+    let mut file = File::open(legacy)?;
+    file.read_exact(&mut stored)?;
+    let record = KeyVerifierRecord {
+        verifier: stored.to_vec(),
+    };
+    let record = if publish_once(path, serde_json::to_string(&record)?.as_bytes())? {
+        record
+    } else {
+        read_key_verifier_record(path)?
+    };
+    let _ = fs::remove_file(legacy);
+    Ok(record)
+}
+
+fn read_key_verifier_record(path: &Path) -> Result<KeyVerifierRecord, UserStoreError> {
+    let contents = fs::read_to_string(path)?;
+    serde_json::from_str(&contents)
+        .map_err(|e| UserStoreError::Crypto(format!("corrupt key verifier: {e}")))
+}
+
+// Fixed bcrypt hash at the signup cost, verified for unknown users so their
+// login takes as long as a real one.
+fn decoy_password_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        bcrypt::hash("chatbot-unknown-user-decoy", bcrypt::DEFAULT_COST).unwrap_or_default()
+    })
 }
 
 // Publish a complete file without replacing a concurrently enrolled value.
@@ -611,5 +668,122 @@ mod tests {
             .load_users()
             .expect("load users")
             .contains_key("alice"));
+    }
+
+    #[test]
+    fn audit_stores_malformed_user_record_keeps_reads_and_blocks_rewrite() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let users_path = root.path().join("users.json");
+        let alice_hash = bcrypt::hash("alice-pw", 4).expect("hash");
+        let original = serde_json::to_vec(&serde_json::json!({
+            "alice": { "password": alice_hash },
+            "bob": { "tier": "free" },
+        }))
+        .expect("encode users.json");
+        fs::write(&users_path, &original).expect("seed users.json");
+
+        let mut store = UserStore::open(root.path()).expect("open");
+        let users = store.load_users().expect("reads stay available");
+        assert!(users.contains_key("alice"));
+        assert!(!users.contains_key("bob"));
+        assert!(store.validate_user("alice", "alice-pw").expect("validate alice"));
+        assert!(!store.validate_user("bob", "anything").expect("validate bob"));
+
+        assert!(matches!(
+            store.create_user("carol", "hash-c"),
+            Err(UserStoreError::Json(_))
+        ));
+        assert!(matches!(
+            store.create_user("bob", "hash-b"),
+            Err(UserStoreError::Json(_))
+        ));
+        assert!(matches!(
+            store.update_user_preferences("alice", Some("s".into()), None, None, None, None, None),
+            Err(UserStoreError::Json(_))
+        ));
+        assert_eq!(fs::read(&users_path).expect("read users.json"), original);
+    }
+
+    #[test]
+    fn audit_stores_non_object_users_file_blocks_rewrite() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let users_path = root.path().join("users.json");
+        fs::write(&users_path, b"[]").expect("seed users.json");
+
+        let mut store = UserStore::open(root.path()).expect("open");
+        assert!(store.load_users().expect("reads stay available").is_empty());
+        assert!(matches!(
+            store.create_user("carol", "hash-c"),
+            Err(UserStoreError::Json(_))
+        ));
+        assert_eq!(fs::read(&users_path).expect("read users.json"), b"[]");
+    }
+
+    #[test]
+    fn audit_stores_legacy_key_verifier_migrates_to_json() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let store = UserStore::open(root.path()).expect("open");
+        let legacy = store.legacy_key_verifier_path("alice");
+        fs::write(&legacy, [7u8; 32]).expect("seed legacy verifier");
+
+        let record = store
+            .load_key_verifier_record("alice")
+            .expect("load")
+            .expect("record");
+        assert_eq!(record.verifier, vec![7u8; 32]);
+        assert!(!legacy.exists());
+        let migrated: KeyVerifierRecord = serde_json::from_slice(
+            &fs::read(store.key_verifier_path("alice")).expect("read migrated"),
+        )
+        .expect("parse migrated");
+        assert_eq!(migrated.verifier, vec![7u8; 32]);
+    }
+
+    #[test]
+    fn audit_stores_legacy_key_verifier_migration_keeps_existing_target() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let store = UserStore::open(root.path()).expect("open");
+        let legacy = store.legacy_key_verifier_path("alice");
+        let path = store.key_verifier_path("alice");
+        fs::write(&legacy, [7u8; 32]).expect("seed legacy verifier");
+        let existing = serde_json::to_vec(&KeyVerifierRecord { verifier: vec![9u8; 32] })
+            .expect("encode existing");
+        fs::write(&path, &existing).expect("seed concurrently migrated verifier");
+
+        let record = migrate_legacy_key_verifier(&path, &legacy).expect("migrate");
+        assert_eq!(record.verifier, vec![9u8; 32]);
+        assert_eq!(fs::read(&path).expect("read target"), existing);
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn audit_stores_unknown_user_salt_is_stable_decoy() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = UserStore::open_with_secret(root.path(), "test-secret").expect("open");
+        store.create_user("alice", "hash-a").expect("create alice");
+        let real = store.get_client_salt("alice").expect("real salt");
+        assert_eq!(real, store.get_client_salt("alice").expect("real salt again"));
+
+        let salts_before = fs::read_dir(&store.salts_dir).expect("salts dir").count();
+        let ghost = store.get_client_salt("ghost").expect("decoy salt");
+        assert_eq!(ghost, store.get_client_salt("ghost").expect("decoy salt again"));
+        let other = store.get_client_salt("phantom").expect("other decoy salt");
+        assert_ne!(ghost, other);
+        assert_eq!(ghost.len(), real.len());
+        assert_eq!(STANDARD.decode(&ghost).expect("decoy is base64").len(), SALT_LEN);
+        assert_eq!(fs::read_dir(&store.salts_dir).expect("salts dir").count(), salts_before);
+        assert!(!store.load_users().expect("load").contains_key("ghost"));
+
+        let other_secret =
+            UserStore::open_with_secret(root.path(), "other-secret").expect("open other");
+        assert_ne!(ghost, other_secret.get_client_salt("ghost").expect("decoy other secret"));
+        assert_eq!(real, other_secret.get_client_salt("alice").expect("real other secret"));
+    }
+
+    #[test]
+    fn audit_stores_unknown_user_validation_is_false() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let store = UserStore::open_with_secret(root.path(), "test-secret").expect("open");
+        assert!(!store.validate_user("ghost", "pw").expect("validate unknown"));
     }
 }
