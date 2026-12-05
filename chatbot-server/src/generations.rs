@@ -411,12 +411,7 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
         registry.record(&owner, &operation, StatusCode::ACCEPTED, &descriptor);
     }
     generation.emit("status", "running");
-    tokio::spawn(worker(
-        registry.clone(),
-        generation.clone(),
-        response.into_body(),
-        feedback,
-    ));
+    spawn_worker(registry.clone(), generation.clone(), response.into_body(), feedback);
     Ok(event_response(generation, registry.timing.heartbeat, 0, StatusCode::ACCEPTED))
 }
 
@@ -468,6 +463,32 @@ impl EventText {
             break;
         }
     }
+}
+
+fn spawn_worker(
+    registry: Arc<GenerationRegistry>,
+    generation: Arc<Generation>,
+    body: Body,
+    feedback: GenerationFeedback,
+) {
+    let task = tokio::spawn(worker(registry.clone(), generation.clone(), body, feedback));
+    tokio::spawn(async move {
+        let Err(err) = task.await else { return };
+        tracing::error!(?err, "generation worker ended abnormally; settling as failed");
+        let settled = generation.state.lock().unwrap_or_else(|e| e.into_inner()).settled;
+        if !settled {
+            generation.emit("ended", "failed");
+            let mut state = generation.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.descriptor.state = "failed".into();
+            state.settled = true;
+        }
+        tokio::time::sleep(registry.timing.grace).await;
+        registry
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&generation.descriptor().generation_id);
+    });
 }
 
 async fn worker(
@@ -625,7 +646,8 @@ fn event_response(generation: Arc<Generation>, heartbeat: Duration, after: u64, 
                 event = receiver.recv() => match event {
                     Ok(event) if event.seq > cursor => { cursor = event.seq; yield Ok(line(&event)); }
                     Ok(_) => {}
-                    Err(_) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = timer.tick() => { yield Ok(Bytes::from_static(b"{\"type\":\"heartbeat\"}\n")); }
             }
@@ -706,6 +728,91 @@ mod tests {
         assert!(state.events_after(u64::MAX).is_empty());
         assert!(state.events_after(u64::MAX - 1).is_empty());
         assert!(state.events_after(u64::MAX - 5).is_empty());
+    }
+
+    fn audit_generation_fixture(id: &str) -> Arc<Generation> {
+        let (events, _) = broadcast::channel(256);
+        let (stop, _) = watch::channel(false);
+        Arc::new(Generation {
+            owner: "guest:g".into(),
+            set_id: String::new(),
+            state: Mutex::new(State {
+                descriptor: Descriptor { generation_id: id.into(), state: "running".into(), base_version: 0 },
+                events: VecDeque::new(),
+                bytes: 0,
+                seq: 0,
+                settled: false,
+            }),
+            events,
+            stop,
+        })
+    }
+
+    #[tokio::test]
+    async fn audit_generation_worker_panic_settles_failed_and_frees_set() {
+        let registry = Arc::new(GenerationRegistry {
+            timing: GenerationTiming {
+                heartbeat: Duration::from_millis(10),
+                deadline: Duration::from_secs(60),
+                grace: Duration::from_millis(50),
+            },
+            ..GenerationRegistry::default()
+        });
+        let generation = audit_generation_fixture("panicking");
+        registry.entries.lock().unwrap().insert("panicking".into(), generation.clone());
+        let feedback = GenerationFeedback {
+            expected_version: 0,
+            base_version: Arc::new(Mutex::new(0)),
+            outcome: Arc::new(Mutex::new(None)),
+            provider_failed: Arc::new(Mutex::new(false)),
+        };
+        let body = Body::from_stream(async_stream::stream! {
+            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"partial"));
+            panic!("injected provider stream panic");
+        });
+        spawn_worker(registry.clone(), generation.clone(), body, feedback);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !generation.state.lock().unwrap_or_else(|e| e.into_inner()).settled {
+            assert!(tokio::time::Instant::now() < deadline, "panicked generation never settled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(generation.descriptor().state, "failed");
+        assert!(registry.running("guest:g", "").is_empty(), "a new turn on the set is admitted");
+        let events: Vec<_> = generation.state.lock().unwrap().events.iter().map(|e| (e.kind.clone(), e.text.clone())).collect();
+        assert!(events.contains(&("ended".into(), "failed".into())), "viewers see a terminal event: {events:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(registry.entries.lock().unwrap().is_empty(), "removed after the grace period");
+    }
+
+    #[tokio::test]
+    async fn audit_generation_lagged_viewer_keeps_receiving() {
+        let generation = audit_generation_fixture("lagged");
+        let response = event_response(generation.clone(), Duration::from_secs(60), 0, StatusCode::OK);
+        for _ in 0..300 {
+            generation.emit("delta", "x");
+        }
+        let mut stream = response.into_body().into_data_stream();
+        let mut last = 0;
+        while last < 300 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("replay frame")
+                .expect("stream open")
+                .unwrap();
+            for line in std::str::from_utf8(&frame).unwrap().lines() {
+                last = serde_json::from_str::<Value>(line).unwrap()["seq"].as_u64().unwrap_or(last);
+            }
+        }
+        generation.emit("delta", "after lag");
+        let frame = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("event after lag")
+            .expect("a lagged viewer must stay connected")
+            .unwrap();
+        let event: Value = serde_json::from_slice(frame.trim_ascii_end()).unwrap();
+        assert_eq!(event["seq"], 301);
+        assert_eq!(event["text"], "after lag");
     }
 
     #[tokio::test(flavor = "current_thread")]
