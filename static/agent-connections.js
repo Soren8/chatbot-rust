@@ -104,9 +104,10 @@
       var health = document.createElement('div');
       health.className = 'small';
       var check = record.last_check;
+      var checked = check && check.checked_at ? ' · checked ' + new Date(check.checked_at * 1000).toLocaleString() : '';
       health.textContent = check && check.status === 'blocked_by_policy' ? 'Blocked by deployment policy.' :
-        check && check.status === 'reachable' ? 'Reachable' + (check.version ? ' (version ' + check.version + ')' : '') +
-          (check.checked_at ? ' · checked ' + new Date(check.checked_at * 1000).toLocaleString() : '') : 'Not checked';
+        check && check.status === 'reachable' ? 'Reachable' + (check.version ? ' (version ' + check.version + ')' : '') + checked :
+        check && check.status === 'unreachable' ? 'Last check failed' + checked : 'Not checked';
       card.appendChild(health);
       var actions = document.createElement('div');
       actions.className = 'd-flex flex-wrap gap-2 mt-2';
