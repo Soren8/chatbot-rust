@@ -36,4 +36,12 @@ public final class MicFocusPolicy {
             boolean hasFocus, boolean ttsSessionActive) {
         return !pausedForCall && routeActive && !hasFocus && !ttsSessionActive;
     }
+
+    /**
+     * A request stays in the system focus stack after a transient loss and
+     * would be handed focus back after the call, so any request is abandoned.
+     */
+    public static boolean shouldAbandonFocus(boolean requestHeld, boolean hasFocus) {
+        return requestHeld;
+    }
 }

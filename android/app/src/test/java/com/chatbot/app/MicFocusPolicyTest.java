@@ -42,4 +42,13 @@ public final class MicFocusPolicyTest {
         assertFalse("must not steal focus from an active TTS session",
                 MicFocusPolicy.shouldReclaimFocus(false, true, false, true));
     }
+
+    @Test
+    public void anExistingRequestIsAbandonedEvenAfterATransientLoss() {
+        assertTrue(MicFocusPolicy.shouldAbandonFocus(true, true));
+        boolean afterTransientLoss = MicFocusPolicy.focusHeldAfter(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, true);
+        assertTrue("a transiently lost request stays in the focus stack and must be abandoned",
+                MicFocusPolicy.shouldAbandonFocus(true, afterTransientLoss));
+        assertFalse("no request, nothing to abandon", MicFocusPolicy.shouldAbandonFocus(false, false));
+    }
 }

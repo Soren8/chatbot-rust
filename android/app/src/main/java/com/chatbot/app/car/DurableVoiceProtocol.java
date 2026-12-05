@@ -16,6 +16,7 @@ public final class DurableVoiceProtocol {
         int attempt = 0;
         while (true) {
             try { return admission.send(key); }
+            catch (CarVoicePolicy.SessionStopped stopped) { throw stopped; }
             catch (IOException lost) {
                 sleeper.sleep(backoffMs(attempt++));
             }
