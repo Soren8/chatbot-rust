@@ -47,6 +47,7 @@ mod playback_source_boundary;
 mod provider_timeouts;
 mod server_settings_entry;
 mod session_client;
+mod settle_guard;
 mod static_assets;
 mod stream_decoder;
 mod tts_download_queue;

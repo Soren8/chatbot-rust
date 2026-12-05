@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('page_login_test');
 // Runs the real static/login.js (with the real static/native-bridge.js) in a
 // VM page: a small jQuery/DOM double backs the login template's elements, and
 // fetch, EncKey and the Capacitor bridge are recorded fakes.
@@ -352,4 +353,4 @@ test('the Server entry stays hidden in browsers and opens native settings in the
     console.error('login page FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
   }
-})();
+})().then(done);

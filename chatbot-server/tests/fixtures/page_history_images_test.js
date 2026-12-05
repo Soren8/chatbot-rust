@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('page_history_images_test');
 // Chat image sinks through the real static/history-images.js, wired the way
 // the page wires it: requests go through the real activity-sync retry owner
 // and sources are sanitized by the real chat renderer.
@@ -136,4 +137,4 @@ test('deferred thumbnails only load sanitized same-origin sources, newest first'
     console.error('history images FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
   }
-})();
+})().then(done);

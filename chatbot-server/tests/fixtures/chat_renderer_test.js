@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('chat_renderer_test');
 // Security-protocol output of the REAL owned renderer
 // (static/tts-playback.js is not involved; static/chat-renderer.js is
 // required with a fake DOM leaf, the real stream decoder, and scripted
@@ -493,4 +494,4 @@ function makeRenderer(overrides) {
     return;
   }
   console.error('chat renderer: untrusted text stays text, history HTML stays wrapped, sources stay allowlisted');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().then(done).catch(error => { console.error(error); process.exitCode = 1; });

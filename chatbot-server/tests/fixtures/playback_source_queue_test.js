@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('playback_source_queue_test');
 // What the desktop and native TTS queues (static/tts-playback.js) speak from
 // the per-message playback source, on the REAL voice-text splitter/normalizer,
 // conversation tracker and voice-lifecycle owner. Leaf I/O (clip fetch, token
@@ -498,6 +499,6 @@ const checks = {
 const check = checks[scenario];
 assert(check, 'unknown scenario: ' + scenario);
 check().then(
-  () => { console.log('playback source queue: ' + scenario + ' ok'); },
+  () => { console.log('playback source queue: ' + scenario + ' ok'); done(); },
   (error) => { console.error(error); process.exitCode = 1; }
 );

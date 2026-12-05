@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('page_native_bridge_test');
 // Page-facing helpers of the real static/native-bridge.js: uncaught-error
 // reporting to the Android Logger plugin and the native-only Server entry.
 const assert = require('node:assert/strict');
@@ -174,4 +175,4 @@ test('client-log', 'lines format as local HH:MM:SS.mmm LEVEL message', async () 
     console.error('native bridge FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
   }
-})();
+})().then(done);

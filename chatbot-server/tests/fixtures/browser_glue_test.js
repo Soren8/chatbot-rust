@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('browser_glue_test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -121,4 +122,4 @@ async function testAgentConnections(path) {
   testTrustedTypes(process.argv[2]);
   await testNativeBridge(process.argv[3]);
   await testAgentConnections(process.argv[4]);
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().then(done).catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('enc_key_idb_test');
 // IndexedDB lifecycle for static/enc-key.js against a counting fake
 // indexedDB in a VM context. A clean page load must open one connection
 // and run no readwrite transaction; later operations reuse the connection;
@@ -311,7 +312,7 @@ async function testPurgeAndListFollowRememberChoice() {
   await testUnexpectedCloseReopens();
   await testVersionChangeClosesAndReopens();
   console.log('enc_key_idb_test: ok');
-})().catch((err) => {
+})().then(done).catch((err) => {
   console.error(err && err.stack ? err.stack : err);
   process.exit(1);
 });

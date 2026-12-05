@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('native_tts_queue_test');
 // Native TTS lookahead queue on the REAL owned queue (static/tts-playback.js).
 //
 // Generating state comes from the real conversation request tracker and
@@ -683,4 +684,4 @@ async function sentenceClickFixedListIgnoresThePlan() {
   await missingOrUnknownNativeOutcomeFailsClosed();
   await stopCancelsLateTokensWithoutEnqueueingThem();
   await olderApkDoesNotWaitForUnsupportedConsumptionEvents();
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().then(done).catch(error => { console.error(error); process.exitCode = 1; });

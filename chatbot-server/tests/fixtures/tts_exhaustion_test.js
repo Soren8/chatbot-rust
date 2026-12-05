@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('tts_exhaustion_test');
 // TTS retry exhaustion ends the session with a visible error on the REAL
 // owned desktop streaming, fixed-list, and native queues (leaf I/O failing).
 // Nothing after the failed sentence may play or post; the chat error bubble
@@ -449,6 +450,6 @@ const scenario = process.argv[7];
 const run = scenarios[scenario];
 assert(run, 'usage: ... <' + Object.keys(scenarios).join('|') + '>');
 run().then(
-  () => { console.log('tts exhaustion: ' + scenario + ' ok'); },
+  () => { console.log('tts exhaustion: ' + scenario + ' ok'); done(); },
   (error) => { console.error(error); process.exitCode = 1; }
 );
