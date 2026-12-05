@@ -1,5 +1,6 @@
 package com.chatbot.app.util;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -34,6 +35,49 @@ public class NativeUnlockGateTest {
                         NativeUnlockGate.elapsedSinceBackground(10_000, 69_999), 60_000, false));
         assertTrue("unavailable biometric hardware must not authorize the gate",
                 NativeUnlockGate.canPrompt(0, 0) && !NativeUnlockGate.canPrompt(12, 0));
+    }
+
+    private static final int STRONG = BiometricManager.Authenticators.BIOMETRIC_STRONG;
+    private static final int WEAK = BiometricManager.Authenticators.BIOMETRIC_WEAK;
+    private static final int CREDENTIAL = BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+
+    @Test
+    public void availabilityProbeMatchesTheAuthenticatorsThePromptAccepts() {
+        for (int sdk = 24; sdk <= 29; sdk++) {
+            assertEquals("API " + sdk + " prompt allows the device credential",
+                    WEAK | CREDENTIAL, NativeUnlockGate.unlockAuthenticators(sdk, STRONG, WEAK, CREDENTIAL));
+        }
+        assertEquals(STRONG | CREDENTIAL, NativeUnlockGate.unlockAuthenticators(30, STRONG, WEAK, CREDENTIAL));
+        assertEquals(STRONG | CREDENTIAL, NativeUnlockGate.unlockAuthenticators(35, STRONG, WEAK, CREDENTIAL));
+    }
+
+    @Test
+    public void pinOnlyDeviceCanUnlockBelowApi30() {
+        int success = BiometricManager.BIOMETRIC_SUCCESS;
+        for (int sdk = 24; sdk <= 29; sdk++) {
+            for (int status : new int[] {BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED,
+                    BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE,
+                    BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE}) {
+                assertTrue("API " + sdk + " status " + status + " with a PIN/pattern/password",
+                        NativeUnlockGate.canUnlock(sdk, status, success, () -> true));
+                assertFalse("API " + sdk + " status " + status + " without a secure lock screen",
+                        NativeUnlockGate.canUnlock(sdk, status, success, () -> false));
+            }
+            assertTrue(NativeUnlockGate.canUnlock(sdk, success, success, () -> false));
+        }
+    }
+
+    @Test
+    public void api30PlusTrustsThePlatformProbeAndSkipsTheKeyguardQuery() {
+        int success = BiometricManager.BIOMETRIC_SUCCESS;
+        assertFalse(NativeUnlockGate.canUnlock(30, BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED,
+                success, () -> true));
+        assertTrue(NativeUnlockGate.canUnlock(30, success, success, () -> {
+            throw new AssertionError("keyguard queried although the probe succeeded");
+        }));
+        assertTrue(NativeUnlockGate.canUnlock(28, success, success, () -> {
+            throw new AssertionError("keyguard queried although the probe succeeded");
+        }));
     }
 
     private static final class LockedSession {

@@ -1,11 +1,27 @@
 package com.chatbot.app.util;
 
+import java.util.function.BooleanSupplier;
+
 /** Pure decision over the platform biometric availability result. */
 public final class NativeUnlockGate {
     private NativeUnlockGate() {}
 
     public static boolean canPrompt(int result, int success) {
         return result == success;
+    }
+
+    /** Authenticators to probe on {@code sdkInt}, matching what the unlock prompt accepts there. */
+    public static int unlockAuthenticators(int sdkInt, int strong, int weak, int deviceCredential) {
+        return sdkInt >= 30 ? strong | deviceCredential : weak | deviceCredential;
+    }
+
+    /**
+     * Whether the unlock prompt can complete. Below API 30 the prompt accepts
+     * the device credential, so a secure lock screen suffices there.
+     */
+    public static boolean canUnlock(int sdkInt, int result, int success,
+            BooleanSupplier deviceSecure) {
+        return canPrompt(result, success) || (sdkInt < 30 && deviceSecure.getAsBoolean());
     }
 
     /** A prior unresolved lock survives Activity recreation, regardless of resume grace. */

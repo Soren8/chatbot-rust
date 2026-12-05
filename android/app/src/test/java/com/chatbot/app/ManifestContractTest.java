@@ -26,10 +26,14 @@ public class ManifestContractTest {
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
 
     private static Document manifest() throws Exception {
+        return mainXml("AndroidManifest.xml");
+    }
+
+    private static Document mainXml(String path) throws Exception {
         File dir = new File(System.getProperty("user.dir")).getAbsoluteFile();
         for (; dir != null; dir = dir.getParentFile()) {
             for (String relative : new String[] {
-                    "src/main/AndroidManifest.xml", "android/app/src/main/AndroidManifest.xml"}) {
+                    "src/main/" + path, "android/app/src/main/" + path}) {
                 File file = new File(dir, relative);
                 if (file.isFile()) {
                     DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
@@ -38,7 +42,7 @@ public class ManifestContractTest {
                 }
             }
         }
-        throw new AssertionError("AndroidManifest.xml not found from " + System.getProperty("user.dir"));
+        throw new AssertionError(path + " not found from " + System.getProperty("user.dir"));
     }
 
     private static List<Element> children(Element parent, String tag) {
@@ -166,5 +170,48 @@ public class ManifestContractTest {
         }
         assertTrue("no media-playback foreground type is requested",
                 !permissions.contains("android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"));
+    }
+
+    private static final Set<String> BACKUP_DOMAINS =
+            Set.of("root", "file", "database", "sharedpref", "external");
+
+    private static void assertExcludesEverything(Element section) {
+        assertTrue(section.getTagName() + " includes nothing", children(section, "include").isEmpty());
+        Set<String> excluded = new TreeSet<>();
+        for (Element exclude : children(section, "exclude")) {
+            assertEquals(section.getTagName() + " excludes the whole domain",
+                    ".", exclude.getAttribute("path"));
+            excluded.add(exclude.getAttribute("domain"));
+        }
+        assertEquals(section.getTagName() + " excludes every domain", BACKUP_DOMAINS, excluded);
+    }
+
+    @Test
+    public void backupAndDeviceTransferNeverCopyCredentialState() throws Exception {
+        Element application = children(manifest().getDocumentElement(), "application").get(0);
+        assertEquals("cookie jar, sealed slots and logs stay out of Auto Backup",
+                "false", attr(application, "allowBackup"));
+        assertEquals("@xml/data_extraction_rules", attr(application, "dataExtractionRules"));
+        assertEquals("@xml/backup_rules", attr(application, "fullBackupContent"));
+
+        Element extraction = mainXml("res/xml/data_extraction_rules.xml").getDocumentElement();
+        assertEquals("data-extraction-rules", extraction.getTagName());
+        for (String section : new String[] {"cloud-backup", "device-transfer"}) {
+            List<Element> found = children(extraction, section);
+            assertEquals("one " + section + " section", 1, found.size());
+            assertExcludesEverything(found.get(0));
+        }
+
+        Element legacy = mainXml("res/xml/backup_rules.xml").getDocumentElement();
+        assertEquals("full-backup-content", legacy.getTagName());
+        assertExcludesEverything(legacy);
+    }
+
+    @Test
+    public void cleartextPolicyComesOnlyFromNetworkSecurityConfig() throws Exception {
+        Element application = children(manifest().getDocumentElement(), "application").get(0);
+        assertEquals("@xml/network_security_config", attr(application, "networkSecurityConfig"));
+        assertEquals("usesCleartextTraffic is ignored when a networkSecurityConfig is set",
+                null, attr(application, "usesCleartextTraffic"));
     }
 }

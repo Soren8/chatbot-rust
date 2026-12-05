@@ -1,6 +1,7 @@
 package com.chatbot.app;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -101,9 +102,6 @@ public class MainActivity extends BridgeActivity {
             lockApp();
         }
         installOfflineErrorHandler();
-        if (savedInstanceState == null) {
-            handleSignInCallback(getIntent());
-        }
     }
 
     @Override
@@ -180,12 +178,10 @@ public class MainActivity extends BridgeActivity {
      * never break normal crash handling.
      */
     private void installCrashReporter() {
-        final Thread.UncaughtExceptionHandler previous =
-                Thread.getDefaultUncaughtExceptionHandler();
-        Thread.setDefaultUncaughtExceptionHandler(new ChainedCrashHandler(Arrays.asList(
+        ChainedCrashHandler.installOnce(Arrays.asList(
                 (thread, throwable) -> FileLogger.log(TAG, "uncaught exception on thread "
                         + (thread != null ? thread.getName() : "unknown"), throwable),
-                ClientLogReporter::reportCrash), previous));
+                ClientLogReporter::reportCrash));
     }
 
     @Override
@@ -198,13 +194,6 @@ public class MainActivity extends BridgeActivity {
         // override is persisted. capacitor.config.json carries no server.url
         // override, so the Bridge/Config URL is never consulted.
         String serverUrl = ServerUrlSettingStore.selected(this);
-        // Hide the server-pull WebView before BridgeActivity starts its first
-        // navigation. Cached bearer cookies must never render authenticated
-        // page content in a cold native process before platform confirmation.
-        if (entryLocked) {
-            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-            if (webView != null) webView.setVisibility(View.INVISIBLE);
-        }
         config = new CapConfig.Builder(this)
                 .setHTML5mode(base.isHTML5Mode())
                 .setServerUrl(serverUrl)
@@ -592,6 +581,7 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         runOnUiThread(() -> {
+            hideProtectedWebView();
             updateWindowSecurity(hasWindowFocus());
             updateProxyServerButton();
             ensureLockOverlay();
@@ -691,18 +681,16 @@ public class MainActivity extends BridgeActivity {
     private final class LockAuthenticator implements AppLock.Authenticator {
         @Override
         public boolean available() {
-            int authenticators;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG
-                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK
-                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-            } else {
-                authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK;
-            }
-            if (!NativeUnlockGate.canPrompt(BiometricManager.from(MainActivity.this)
-                    .canAuthenticate(authenticators), BiometricManager.BIOMETRIC_SUCCESS)) {
+            int sdk = Build.VERSION.SDK_INT;
+            int authenticators = NativeUnlockGate.unlockAuthenticators(sdk,
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG,
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK,
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+            if (!NativeUnlockGate.canUnlock(sdk, BiometricManager.from(MainActivity.this)
+                    .canAuthenticate(authenticators), BiometricManager.BIOMETRIC_SUCCESS, () -> {
+                        KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+                        return keyguard != null && keyguard.isDeviceSecure();
+                    })) {
                 Log.w(TAG, "resume unlock unavailable; session remains locked (tap Unlock to retry)");
                 return false;
             }
