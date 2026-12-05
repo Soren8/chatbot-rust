@@ -302,12 +302,13 @@ pub async fn handle_delete_set(
         key,
     ) {
         Ok(s) => s,
-        Err(err) => {
+        Err(ResolveError::Rejected(err)) => {
             return build_json_response(
                 StatusCode::OK,
                 json!({"status": "error", "error": err}),
             );
         }
+        Err(ResolveError::Storage(err)) => return Err(history_error_to_http(err)),
     };
 
     if snap.is_default || snap.display_name == "default" {
@@ -323,7 +324,10 @@ pub async fn handle_delete_set(
         .unwrap_or(snap.version);
 
     match history.delete_set(username, snap.set_id, expected, key) {
-        Ok(()) => build_json_response(StatusCode::OK, json!({"status": "success"})),
+        Ok(()) => {
+            services.pending_tts().invalidate_owner_set(username, snap.set_id);
+            build_json_response(StatusCode::OK, json!({"status": "success"}))
+        }
         Err(HistoryError::Conflict { current_version }) => build_json_response(
             StatusCode::CONFLICT,
             json!({
@@ -391,7 +395,7 @@ pub async fn handle_rename_set(
         key,
     ) {
         Ok(s) => s,
-        Err(_) => {
+        Err(ResolveError::Rejected(_)) => {
             return build_json_response(
                 StatusCode::OK,
                 json!({
@@ -400,6 +404,7 @@ pub async fn handle_rename_set(
                 }),
             );
         }
+        Err(ResolveError::Storage(err)) => return Err(history_error_to_http(err)),
     };
 
     let expected = payload
@@ -588,9 +593,10 @@ pub async fn handle_history_pair(
             key,
         ) {
             Ok(id) => id,
-            Err(msg) => {
+            Err(ResolveError::Rejected(msg)) => {
                 return build_json_response(StatusCode::BAD_REQUEST, json!({"error": msg}));
             }
+            Err(ResolveError::Storage(err)) => return Err(history_error_to_http(err)),
         };
         if let Some(idx) = payload.image_index {
             return match history.load_image(username, set_id, pair_index, idx, key) {
@@ -614,10 +620,15 @@ pub async fn handle_history_pair(
                         }),
                     )
                 }
-                Err(_) => build_json_response(
+                Err(
+                    HistoryError::NotFound
+                    | HistoryError::Forbidden
+                    | HistoryError::InvalidInput(_),
+                ) => build_json_response(
                     StatusCode::NOT_FOUND,
                     json!({"error": "image not found"}),
                 ),
+                Err(err) => Err(history_error_to_http(err)),
             };
         }
         return match history.load_pair(username, set_id, pair_index, key) {
@@ -631,10 +642,13 @@ pub async fn handle_history_pair(
                     "assistant": assistant,
                 }),
             ),
-            Err(_) => build_json_response(
+            Err(
+                HistoryError::NotFound | HistoryError::Forbidden | HistoryError::InvalidInput(_),
+            ) => build_json_response(
                 StatusCode::NOT_FOUND,
                 json!({"error": "pair_index out of range"}),
             ),
+            Err(err) => Err(history_error_to_http(err)),
         };
     }
 
@@ -714,10 +728,10 @@ pub async fn handle_history_image(
             }
             build_image_response(mime, bytes)
         }
-        Err(_) => build_json_response(
-            StatusCode::NOT_FOUND,
-            json!({"error": "image not found"}),
-        ),
+        Err(HistoryError::NotFound | HistoryError::Forbidden | HistoryError::InvalidInput(_)) => {
+            build_json_response(StatusCode::NOT_FOUND, json!({"error": "image not found"}))
+        }
+        Err(err) => Err(history_error_to_http(err)),
     }
 }
 
@@ -803,9 +817,9 @@ fn resolve_set_id(
     set_id: Option<&str>,
     set_name: Option<&str>,
     key: &chatbot_core::enc_key::EncryptionKey,
-) -> Result<SetId, &'static str> {
+) -> Result<SetId, ResolveError> {
     if let Some(id_str) = set_id.filter(|s| !s.trim().is_empty()) {
-        return SetId::parse(id_str).map_err(|_| "invalid set_id");
+        return SetId::parse(id_str).map_err(|_| ResolveError::Rejected("invalid set_id"));
     }
     Ok(resolve_set(history, username, None, set_name, key)?.set_id)
 }
@@ -875,9 +889,10 @@ pub async fn handle_fork_set(
         key,
     ) {
         Ok(id) => id,
-        Err(msg) => {
+        Err(ResolveError::Rejected(msg)) => {
             return build_json_response(StatusCode::BAD_REQUEST, json!({"error": msg}));
         }
+        Err(ResolveError::Storage(err)) => return Err(history_error_to_http(err)),
     };
     let _source_permit = services.set_privacy().content(username, source_id).await;
     let expected = payload.expected_version.map(SetVersion);
@@ -918,28 +933,42 @@ pub async fn handle_fork_set(
     }
 }
 
+/// Set lookup failure: `Rejected` keeps each handler's existing user-facing
+/// response; `Storage` is a real history failure for `history_error_to_http`.
+enum ResolveError {
+    Rejected(&'static str),
+    Storage(HistoryError),
+}
+
+impl From<HistoryError> for ResolveError {
+    fn from(err: HistoryError) -> Self {
+        match err {
+            HistoryError::NotFound | HistoryError::Forbidden | HistoryError::InvalidInput(_) => {
+                ResolveError::Rejected("set not found")
+            }
+            other => ResolveError::Storage(other),
+        }
+    }
+}
+
 fn resolve_set(
     history: &HistoryService,
     username: &str,
     set_id: Option<&str>,
     set_name: Option<&str>,
     key: &chatbot_core::enc_key::EncryptionKey,
-) -> Result<chatbot_core::history::SetSummary, &'static str> {
+) -> Result<chatbot_core::history::SetSummary, ResolveError> {
     if let Some(id_str) = set_id.filter(|s| !s.trim().is_empty()) {
-        let id = SetId::parse(id_str).map_err(|_| "invalid set_id")?;
-        return history
-            .set_summary(username, id, key)
-            .map_err(|_| "set not found");
+        let id = SetId::parse(id_str).map_err(|_| ResolveError::Rejected("invalid set_id"))?;
+        return Ok(history.set_summary(username, id, key)?);
     }
     let name = set_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default");
-    match history.find_summary_by_display_name(username, name, key) {
-        Ok(Some(summary)) => Ok(summary),
-        Ok(None) if name == "default" => history
+    match history.find_summary_by_display_name(username, name, key)? {
+        Some(summary) => Ok(summary),
+        None if name == "default" => Ok(history
             .ensure_default_set_id(username, key)
-            .and_then(|id| history.set_summary(username, id, key))
-            .map_err(|_| "set not found"),
-        Ok(None) => Err("set not found"),
-        Err(_) => Err("set not found"),
+            .and_then(|id| history.set_summary(username, id, key))?),
+        None => Err(ResolveError::Rejected("set not found")),
     }
 }
 

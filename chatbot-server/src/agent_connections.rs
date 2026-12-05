@@ -312,21 +312,30 @@ pub async fn check(request: Request<Body>) -> Result<Response<Body>, HttpError> 
         return Err(map_connection(ConnectionError::Conflict { current_revision: revision }));
     }
     canonical(&policy, user, &credentials.base_url)?;
-    let _slot = check_slot(user)?;
+    let slot = check_slot(user)?;
     let user_owned = user.to_owned();
     let policy_owned = policy.clone();
     let deadline = Instant::now() + Duration::from_secs(10);
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
     let worker = tokio::task::spawn_blocking(move || {
+        // Held until the blocking check actually returns, not until the
+        // handler gives up waiting, so a user never exceeds two live checks.
+        let _slot = slot;
         agent_egress::OpenCodeClient::new(
             agent_egress::DeadlineResolver::new(deadline, worker_cancelled.clone()),
             agent_egress::HealthTransport::new(deadline, worker_cancelled),
         )
             .check(&policy_owned, &user_owned, &credentials.base_url, &credentials.username, &credentials.password)
     });
+    // A failed check replaces any earlier "reachable" observation for this revision.
+    let record_failure = || {
+        if let Err(err) = connections.record_check(user, key, id, revision, "unreachable".into(), None) {
+            tracing::debug!(?err, "agent connection check failure not recorded");
+        }
+    };
     let outcome = tokio::time::timeout(Duration::from_secs(10), worker).await
-        .map_err(|_| { cancelled.store(true, Ordering::Release); api_error(StatusCode::GATEWAY_TIMEOUT, "agent_timeout") })?
+        .map_err(|_| { cancelled.store(true, Ordering::Release); record_failure(); api_error(StatusCode::GATEWAY_TIMEOUT, "agent_timeout") })?
         .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "agent_unavailable"))?;
     // Never publish a check result against a removed or rotated record. Policy
     // may also have changed while the network request was outstanding.
@@ -335,7 +344,7 @@ pub async fn check(request: Request<Body>) -> Result<Response<Body>, HttpError> 
         return Err(map_connection(ConnectionError::Conflict { current_revision: current }));
     }
     canonical(&app_config().external_connections, user, &current_credentials.base_url)?;
-    let version = outcome.map_err(map_check)?;
+    let version = outcome.map_err(|err| { record_failure(); map_check(err) })?;
     let observation = connections.record_check(user, key, id, revision, "reachable".into(), Some(version.clone())).map_err(map_connection)?;
     json_response(StatusCode::OK, json!({"status":"reachable","version":version,"checked_at":observation.checked_at}))
 }
