@@ -4,13 +4,14 @@
 //! redb handles, raw keys, and free-form blob writes are not exposed.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dashmap::DashMap;
 use once_cell::sync::OnceCell;
 use thiserror::Error;
-use tracing::error;
+use tracing::{error, warn};
 
 use super::cache::SetCache;
 use super::migration;
@@ -34,15 +35,21 @@ struct ForkSource {
 }
 
 /// Serializes create/rename uniqueness checks per user (names live only in ciphertext).
-fn name_mutation_locks() -> &'static DashMap<String, Mutex<()>> {
-    static LOCKS: OnceLock<DashMap<String, Mutex<()>>> = OnceLock::new();
+fn name_mutation_locks() -> &'static DashMap<String, Arc<Mutex<()>>> {
+    static LOCKS: OnceLock<DashMap<String, Arc<Mutex<()>>>> = OnceLock::new();
     LOCKS.get_or_init(DashMap::new)
 }
 
 /// Per-set lock for v1→v2 chunk migrate. Store helpers must not take this lock.
-fn migrate_locks() -> &'static DashMap<SetId, Mutex<()>> {
-    static LOCKS: OnceLock<DashMap<SetId, Mutex<()>>> = OnceLock::new();
+fn migrate_locks() -> &'static DashMap<SetId, Arc<Mutex<()>>> {
+    static LOCKS: OnceLock<DashMap<SetId, Arc<Mutex<()>>>> = OnceLock::new();
     LOCKS.get_or_init(DashMap::new)
+}
+
+/// The mutex for `key`, cloned out so the map's shard lock is released
+/// before the caller locks it.
+pub(super) fn keyed_lock<K: Eq + Hash>(map: &DashMap<K, Arc<Mutex<()>>>, key: K) -> Arc<Mutex<()>> {
+    Arc::clone(&map.entry(key).or_default())
 }
 
 /// Errors returned by [`HistoryService`]. Map to HTTP in the server layer.
@@ -215,10 +222,8 @@ impl HistoryService {
         if meta.blob_format.is_chunked() {
             return Ok(());
         }
-        let lock_entry = migrate_locks()
-            .entry(set_id)
-            .or_insert_with(|| Mutex::new(()));
-        let _guard = lock_entry
+        let lock = keyed_lock(migrate_locks(), set_id);
+        let _guard = lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match self.store.migrate_set_to_chunks(user, set_id, key) {
@@ -241,21 +246,36 @@ impl HistoryService {
         key: &EncryptionKey,
     ) -> Result<Arc<LogicalSnapshot>, HistoryError> {
         self.ensure_chunked(user, set_id, key)?;
-        match self.store.load_meta(user, set_id) {
-            Ok(meta) => {
-                if let Some(cached) = self
-                    .cache
-                    .get_snapshot_if_version(user, set_id, meta.version)
-                {
-                    // The cache is plaintext: authenticate this request's key
-                    // against the sealed, version-bound manifest before using it.
-                    self.store.load_manifest(user, set_id, meta.version, key)?;
-                    return Ok(cached);
-                }
-            }
+        let version = match self.store.load_meta(user, set_id) {
+            Ok(meta) => meta.version,
             Err(StoreError::NotFound) => return Err(HistoryError::NotFound),
             Err(StoreError::Forbidden) => return Err(HistoryError::Forbidden),
             Err(err) => return Err(err.into()),
+        };
+        self.load_snapshot_at(user, set_id, version, key)
+    }
+
+    /// Cached snapshot at `version` (the meta version just read), otherwise a
+    /// fresh durable load.
+    fn load_snapshot_at(
+        &self,
+        user: &str,
+        set_id: SetId,
+        version: SetVersion,
+        key: &EncryptionKey,
+    ) -> Result<Arc<LogicalSnapshot>, HistoryError> {
+        if let Some(cached) = self.cache.get_snapshot_if_version(user, set_id, version) {
+            // The cache is plaintext: authenticate this request's key
+            // against the sealed, version-bound manifest before using it.
+            match self.store.load_manifest(user, set_id, version, key) {
+                Ok(_) => return Ok(cached),
+                // A commit between the meta read and this check rebinds the
+                // manifest to a newer version; reload instead of reporting a
+                // bad key.
+                Err(StoreError::DecryptFailed)
+                    if self.store.load_meta(user, set_id)?.version != version => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         let snap = Arc::new(self.store.load_logical(user, set_id, key)?);
         self.remember(user, Arc::clone(&snap));
@@ -549,10 +569,8 @@ impl HistoryService {
         let user = normalise_user(user)?;
         self.ensure_migrated(&user, key)?;
 
-        let lock_entry = name_mutation_locks()
-            .entry(user.clone())
-            .or_insert_with(|| Mutex::new(()));
-        let _guard = lock_entry
+        let lock = keyed_lock(name_mutation_locks(), user.clone());
+        let _guard = lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -633,10 +651,8 @@ impl HistoryService {
             return Err(HistoryError::InvalidInput("pair_index out of range"));
         }
 
-        let lock_entry = name_mutation_locks()
-            .entry(user.clone())
-            .or_insert_with(|| Mutex::new(()));
-        let _guard = lock_entry
+        let lock = keyed_lock(name_mutation_locks(), user.clone());
+        let _guard = lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -779,9 +795,7 @@ impl HistoryService {
         let now = self.receipt_clock.now_secs();
         let user = normalise_user(user)?;
         self.ensure_migrated(&user, key)?;
-        let lock = name_mutation_locks()
-            .entry(user.clone())
-            .or_insert_with(|| Mutex::new(()));
+        let lock = keyed_lock(name_mutation_locks(), user.clone());
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(receipt) = self.store.fork_receipt(&user, request, key, now)? {
             if !receipt.matches(request) {
@@ -870,10 +884,8 @@ impl HistoryService {
         // Serialize with the other per-user name mutations. Migration remains
         // outside this lock, and creation below goes straight to the store so
         // this non-reentrant mutex is not reacquired through `create_set`.
-        let lock_entry = name_mutation_locks()
-            .entry(user.clone())
-            .or_insert_with(|| Mutex::new(()));
-        let _guard = lock_entry
+        let lock = keyed_lock(name_mutation_locks(), user.clone());
+        let _guard = lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -909,12 +921,23 @@ impl HistoryService {
     ) -> Option<String> {
         let user = normalise_user(user).ok()?;
         if fidelity == ImageFidelity::Thumb {
-            if let Ok(Some((mime, bytes))) = self.store.load_thumb_by_id(&user, set_id, image_id, key) {
-                return Some(encode_data_url(&mime, &bytes));
+            match self.store.load_thumb_by_id(&user, set_id, image_id, key) {
+                Ok(Some((mime, bytes))) => return Some(encode_data_url(&mime, &bytes)),
+                Ok(None) | Err(StoreError::NotFound) => {}
+                Err(err) => warn!(
+                    %set_id, %image_id, ?err,
+                    "stored thumbnail unreadable; falling back to full image"
+                ),
             }
         }
-        let image = self.store.load_image_by_id(&user, set_id, image_id, key).ok()??;
-        Some(encode_data_url(&image.mime, &image.bytes))
+        match self.store.load_image_by_id(&user, set_id, image_id, key) {
+            Ok(Some(image)) => Some(encode_data_url(&image.mime, &image.bytes)),
+            Ok(None) | Err(StoreError::NotFound) => None,
+            Err(err) => {
+                warn!(%set_id, %image_id, ?err, "stored image unreadable");
+                None
+            }
+        }
     }
 
     /// Replace `[IMAGE:img:…]` refs in one stored message with full-resolution
@@ -951,10 +974,8 @@ impl HistoryService {
         let user = normalise_user(user)?;
         self.ensure_migrated(&user, key)?;
 
-        let lock_entry = name_mutation_locks()
-            .entry(user.clone())
-            .or_insert_with(|| Mutex::new(()));
-        let _guard = lock_entry
+        let lock = keyed_lock(name_mutation_locks(), user.clone());
+        let _guard = lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -1057,19 +1078,16 @@ impl HistoryService {
                 current_version: snap_ref.version,
             });
         }
-        let mut next = ops::append_pair(snap_ref, user_msg, assistant_msg)?;
-        self.auto_name_first_turn(
+        let next = ops::append_pair(snap_ref, user_msg, assistant_msg)?;
+        self.commit_first_turn(
             &user,
+            expected,
             snap_ref.history.is_empty(),
-            snap_ref.set_id,
             &snap_ref.display_name,
             user_msg,
+            next,
             key,
-            &mut next,
-        )?;
-        let (v, committed) = self.commit(&user, expected, next, key)?;
-        self.remember(&user, committed);
-        Ok(v)
+        )
     }
 
     /// Commit chat finalize from an immutable prepare capture (ignores live cache content).
@@ -1083,54 +1101,62 @@ impl HistoryService {
     ) -> Result<SetVersion, HistoryError> {
         let user = normalise_user(user)?;
         self.ensure_migrated(&user, key)?;
-        let mut next = ops::apply_chat_append(capture, user_msg, assistant_msg)?;
+        let next = ops::apply_chat_append(capture, user_msg, assistant_msg)?;
         // First message in an auto placeholder (`New Chat`) adopts a contextual
         // name in the same CAS commit — one version bump, no extra round-trip.
-        self.auto_name_first_turn(
+        self.commit_first_turn(
             &user,
+            capture.version,
             capture.history.is_empty(),
-            capture.set_id,
             &capture.display_name,
             user_msg,
+            next,
             key,
-            &mut next,
-        )?;
-        let (v, committed) = self
-            .commit(&user, capture.version, next, key)?;
-        self.remember(&user, committed);
-        Ok(v)
+        )
     }
 
-    fn auto_name_first_turn(
+    /// Commit an append, renaming an auto placeholder set after its first
+    /// message. The rename's uniqueness check and commit run under the user's
+    /// name lock, like create/rename/fork; callers must not hold it.
+    fn commit_first_turn(
         &self,
         user: &str,
+        expected: SetVersion,
         history_is_empty: bool,
-        set_id: SetId,
         display_name: &str,
         user_msg: &str,
+        mut next: SetSnapshot,
         key: &EncryptionKey,
-        next: &mut SetSnapshot,
-    ) -> Result<(), HistoryError> {
-        if history_is_empty && ops::is_auto_placeholder_name(display_name) {
-            let derived = ops::derive_chat_name_from_message(user_msg);
-            if derived != display_name
+    ) -> Result<SetVersion, HistoryError> {
+        let derived = Some(ops::derive_chat_name_from_message(user_msg)).filter(|derived| {
+            history_is_empty
+                && ops::is_auto_placeholder_name(display_name)
+                && derived != display_name
                 && !derived.eq_ignore_ascii_case("default")
-                && !ops::is_auto_placeholder_name(&derived)
-            {
-                let existing = self
-                    .list_sets(user, key)?
-                    .into_iter()
-                    .filter(|s| s.set_id != set_id)
-                    .map(|s| s.display_name)
-                    .collect::<Vec<_>>();
-                next.display_name = if existing.iter().any(|e| e == &derived) {
-                    ops::dedup_name(&derived, |c| existing.iter().any(|e| e == c))
-                } else {
-                    derived
-                };
-            }
+                && !ops::is_auto_placeholder_name(derived)
+        });
+        let name_lock = derived
+            .as_ref()
+            .map(|_| keyed_lock(name_mutation_locks(), user.to_owned()));
+        let _guard = name_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        if let Some(derived) = derived {
+            let existing = self
+                .list_sets(user, key)?
+                .into_iter()
+                .filter(|s| s.set_id != next.set_id)
+                .map(|s| s.display_name)
+                .collect::<Vec<_>>();
+            next.display_name = if existing.iter().any(|e| e == &derived) {
+                ops::dedup_name(&derived, |c| existing.iter().any(|e| e == c))
+            } else {
+                derived
+            };
         }
-        Ok(())
+        let (v, committed) = self.commit(user, expected, next, key)?;
+        self.remember(user, committed);
+        Ok(v)
     }
 
     /// Commit regenerate/edit from prepare capture.
@@ -1251,17 +1277,6 @@ impl HistoryService {
         self.store
             .test_remove_name_blob(user, set_id)
             .map_err(HistoryError::from)
-    }
-
-    /// Build a prepare capture from durable state (source of truth).
-    pub fn prepare_capture(
-        &self,
-        user: &str,
-        set_id: SetId,
-        key: &EncryptionKey,
-    ) -> Result<PrepareCapture, HistoryError> {
-        let snap = self.load(user, set_id, key)?;
-        Ok(PrepareCapture::from_snapshot(&snap))
     }
 }
 
@@ -2460,4 +2475,171 @@ mod tests {
         assert_eq!(svc.store.test_blob_rows().unwrap(), [0; 5]);
     }
 
+    /// Service whose `ensure_default_set_id` signals `entered` and then blocks,
+    /// holding the user's name lock, until `release` fires.
+    fn audit_api_blocking_default_service(
+        path: &Path,
+    ) -> (HistoryService, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        use std::sync::mpsc;
+        let mut svc = HistoryService::open_ephemeral(path).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        svc.default_set_after_check = Some(Arc::new(move || {
+            let _ = entered_tx.lock().unwrap().send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+        (svc, entered_rx, release_tx)
+    }
+
+    #[test]
+    fn audit_api_name_lock_does_not_block_other_user_on_same_shard() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        const WAIT: Duration = Duration::from_secs(5);
+        let holder = "audit-shard-holder".to_owned();
+        // A user whose map entry lives in the same DashMap shard as `holder`.
+        let peer = {
+            let _held = name_mutation_locks().entry(holder.clone()).or_default();
+            (0..100_000)
+                .map(|i| format!("audit-shard-peer-{i}"))
+                .find(|c| name_mutation_locks().try_entry(c.clone()).is_none())
+                .expect("a key on the holder's shard")
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, entered_rx, release_tx) =
+            audit_api_blocking_default_service(&dir.path().join("shard.redb"));
+        let svc = Arc::new(svc);
+        let key = Arc::new(key());
+
+        let (svc1, key1) = (Arc::clone(&svc), Arc::clone(&key));
+        let first = thread::spawn(move || svc1.ensure_default_set_id(&holder, &key1));
+        if entered_rx.recv_timeout(WAIT).is_err() {
+            let _ = release_tx.send(());
+            let _ = first.join();
+            panic!("holder did not reach the name-lock seam");
+        }
+
+        let (svc2, key2) = (Arc::clone(&svc), Arc::clone(&key));
+        let (done_tx, done_rx) = mpsc::channel();
+        let second = thread::spawn(move || {
+            let result = svc2.create_set(&peer, "work", &key2);
+            let _ = done_tx.send(());
+            result
+        });
+        let peer_finished_while_held = done_rx.recv_timeout(WAIT).is_ok();
+        release_tx.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        assert!(
+            peer_finished_while_held,
+            "another user's name lock on the same shard blocked behind the holder"
+        );
+    }
+
+    #[test]
+    fn audit_api_auto_naming_waits_for_user_name_lock() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        const WAIT: Duration = Duration::from_secs(5);
+        const HELD: Duration = Duration::from_secs(2);
+        let user = "audit-autoname";
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, entered_rx, release_tx) =
+            audit_api_blocking_default_service(&dir.path().join("autoname.redb"));
+        let svc = Arc::new(svc);
+        let key = Arc::new(key());
+        let placeholder = svc.create_set(user, "", &key).unwrap();
+        assert!(ops::is_auto_placeholder_name(&placeholder.display_name));
+
+        let (svc1, key1) = (Arc::clone(&svc), Arc::clone(&key));
+        let first = thread::spawn(move || svc1.ensure_default_set_id(user, &key1));
+        if entered_rx.recv_timeout(WAIT).is_err() {
+            let _ = release_tx.send(());
+            let _ = first.join();
+            panic!("holder did not reach the name-lock seam");
+        }
+
+        let (svc2, key2) = (Arc::clone(&svc), Arc::clone(&key));
+        let (done_tx, done_rx) = mpsc::channel();
+        let second = thread::spawn(move || {
+            let result = svc2.append_pair(
+                user,
+                placeholder.set_id,
+                placeholder.version,
+                "Plan a trip to Rome",
+                "Sure",
+                &key2,
+            );
+            let _ = done_tx.send(());
+            result
+        });
+        let renamed_while_held = done_rx.recv_timeout(HELD).is_ok();
+        release_tx.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert_eq!(second.join().unwrap().unwrap(), SetVersion(2));
+        assert!(
+            !renamed_while_held,
+            "auto-naming committed a name while another name mutation held the user's lock"
+        );
+        let names: Vec<_> = svc
+            .list_sets(user, &key)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.display_name)
+            .collect();
+        assert!(names.iter().any(|n| n == "Plan a trip to Rome"), "{names:?}");
+    }
+
+    #[test]
+    fn audit_api_cached_load_survives_commit_after_meta_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = HistoryService::open_ephemeral(dir.path().join("stale.redb")).unwrap();
+        let key = key();
+        let user = "audit-stale";
+        let created = svc.create_set(user, "work", &key).unwrap();
+        let v2 = svc
+            .append_pair(user, created.set_id, created.version, "q1", "a1", &key)
+            .unwrap();
+        // The caller read meta at v2 (cached); a concurrent commit lands
+        // before it authenticates the cached snapshot against the manifest.
+        let current = svc
+            .store
+            .load_logical(user, created.set_id, &key)
+            .unwrap()
+            .into_snapshot();
+        let next = ops::append_pair(&current, "q2", "a2").unwrap();
+        svc.store
+            .commit_snapshot_known(user, v2, next, &key, None)
+            .unwrap();
+
+        let snap = svc
+            .load_snapshot_at(user, created.set_id, v2, &key)
+            .expect("a moved version must not surface as DecryptFailed");
+        assert_eq!(snap.as_snapshot().version, SetVersion(3));
+        assert_eq!(snap.as_snapshot().history.len(), 2);
+    }
+
+    #[test]
+    fn audit_api_cached_load_wrong_key_is_still_decrypt_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = HistoryService::open_ephemeral(dir.path().join("wrongkey.redb")).unwrap();
+        let key = key();
+        let wrong = EncryptionKey::from_header_value(&fernet::Fernet::generate_key()).unwrap();
+        let user = "audit-wrongkey";
+        let created = svc.create_set(user, "work", &key).unwrap();
+        let v2 = svc
+            .append_pair(user, created.set_id, created.version, "q1", "a1", &key)
+            .unwrap();
+        let err = svc
+            .load_snapshot_at(user, created.set_id, v2, &wrong)
+            .unwrap_err();
+        assert!(matches!(err, HistoryError::DecryptFailed), "{err:?}");
+    }
 }

@@ -4,7 +4,7 @@
 //! This file only orchestrates import into the sealed redb store.
 
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dashmap::DashMap;
 use tracing::{info, warn};
@@ -14,11 +14,12 @@ use crate::legacy_sets_json::{
     EncryptionMode, LegacySetsStore, PersistenceError, MIGRATED_BAK_FILENAME,
 };
 
+use super::api::keyed_lock;
 use super::store::{ImportSet, RedbHistoryStore, StoreError};
 use super::types::SetId;
 
-fn migration_locks() -> &'static DashMap<String, Mutex<()>> {
-    static LOCKS: OnceLock<DashMap<String, Mutex<()>>> = OnceLock::new();
+fn migration_locks() -> &'static DashMap<String, Arc<Mutex<()>>> {
+    static LOCKS: OnceLock<DashMap<String, Arc<Mutex<()>>>> = OnceLock::new();
     LOCKS.get_or_init(DashMap::new)
 }
 
@@ -38,10 +39,8 @@ pub fn ensure_user_migrated(
         return Ok(());
     }
 
-    let lock_entry = migration_locks()
-        .entry(user.to_owned())
-        .or_insert_with(|| Mutex::new(()));
-    let _guard = lock_entry
+    let lock = keyed_lock(migration_locks(), user.to_owned());
+    let _guard = lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
