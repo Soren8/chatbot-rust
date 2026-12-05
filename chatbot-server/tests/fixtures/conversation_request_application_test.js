@@ -773,6 +773,7 @@ async function scenarioVoiceSttReplay() {
     isActive: () => true,
     isLiveVoiceBinding: () => true,
     getSttAbort: () => null,
+    createAbortController: () => new AbortController(),
     now: () => 1000,
     nativeAudio: { NATIVE_MIC_SAMPLE_RATE: 16000,
       encodeAudioForStt: async () => ({ blob: { size: 100 }, filename: 'capture.wav' }) },
