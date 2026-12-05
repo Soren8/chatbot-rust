@@ -87,8 +87,10 @@ public final class CredentialCookies {
     }
 
     /** Cookie value string for injecting a sealed credential into the jar. */
-    public static String injectCookieValue(String name, String value) {
-        return name + "=" + value + "; Path=/; SameSite=Strict; HttpOnly";
+    public static String injectCookieValue(String name, String value, String originUrl) {
+        String cookie = name + "=" + value + "; Path=/; SameSite=Strict; HttpOnly";
+        boolean https = originUrl != null && originUrl.regionMatches(true, 0, "https://", 0, 8);
+        return https ? cookie + "; Secure" : cookie;
     }
 
     /** Cookie value string for expiring one cookie name out of the jar. */

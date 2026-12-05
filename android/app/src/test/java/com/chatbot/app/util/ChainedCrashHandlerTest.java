@@ -47,4 +47,20 @@ public class ChainedCrashHandlerTest {
                 .uncaughtException(thread, crash);
         assertEquals(List.of("upload"), calls);
     }
+
+    @Test
+    public void repeatedActivityCreationInstallsTheProcessHandlerOnce() {
+        Thread.UncaughtExceptionHandler original = Thread.getDefaultUncaughtExceptionHandler();
+        try {
+            Thread.setDefaultUncaughtExceptionHandler((t, e) -> calls.add("system"));
+            for (int created = 0; created < 3; created++) {
+                ChainedCrashHandler.installOnce(List.of((t, e) -> calls.add("upload")));
+            }
+            Thread.getDefaultUncaughtExceptionHandler().uncaughtException(thread, crash);
+            assertEquals("one crash uploads once, then reaches the system handler",
+                    List.of("upload", "system"), calls);
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original);
+        }
+    }
 }

@@ -59,7 +59,17 @@ public final class CredentialSealedStorageTest {
     public void injectionAndExpiryFormats() {
         assertEquals("injection format must match unlock path",
                 "remember-alice=A1; Path=/; SameSite=Strict; HttpOnly",
-                CredentialCookies.injectCookieValue("remember-alice", "A1"));
+                CredentialCookies.injectCookieValue("remember-alice", "A1", "http://10.0.2.2:80"));
+        assertEquals("https origins keep the Secure attribute the server sets",
+                "enc_key-alice=K1; Path=/; SameSite=Strict; HttpOnly; Secure",
+                CredentialCookies.injectCookieValue("enc_key-alice", "K1",
+                        "https://desktop-1.example.ts.net"));
+        assertEquals("scheme match is case-insensitive",
+                "remember-alice=A1; Path=/; SameSite=Strict; HttpOnly; Secure",
+                CredentialCookies.injectCookieValue("remember-alice", "A1", "HTTPS://Host.example"));
+        assertEquals("plain-http origins cannot store Secure cookies",
+                "remember-alice=A1; Path=/; SameSite=Strict; HttpOnly",
+                CredentialCookies.injectCookieValue("remember-alice", "A1", "http://lan-host:8080"));
         assertEquals("expiry format must match purge path",
                 "enc_key-alice=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
                 CredentialCookies.expiredCookieValue("enc_key-alice"));
