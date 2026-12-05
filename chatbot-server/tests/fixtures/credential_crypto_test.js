@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('credential_crypto_test');
 // Behavior contract for static/credential-crypto.js: derivation/wrap/PRF
 // algorithms with explicit env dependencies. Exercised through the stable
 // UMD import against deterministic Node WebCrypto with explicit literal
@@ -248,4 +249,4 @@ const cases = [
   } else {
     console.error('credential crypto: derive/wrap/prf contract holds');
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})().then(done).catch((error) => { console.error(error); process.exitCode = 1; });

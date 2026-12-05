@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('page_agent_connections_test');
 // The real static/agent-connections.js stays inert unless the server enabled
 // connections for this account: no DOM wiring and no requests.
 const assert = require('node:assert/strict');
@@ -47,7 +48,7 @@ function run(appData) {
   assert.equal(health[1], 'Reachable (version 1.2.3)' + stamp, 'reachable check');
   assert.equal(health[2], 'Last check failed' + stamp, 'failed check is not shown as never checked');
   console.log('PASS connection health distinguishes failed checks from never checked');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().then(done).catch(error => { console.error(error); process.exitCode = 1; });
 
 // Renders the connections list for `records` and returns each card's health line.
 async function renderHealth(records) {

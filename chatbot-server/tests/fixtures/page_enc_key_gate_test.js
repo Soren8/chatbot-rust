@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('page_enc_key_gate_test');
 // Chat load gate through the real static/enc-key-gate.js: repeated automatic
 // failures stop instead of looping; a user retry starts over.
 const assert = require('node:assert/strict');
@@ -117,4 +118,4 @@ test('unavailable session storage does not block loading', async () => {
     console.error('enc-key gate FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
   }
-})();
+})().then(done);

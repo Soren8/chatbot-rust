@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('activity_sync_test');
 const assert = require('assert');
 const fs = require('fs');
 const vm = require('vm');
@@ -420,4 +421,4 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   assert.equal(c.ch.events.map(e => e.seq).join(','), '1,2,3,4');
   assert.ok(c.ops.sets > setsAtReconcile, 'a line after the reconcile await re-arms the stall timer');
   console.log('PASS stall timer re-armed after reconcile await within a chunk');
-})().catch(e => { console.error(e); process.exitCode = 1; });
+})().then(done).catch(e => { console.error(e); process.exitCode = 1; });

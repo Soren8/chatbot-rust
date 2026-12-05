@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('voice_lifecycle_test');
 // Behavior contract for static/voice-lifecycle.js: SINGLE owned voice
 // lifecycle for desktop + native TTS (currentAudio/Button, desktop session,
 // sessionActive/playing, bargeFrames, cooldown, native-generation stale
@@ -575,4 +576,4 @@ function harness(opts) {
   }
 
   console.error('voice-lifecycle: stale guards, cooldown, barge gates, barge pause and owner isolation hold');
-})().catch((e) => { console.error(e); process.exitCode = 1; });
+})().then(done).catch((e) => { console.error(e); process.exitCode = 1; });

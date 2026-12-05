@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('credential_metadata_test');
 // Behavior contract for static/credential-metadata.js: per-account cached
 // login slot-metadata policy. Pure policy only — no IndexedDB, no window,
 // no key material — exercised through the stable UMD import with explicit
@@ -148,4 +149,4 @@ const cases = [
   } else {
     console.error('credential metadata: slot naming/listing/touch contract holds');
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})().then(done).catch((error) => { console.error(error); process.exitCode = 1; });
