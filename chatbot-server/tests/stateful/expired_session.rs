@@ -54,8 +54,8 @@ llms:
         .await
         .expect("POST /chat response");
 
-    // BEFORE FIX: This would return 200 OK (guest session created on the fly)
-    // AFTER FIX: This should return 401 Unauthorized because guests cannot use custom sets
+    // A request without a valid session must not get a guest session created
+    // on the fly: guests cannot use custom sets, so this is 401 Unauthorized.
     assert_eq!(
         response.status(), 
         StatusCode::UNAUTHORIZED, 

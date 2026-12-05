@@ -60,26 +60,49 @@ pub fn init_logging() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
     use super::*;
 
-    #[test]
-    fn parse_log_format_defaults_to_plain() {
-        let previous = env::var("LOG_FORMAT").ok();
-        env::remove_var("LOG_FORMAT");
-        assert_eq!(parse_log_format(), LogFormat::Plain);
-        if let Some(value) = previous {
-            env::set_var("LOG_FORMAT", value);
+    static LOG_FORMAT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds the module lock and restores `LOG_FORMAT` on drop, so parallel
+    /// tests never observe each other's value, even after a failed assert.
+    struct LogFormatEnv {
+        previous: Option<String>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl LogFormatEnv {
+        fn set(value: Option<&str>) -> Self {
+            let lock = LOG_FORMAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = env::var("LOG_FORMAT").ok();
+            match value {
+                Some(value) => env::set_var("LOG_FORMAT", value),
+                None => env::remove_var("LOG_FORMAT"),
+            }
+            Self { previous, _lock: lock }
+        }
+    }
+
+    impl Drop for LogFormatEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => env::set_var("LOG_FORMAT", value),
+                None => env::remove_var("LOG_FORMAT"),
+            }
         }
     }
 
     #[test]
+    fn parse_log_format_defaults_to_plain() {
+        let _env = LogFormatEnv::set(None);
+        assert_eq!(parse_log_format(), LogFormat::Plain);
+    }
+
+    #[test]
     fn parse_log_format_accepts_json() {
-        let previous = env::var("LOG_FORMAT").ok();
-        env::set_var("LOG_FORMAT", "JSON");
+        let _env = LogFormatEnv::set(Some("JSON"));
         assert_eq!(parse_log_format(), LogFormat::Json);
-        match previous {
-            Some(value) => env::set_var("LOG_FORMAT", value),
-            None => env::remove_var("LOG_FORMAT"),
-        }
     }
 }

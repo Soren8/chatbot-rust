@@ -14,6 +14,8 @@ mod common;
 
 mod account_privacy_ui;
 mod activity_sync;
+mod audit_tests_generations;
+mod audit_tests_idor;
 mod browser_glue;
 mod chat_renderer_boundary;
 mod client_log_reporting;

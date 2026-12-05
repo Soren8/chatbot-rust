@@ -10,7 +10,7 @@ use chatbot_core::{
     session_identity::HttpSessionStore,
 };
 use chatbot_server::{
-    build_router, build_router_with_services,
+    build_router_with_services,
     generation_deps::GenerationDeps,
     identity::RequestIdentity,
     policy::{RatePolicy, TtsPolicy, TtsSynthesis},
@@ -19,13 +19,16 @@ use chatbot_server::{
 };
 use tower::ServiceExt;
 
+use crate::common;
+
 #[tokio::test]
 async fn serves_static_files_from_configured_root() {
     let temp_dir = tempfile::tempdir().unwrap();
     let css_path = temp_dir.path().join("style.css");
     std::fs::write(&css_path, "body { color: red; }").unwrap();
 
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
     let response = app
         .clone()
         .oneshot(
@@ -54,7 +57,8 @@ async fn serves_static_files_from_configured_root() {
 #[tokio::test]
 async fn serves_placeholder_favicon() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
 
     let response = app
         .oneshot(
@@ -72,7 +76,8 @@ async fn serves_placeholder_favicon() {
 #[tokio::test]
 async fn rejects_dotfiles_and_sensitive_paths() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
 
     for path in ["/.env", "/.config.yml"] {
         let response = app
@@ -95,7 +100,8 @@ async fn rejects_dotfiles_and_sensitive_paths() {
 #[tokio::test]
 async fn blocks_static_directory_traversal() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
 
     for path in [
         "/static/../.env",
