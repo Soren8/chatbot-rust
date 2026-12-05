@@ -455,7 +455,17 @@ pub(crate) async fn handle_chat_legacy(request: Request<Body>) -> Result<Respons
         }
     };
 
-    let prepared = chat::prepare_chat_messages(&context, payload.message.as_str());
+    // Image decode/resize and stored-image decryption are blocking work.
+    let message = payload.message.clone();
+    let (context, prepared) = tokio::task::spawn_blocking(move || {
+        let prepared = chat::prepare_chat_messages(&context, &message);
+        (context, prepared)
+    })
+    .await
+    .map_err(|err| {
+        error!(?err, "chat prompt preparation task failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "prompt preparation failed")
+    })?;
 
     if prepared.was_truncated() {
         debug!(

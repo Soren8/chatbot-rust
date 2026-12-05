@@ -12,6 +12,8 @@ use crate::providers::messages::ChatMessagePayload;
 use crate::providers::openai::{OpenAiProvider, ToolStreamChunk};
 
 const MAX_SEARCH_RESULT_LEN: usize = 8_000;
+/// Brave searches executed per model round; further calls are ignored.
+const MAX_SEARCH_CALLS_PER_ROUND: usize = 3;
 
 fn truncate_search_result(result: String) -> String {
     if result.len() > MAX_SEARCH_RESULT_LEN {
@@ -199,11 +201,19 @@ pub async fn search_augmented_stream(
         let mut augmented = messages;
         let mut any_results = false;
 
-        for tool_call in tool_calls {
-            if tool_call.name != "brave_web_search" {
-                continue;
-            }
+        let search_calls: Vec<_> = tool_calls
+            .into_iter()
+            .filter(|call| call.name == "brave_web_search")
+            .collect();
+        if search_calls.len() > MAX_SEARCH_CALLS_PER_ROUND {
+            warn!(
+                requested = search_calls.len(),
+                executed = MAX_SEARCH_CALLS_PER_ROUND,
+                "ignoring excess brave_web_search calls"
+            );
+        }
 
+        for tool_call in search_calls.into_iter().take(MAX_SEARCH_CALLS_PER_ROUND) {
             let query = tool_call
                 .arguments
                 .get("query")

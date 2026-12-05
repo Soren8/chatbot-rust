@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use once_cell::sync::OnceCell;
 use reqwest::Client;
@@ -24,10 +26,18 @@ struct GroundingItem {
 /// Public Brave Search API base; `search_providers.brave.base_url` overrides it.
 const DEFAULT_BASE_URL: &str = "https://api.search.brave.com/res/v1";
 
+/// Whole-request bound so a stalled Brave upstream cannot hold a generation.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 static HTTP_CLIENT: OnceCell<Client> = OnceCell::new();
 
 fn http_client() -> &'static Client {
-    HTTP_CLIENT.get_or_init(Client::new)
+    HTTP_CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .expect("Brave HTTP client")
+    })
 }
 
 #[derive(Clone)]
