@@ -122,7 +122,7 @@ fn two_stores_isolate_bootstrap_lookup_login_logout_lifecycle() {
 
     assert_eq!(
         store_b.rate_limit_identity(Some(&login_header)),
-        Some(format!("guest:{login_value}")),
+        None,
         "peer store must treat the login cookie as unknown"
     );
     let foreign_login = store_b
@@ -157,7 +157,7 @@ fn two_stores_isolate_bootstrap_lookup_login_logout_lifecycle() {
 
     assert_eq!(
         store_a.rate_limit_identity(Some(&login_header)),
-        Some(format!("guest:{login_value}")),
+        None,
         "the logged-in cookie is revoked after logout"
     );
     let recycled = store_a
@@ -287,11 +287,11 @@ fn rate_limit_identity_is_noncreating_and_store_scoped() {
     let unknown = "session=mod003-unknown-cookie";
     assert_eq!(
         store_a.rate_limit_identity(Some(unknown)),
-        Some("guest:mod003-unknown-cookie".to_string())
+        None
     );
     assert_eq!(
         store_a.rate_limit_identity(Some(unknown)),
-        Some("guest:mod003-unknown-cookie".to_string())
+        None
     );
 
     // Proof nothing was created: validation still misses and bootstrap mints
@@ -332,12 +332,12 @@ fn rate_limit_identity_is_noncreating_and_store_scoped() {
 
     assert_eq!(
         store_b.rate_limit_identity(Some(&login_header)),
-        Some(format!("guest:{login_value}")),
+        None,
         "peer store must treat the login cookie as unknown"
     );
     assert_eq!(
         store_b.rate_limit_identity(Some(&known_header)),
-        Some(format!("guest:{}", cookie_value(&bootstrap.set_cookie))),
+        None,
         "peer store must treat the guest cookie as unknown"
     );
 }

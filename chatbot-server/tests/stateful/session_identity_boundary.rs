@@ -161,7 +161,7 @@ fn login_rotates_cookie_and_binds_username() {
     );
     assert_eq!(
         rate_limit_identity(Some(&guest_header)),
-        Some(format!("guest:{guest_value}"))
+        None
     );
     let recycled = session_context(Some(&guest_header)).expect("old cookie context");
     assert_ne!(recycled.session_id, "mod002_alice");
@@ -201,12 +201,12 @@ fn logout_rotates_logged_in_cookie_to_fresh_guest() {
     // The logged-in cookie is revoked.
     assert_eq!(
         rate_limit_identity(Some(&login_header)),
-        Some(format!("guest:{login_value}"))
+        None
     );
 }
 
 #[test]
-fn rate_limit_identity_is_noncreating_and_maps_unknown_to_cookie_key() {
+fn rate_limit_identity_is_noncreating_and_ignores_unknown_cookie() {
     common::init_tracing();
     let _guard = common::test_lock();
     let _workspace = setup();
@@ -216,12 +216,12 @@ fn rate_limit_identity_is_noncreating_and_maps_unknown_to_cookie_key() {
     let unknown = "session=mod002-unknown-cookie";
     assert_eq!(
         rate_limit_identity(Some(unknown)),
-        Some("guest:mod002-unknown-cookie".to_string())
+        None
     );
     // A second lookup agrees without having created anything.
     assert_eq!(
         rate_limit_identity(Some(unknown)),
-        Some("guest:mod002-unknown-cookie".to_string())
+        None
     );
 
     // Proof nothing was created: bootstrapping the unknown cookie mints new state.
