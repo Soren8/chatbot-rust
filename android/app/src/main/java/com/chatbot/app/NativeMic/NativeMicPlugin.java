@@ -797,9 +797,10 @@ public class NativeMicPlugin extends Plugin {
     }
 
     private void abandonAudioFocus() {
-        if (audioManager != null && audioFocusRequest != null && hasAudioFocus) {
+        if (audioManager != null && MicFocusPolicy.shouldAbandonFocus(audioFocusRequest != null, hasAudioFocus)) {
             AudioFocusCompat.abandon(audioManager, audioFocusRequest);
-            FileLogger.log(TAG, "abandonAudioFocus");
+            FileLogger.log(TAG, "abandonAudioFocus held=" + hasAudioFocus);
+            audioFocusRequest = null;
             hasAudioFocus = false;
         }
     }

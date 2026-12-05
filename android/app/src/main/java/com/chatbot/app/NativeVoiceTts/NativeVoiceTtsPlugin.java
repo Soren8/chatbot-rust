@@ -390,6 +390,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
                 byte[] pcm = decoder.takePcm();
                 if (pcm.length > 0) {
                     preroll.write(pcm);
+                    TtsClipFetcher.checkDecodedPcm(preroll.size());
                 }
             }
         } catch (IOException e) {
@@ -401,6 +402,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
         byte[] tail = decoder.takePcm();
         if (tail.length > 0) {
             preroll.write(tail);
+            TtsClipFetcher.checkDecodedPcm(preroll.size());
         }
         if (!decoder.sawOpusHead()) {
             throw new IOException("Opus stream missing identification header");

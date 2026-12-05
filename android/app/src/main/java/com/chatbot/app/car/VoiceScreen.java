@@ -67,11 +67,13 @@ public class VoiceScreen extends Screen {
     private final AtomicBoolean captureRunning = new AtomicBoolean(false);
     private final AtomicBoolean ttsPlaying = new AtomicBoolean(false);
     private final CarVoicePolicy.TurnSlot<byte[]> turns = new CarVoicePolicy.TurnSlot<>();
+    private final CarVoicePolicy.SessionGate session = new CarVoicePolicy.SessionGate();
 
     private volatile DurableVoiceProtocol generation;
     private volatile String generationOrigin;
     private volatile AudioTrack activeTrack;
     private volatile AudioRecord audioRecord;
+    private volatile HttpURLConnection inFlight;
     private AudioFocusCompat.Focus audioFocusRequest;
     private boolean hasAudioFocus = false;
     private String statusText = "Initializing…";
@@ -90,8 +92,8 @@ public class VoiceScreen extends Screen {
             public void onDestroy(@NonNull LifecycleOwner owner) {
                 FileLogger.log(TAG, "VoiceScreen destroyed");
                 mainHandler.removeCallbacksAndMessages(null);
-                stopCapture();
-                executor.shutdown();
+                stopSession();
+                executor.shutdownNow();
                 captureExecutor.shutdown();
             }
         });
@@ -338,10 +340,12 @@ public class VoiceScreen extends Screen {
     private void runTurn(byte[] pcm) {
         String turnUrl = serverUrl();
         try {
+            session.check();
             setStatus("Transcribing…");
             refreshIdentity(turnUrl);
             resolveSet(turnUrl);
             String text = postStt(turnUrl, pcm);
+            session.check();
             if (text == null || text.trim().isEmpty()) {
                 setStatus("Listening…");
                 return;
@@ -351,6 +355,7 @@ public class VoiceScreen extends Screen {
 
             setStatus("Thinking…");
             String response = postChat(turnUrl, text);
+            session.check();
             if (response == null || response.isEmpty()) {
                 setStatus("Listening…");
                 return;
@@ -364,6 +369,8 @@ public class VoiceScreen extends Screen {
                 ttsPlaying.set(false);
             }
             setStatus("Listening…");
+        } catch (CarVoicePolicy.SessionStopped e) {
+            FileLogger.log(TAG, "turn abandoned: voice session stopped");
         } catch (Exception e) {
             FileLogger.log(TAG, "ERROR handleUtterance", e);
             setStatus("Listening…");
@@ -403,6 +410,7 @@ public class VoiceScreen extends Screen {
     }
 
     private void retryDelay(long ms) throws IOException {
+        session.check();
         if (!captureRunning.get()) throw new IOException("Voice session stopped");
         try { Thread.sleep(ms); }
         catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("Interrupted", e); }
@@ -415,10 +423,12 @@ public class VoiceScreen extends Screen {
     }
 
     private String postSttAttempt(String turnUrl, byte[] pcm, String key) throws IOException {
+        session.check();
         byte[] wav = CarVoiceCodec.wrapPcmAsWav(pcm, SAMPLE_RATE, 1);
         String boundary = "----chatbotauto" + UUID.randomUUID();
         URL url = new URL(turnUrl + "/stt");
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        inFlight = conn;
         conn.setRequestMethod("POST");
         applyIdentity(conn, turnUrl);
         conn.setRequestProperty("Idempotency-Key", key);
@@ -454,7 +464,9 @@ public class VoiceScreen extends Screen {
 
     private HttpURLConnection admitJson(String turnUrl, String path, String json, String key, boolean durable) throws IOException {
         return DurableVoiceProtocol.retryAdmission(key, operation -> {
+            session.check();
             HttpURLConnection conn = (HttpURLConnection) new URL(turnUrl + path).openConnection();
+            inFlight = conn;
             try {
                 conn.setRequestMethod("POST");
                 applyIdentity(conn, turnUrl);
@@ -521,11 +533,11 @@ public class VoiceScreen extends Screen {
         DurableVoiceProtocol cursor = new DurableVoiceProtocol(conn.getHeaderField("X-Generation-Id"));
         generation = cursor;
         generationOrigin = turnUrl;
-        while (!cursor.saved() && captureRunning.get()) {
+        while (!cursor.saved() && captureRunning.get() && !session.stopped()) {
             try (InputStreamReader reader = new InputStreamReader(conn.getInputStream(), java.nio.charset.StandardCharsets.UTF_8)) {
                 char[] chunk = new char[2048];
                 int count;
-                while (!cursor.saved() && (count = reader.read(chunk)) != -1) {
+                while (!cursor.saved() && !session.stopped() && (count = reader.read(chunk)) != -1) {
                     cursor.feed(new String(chunk, 0, count), line -> {
                         try {
                             org.json.JSONObject event = new org.json.JSONObject(line);
@@ -539,16 +551,18 @@ public class VoiceScreen extends Screen {
                 if (!captureRunning.get()) break;
                 if ("Generation failed".equals(e.getMessage())) throw e;
             } finally { conn.disconnect(); }
-            if (!cursor.saved() && captureRunning.get()) {
+            if (!cursor.saved() && captureRunning.get() && !session.stopped()) {
                 cursor.resetView();
                 try { Thread.sleep(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("Interrupted", e); }
                 conn = (HttpURLConnection) new URL(turnUrl + cursor.eventsPath()).openConnection();
+                inFlight = conn;
                 applyIdentity(conn, turnUrl);
                 conn.setConnectTimeout(15000); conn.setReadTimeout(20000);
                 if (conn.getResponseCode() == 404) { conn.disconnect(); throw new IOException("Generation interrupted"); }
             }
         }
         generation = null;
+        session.check();
         return cursor.text();
     }
 
@@ -564,7 +578,9 @@ public class VoiceScreen extends Screen {
                 return token == null ? body : token;
             } finally { admission.disconnect(); }
         }, token -> {
+            session.check();
             HttpURLConnection stream = (HttpURLConnection) new URL(turnUrl + "/tts_stream/" + token).openConnection();
+            inFlight = stream;
             try {
                 applyIdentity(stream, turnUrl);
                 stream.setConnectTimeout(15000);
@@ -616,7 +632,7 @@ public class VoiceScreen extends Screen {
         try (InputStream is = conn.getInputStream()) {
             byte[] buf = new byte[2048];
             int n;
-            while ((n = is.read(buf)) != -1) {
+            while (!session.stopped() && (n = is.read(buf)) != -1) {
                 if (opusDecoder != null) {
                     opusDecoder.feed(buf, n);
                     byte[] pcm = opusDecoder.takePcm();
@@ -629,7 +645,7 @@ public class VoiceScreen extends Screen {
                     total += n;
                 }
             }
-            if (opusDecoder != null) {
+            if (opusDecoder != null && !session.stopped()) {
                 opusDecoder.finish();
                 byte[] tail = opusDecoder.takePcm();
                 if (tail.length > 0) {
@@ -644,7 +660,7 @@ public class VoiceScreen extends Screen {
             FileLogger.log(TAG, "playTts stream read error", e);
         }
         FileLogger.log(TAG, "playTts wrote bytes=" + total);
-        try {
+        if (!session.stopped()) try {
             // Blocking writes return once all but the last buffer's worth has played
             long durationMs = CarVoicePolicy.drainMs(total, track.getBufferSizeInFrames() * 2, sampleRate);
             FileLogger.log(TAG, "playTts waiting drain " + durationMs + "ms");
@@ -709,13 +725,28 @@ public class VoiceScreen extends Screen {
         return bos.toString();
     }
 
-    private void exitVoiceMode() {
-        FileLogger.log(TAG, "exitVoiceMode");
+    /** Ends the session: no further turn step, network read or PCM write runs, and audio is released. */
+    private void stopSession() {
+        session.stop();
         stopCapture();
         AudioTrack track = activeTrack;
-        if (track != null) { try { track.pause(); track.flush(); } catch (IllegalStateException ignored) {} }
+        if (track != null) {
+            try { track.stop(); } catch (IllegalStateException ignored) {}
+            track.release();
+        }
+        HttpURLConnection conn = inFlight;
+        if (conn != null) {
+            try { captureExecutor.execute(conn::disconnect); }
+            catch (RejectedExecutionException e) { FileLogger.log(TAG, "stopSession after screen destroyed"); }
+        }
+        abandonAudioFocus();
+    }
+
+    private void exitVoiceMode() {
+        FileLogger.log(TAG, "exitVoiceMode");
         final DurableVoiceProtocol cursor = generation;
         final String origin = generationOrigin;
+        stopSession();
         if (cursor != null) captureExecutor.execute(() -> {
             String key = UUID.randomUUID().toString();
             try {
@@ -729,7 +760,6 @@ public class VoiceScreen extends Screen {
                 conn.getResponseCode(); conn.disconnect();
             } catch (IOException e) { FileLogger.log(TAG, "Explicit Stop failed"); }
         });
-        abandonAudioFocus();
         try {
             getCarContext().finishCarApp();
         } catch (Exception e) {
