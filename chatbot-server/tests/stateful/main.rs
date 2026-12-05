@@ -19,6 +19,7 @@ mod common;
 
 mod agent_connection_receipts;
 mod agent_connections;
+mod audit_http;
 mod auth_hash_offload;
 mod auth_rejections;
 mod chat;

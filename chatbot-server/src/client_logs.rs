@@ -48,7 +48,12 @@ static URL_QUERY_REGEX: Lazy<Regex> =
 /// server log. Keep it conservative and readable: named placeholders so the
 /// redaction itself is visible, and truncate overly long lines.
 pub fn sanitize_client_log_line(input: &str) -> String {
-    let mut line = String::from(input);
+    // Control characters (CR/LF, tab, escapes) would let a client forge log
+    // lines in plain log format.
+    let mut line: String = input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
 
     line = BEARER_REGEX.replace_all(&line, "[REDACTED]").into_owned();
     line = SECRET_ASSIGNMENT_REGEX
@@ -127,4 +132,21 @@ pub async fn handle_client_logs(request: Request<Body>) -> Result<Response<Body>
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
         .map_err(|err| map_response_build_err(err, "client_logs::post"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_http_sanitize_replaces_control_characters() {
+        let out = sanitize_client_log_line(
+            "first\nINFO forged line\r\n2026-01-01 ERROR fake\tx\u{1b}[31m\u{0}end\u{7f}",
+        );
+        assert!(
+            !out.chars().any(char::is_control),
+            "control characters must not reach the log: {out:?}"
+        );
+        assert!(out.starts_with("first INFO forged line"), "got {out:?}");
+    }
 }
