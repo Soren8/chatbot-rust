@@ -270,6 +270,15 @@ impl PendingTtsStore {
             .insert(owner, receipt, token.into());
     }
 
+    /// Drops every owner's admission receipts that are expired at `now`, so
+    /// idle owners do not wait for the next admission's sweep.
+    pub(crate) fn purge_expired_receipts(&self, now: u64) -> usize {
+        self.receipts
+            .write()
+            .expect("tts receipts")
+            .purge_expired(now)
+    }
+
     #[cfg(test)]
     fn stored_receipts(&self, owner: &str) -> usize {
         self.receipts.read().unwrap().stored(owner)
@@ -1288,6 +1297,23 @@ mod tests {
             "/tts",
             &serde_json::json!({}),
         )
+    }
+
+    #[test]
+    fn audit_r3_purge_drops_expired_tts_receipts_of_absent_owners() {
+        use chatbot_core::operation_receipt::{Receipt, ReceiptClock, ReceiptOutcome, SystemReceiptClock, RECEIPT_TTL_SECS};
+        let store = PendingTtsStore::new();
+        let now = SystemReceiptClock.now_secs();
+        insert_text(&store, "live-token", "kept");
+        store.record_admission("user:live", &op(1), "live-token");
+        let expired = Receipt::new(&op(2), ReceiptOutcome::Applied, 200, Vec::new(), now - RECEIPT_TTL_SECS);
+        store.receipts.write().unwrap().insert("guest:gone", expired, "gone-token".into());
+        assert_eq!(store.stored_receipts("guest:gone"), 1);
+
+        assert_eq!(store.purge_expired_receipts(now), 1);
+        assert_eq!(store.stored_receipts("guest:gone"), 0);
+        assert_eq!(store.receipts.read().unwrap().owner_count(), 1, "absent owner must leave memory");
+        assert_eq!(store.replay_admission("user:live", &op(1)).unwrap().as_deref(), Some("live-token"));
     }
 
     #[test]

@@ -239,6 +239,14 @@ impl GenerationRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .insert(owner, receipt, ());
     }
+    /// Drops every owner's receipts that are expired at `now`, so idle owners
+    /// do not wait for the next insert's sweep.
+    pub(crate) fn purge_expired_receipts(&self, now: u64) -> usize {
+        self.receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_expired(now)
+    }
     #[cfg(test)]
     fn stored(&self, owner: &str) -> usize {
         self.receipts.lock().unwrap().stored(owner)
@@ -673,6 +681,7 @@ fn line(event: &Event) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chatbot_core::operation_receipt::RECEIPT_TTL_SECS;
 
     fn state_with(seqs: std::ops::RangeInclusive<u64>) -> State {
         let mut state = State {
@@ -694,6 +703,21 @@ mod tests {
             "/chat",
             &json!({}),
         )
+    }
+
+    #[test]
+    fn audit_r3_purge_drops_expired_generation_receipts_of_absent_owners() {
+        let registry = GenerationRegistry::default();
+        let now = SystemReceiptClock.now_secs();
+        registry.record("user:live", &op(1), StatusCode::ACCEPTED, json!({"generation_id":"g"}));
+        let expired = Receipt::new(&op(2), ReceiptOutcome::Applied, 202, b"{}".to_vec(), now - RECEIPT_TTL_SECS);
+        registry.receipts.lock().unwrap().insert("guest:gone", expired, ());
+        assert_eq!(registry.stored("guest:gone"), 1);
+
+        assert_eq!(registry.purge_expired_receipts(now), 1);
+        assert_eq!(registry.stored("guest:gone"), 0);
+        assert_eq!(registry.receipts.lock().unwrap().owner_count(), 1, "absent owner must leave memory");
+        assert!(registry.replay("user:live", &op(1)).unwrap().is_some(), "receipt within TTL still replays");
     }
 
     #[test]
