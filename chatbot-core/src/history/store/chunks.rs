@@ -60,7 +60,7 @@ where
 }
 
 /// Meta of `set_id` as committed in `txn`, checked for ownership.
-fn read_meta(txn: &ReadTransaction, user_id: &str, set_id: SetId) -> Result<SetMetaValue, StoreError> {
+pub(super) fn read_meta(txn: &ReadTransaction, user_id: &str, set_id: SetId) -> Result<SetMetaValue, StoreError> {
     let table = txn.open_table(SETS_META)?;
     let row = table
         .get(set_id_key(set_id).as_slice())?
@@ -73,7 +73,7 @@ fn read_meta(txn: &ReadTransaction, user_id: &str, set_id: SetId) -> Result<SetM
     Ok(meta)
 }
 
-fn read_manifest(
+pub(super) fn read_manifest(
     txn: &ReadTransaction,
     user_id: &str,
     set_id: SetId,
@@ -88,7 +88,7 @@ fn read_manifest(
     Ok(manifest)
 }
 
-fn read_policy(
+pub(super) fn read_policy(
     txn: &ReadTransaction,
     user_id: &str,
     set_id: SetId,
@@ -112,7 +112,7 @@ impl RedbHistoryStore {
         let txn = self.db.begin_read()?;
         let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
-            let snap = self.load_snapshot(user_id, set_id, key)?;
+            let snap = Self::load_whole_blob(&txn, user_id, set_id, &meta, key)?;
             return Ok(LogicalSnapshot::from_normalized(snap));
         }
         let (snap, _, _) = Self::load_chunked_window(&txn, user_id, set_id, &meta, key, |total| 0..total)?;
@@ -200,6 +200,23 @@ impl RedbHistoryStore {
             privacy_level: read_policy(txn, user_id, set_id, key)?,
         };
         Ok((snapshot, manifest, range))
+    }
+
+    /// The whole chunked set with full images, all read in `txn` (the one
+    /// that produced `meta`), so pairs and images come from one commit.
+    pub(super) fn load_chunked_snapshot(
+        txn: &ReadTransaction,
+        user_id: &str,
+        set_id: SetId,
+        meta: &SetMetaValue,
+        key: &EncryptionKey,
+    ) -> Result<SetSnapshot, StoreError> {
+        let (mut snap, manifest, _) = Self::load_chunked_window(txn, user_id, set_id, meta, key, |total| 0..total)?;
+        let images = Self::images_for_entries(txn, user_id, set_id, &manifest, &manifest.pairs, key)?;
+        for (user, _) in &mut snap.history {
+            *user = materialize_full(user, &images);
+        }
+        Ok(snap)
     }
 
     /// Expand a cached logical snapshot into the public materialized DTO.
@@ -363,7 +380,7 @@ impl RedbHistoryStore {
         let txn = self.db.begin_read()?;
         let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
-            let snap = self.load_snapshot(user_id, set_id, key)?;
+            let snap = Self::load_whole_blob(&txn, user_id, set_id, &meta, key)?;
             let page = page_history(snap.history.len(), limit, before);
             let mut history = page.slice(&snap.history).to_vec();
             if thumbnails {
@@ -433,7 +450,7 @@ impl RedbHistoryStore {
         let txn = self.db.begin_read()?;
         let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
-            let snap = self.load_snapshot(user_id, set_id, key)?;
+            let snap = Self::load_whole_blob(&txn, user_id, set_id, &meta, key)?;
             let pair = snap
                 .history
                 .get(pair_index)
@@ -472,7 +489,7 @@ impl RedbHistoryStore {
         let txn = self.db.begin_read()?;
         let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
-            let snap = self.load_snapshot(user_id, set_id, key)?;
+            let snap = Self::load_whole_blob(&txn, user_id, set_id, &meta, key)?;
             let pair = snap
                 .history
                 .get(pair_index)
@@ -837,8 +854,12 @@ impl RedbHistoryStore {
             return Err(StoreError::InvalidInput);
         }
 
-        let current_meta = self.load_meta(user_id, set_id)?;
-        let durable_policy = self.load_policy(user_id, set_id, key)?;
+        // Every pre-read comes from one commit, so a racing commit shows up as
+        // a version mismatch (here or at the CAS below), never as a manifest,
+        // header or pair opened against another version's AAD.
+        let txn = self.db.begin_read()?;
+        let current_meta = read_meta(&txn, user_id, set_id)?;
+        let durable_policy = read_policy(&txn, user_id, set_id, key)?;
         if current_meta.user_id != user_id {
             return Err(StoreError::Forbidden);
         }
@@ -849,7 +870,7 @@ impl RedbHistoryStore {
         }
 
         let old_manifest = if current_meta.blob_format.is_chunked() {
-            self.load_manifest(user_id, set_id, current_meta.version, key)?
+            read_manifest(&txn, user_id, set_id, current_meta.version, key)?
         } else {
             ManifestV1::default()
         };
@@ -863,7 +884,6 @@ impl RedbHistoryStore {
             .unwrap_or_default();
 
         let old_header = if current_meta.blob_format.is_chunked() {
-            let txn = self.db.begin_read()?;
             let table = txn.open_table(SETS_HEADER)?;
             let blob = table
                 .get(set_id_key(set_id).as_slice())?
@@ -931,7 +951,6 @@ impl RedbHistoryStore {
                             *user == norm.user && *assistant == snapshot.history[idx].1
                         }
                         None => {
-                            let txn = self.db.begin_read()?;
                             let origin = old_manifest.sealed_in(set_id, pair_id.as_uuid());
                             let blob = shared::read_blob(
                                 &txn.open_table(PAIR_BLOBS)?,
@@ -1046,6 +1065,7 @@ impl RedbHistoryStore {
         };
         let meta_bytes = new_meta.encode();
 
+        drop(txn);
         let txn = self.db.begin_write()?;
         {
             let mut meta_table = txn.open_table(SETS_META)?;
@@ -1591,5 +1611,230 @@ mod tests {
         assert_eq!(set_rows(&store, forked), Vec::<&str>::new());
         assert_eq!(shared_rows(&store, source), Vec::<&str>::new());
         assert_eq!(store.load_snapshot(USER, source, &key).unwrap().history, history);
+    }
+
+    fn png_data_url() -> String {
+        use base64::Engine;
+        let img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
+            image::ImageBuffer::from_fn(4, 4, |x, y| image::Rgb([(x * 40) as u8, (y * 40) as u8, 120]));
+        let mut png = Vec::new();
+        image::write_buffer_with_format(
+            &mut std::io::Cursor::new(&mut png),
+            img.as_raw(),
+            4,
+            4,
+            image::ExtendedColorType::Rgb8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png))
+    }
+
+    /// Four pairs tagged `tag`; with `image`, every user message carries one.
+    fn tagged(tag: &str, image: bool) -> Vec<(String, String)> {
+        let url = png_data_url();
+        (0..4)
+            .map(|i| {
+                let user = if image {
+                    format!("{tag} user {i}\n[IMAGE:{url}]")
+                } else {
+                    format!("{tag} user {i}")
+                };
+                (user, format!("{tag} assistant {i}"))
+            })
+            .collect()
+    }
+
+    /// The single tag every pair of `history` (starting at pair `offset`)
+    /// belongs to. Pairs tagged `A` must carry a resolvable image.
+    fn one_tag(history: &[(String, String)], offset: usize) -> Result<String, String> {
+        let mut seen = None;
+        for (i, (user, assistant)) in history.iter().enumerate() {
+            let tag = assistant
+                .strip_suffix(&format!(" assistant {}", offset + i))
+                .ok_or_else(|| format!("pair {i}: {assistant:?}"))?;
+            if !user.starts_with(&format!("{tag} user {}", offset + i)) {
+                return Err(format!("pair {i} user {user:.40?} vs assistant {assistant:?}"));
+            }
+            if user.contains("[IMAGE:unavailable]") || (tag == "A" && !user.contains("[IMAGE:")) {
+                return Err(format!("pair {i} image: {user:.60?}"));
+            }
+            if *seen.get_or_insert(tag) != tag {
+                return Err(format!("mixed tags in {history:.200?}"));
+            }
+        }
+        Ok(seen.unwrap_or_default().to_owned())
+    }
+
+    /// Whole-blob reads race whole-blob commits, a chunk migration and
+    /// chunked commits that drop and re-add images: every load is one
+    /// committed content with its images, never an error.
+    #[test]
+    fn audit_r2_store_whole_blob_reads_see_one_commit_across_migration() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const SETS: usize = 5;
+        const COMMITS: usize = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let (a, b) = (tagged("A", true), tagged("B", false));
+        let sets: Vec<SetId> = (0..SETS).map(|_| whole_set(&store, &a, &key)).collect();
+        let current = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+
+        let (loads, failures) = std::thread::scope(|s| {
+            s.spawn(|| {
+                for (index, set_id) in sets.iter().enumerate() {
+                    current.store(index, Ordering::Release);
+                    let mut snap = store.load_snapshot(USER, *set_id, &key).unwrap();
+                    for round in 0..2 * COMMITS {
+                        if round == COMMITS {
+                            assert!(store.migrate_set_to_chunks(USER, *set_id, &key).unwrap());
+                            snap = store.load_snapshot(USER, *set_id, &key).unwrap();
+                        }
+                        snap.history = if round % 2 == 0 { b.clone() } else { a.clone() };
+                        let (version, _) = store
+                            .commit_snapshot(USER, snap.version, snap.clone(), &key)
+                            .unwrap();
+                        snap.version = version;
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut loads = 0usize;
+            let mut failures = Vec::new();
+            while !done.load(Ordering::Acquire) && failures.len() < 5 {
+                let set_id = sets[current.load(Ordering::Acquire)];
+                match store.load_snapshot(USER, set_id, &key) {
+                    Ok(snap) => {
+                        if let Err(err) = one_tag(&snap.history, 0) {
+                            failures.push(format!("load_snapshot: {err}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("load_snapshot: {err:?}")),
+                }
+                match store.load_logical(USER, set_id, &key) {
+                    Ok(logical) => {
+                        if let Err(err) = one_tag(&logical.into_snapshot().history, 0) {
+                            failures.push(format!("load_logical: {err}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("load_logical: {err:?}")),
+                }
+                match store.load_page(USER, set_id, &key, Some(2), None, false) {
+                    Ok(page) => {
+                        if let Err(err) = one_tag(&page.history, 2) {
+                            failures.push(format!("load_page: {err}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("load_page: {err:?}")),
+                }
+                match store.load_pair(USER, set_id, 3, &key) {
+                    Ok((_, pair)) => {
+                        if let Err(err) = one_tag(std::slice::from_ref(&pair), 3) {
+                            failures.push(format!("load_pair: {err}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("load_pair: {err:?}")),
+                }
+                loads += 1;
+            }
+            (loads, failures)
+        });
+        assert!(loads > 0, "reader never ran");
+        assert!(failures.is_empty(), "after {loads} load rounds: {failures:#?}");
+    }
+
+    /// Commit `content` from the version last observed, adopting the current
+    /// version on conflict. Any other error is recorded as a failure.
+    fn commit_racing(
+        store: &RedbHistoryStore,
+        set_id: SetId,
+        content: &[(String, String)],
+        key: &EncryptionKey,
+        rounds: usize,
+    ) -> (usize, Vec<String>) {
+        let mut snap = store.load_snapshot(USER, set_id, key).unwrap();
+        let mut conflicts = 0;
+        let mut failures = Vec::new();
+        for _ in 0..rounds {
+            snap.history = content.to_vec();
+            match store.commit_snapshot(USER, snap.version, snap.clone(), key) {
+                Ok((version, _)) => snap.version = version,
+                Err(StoreError::Conflict { current }) => {
+                    conflicts += 1;
+                    snap.version = current;
+                }
+                Err(err) => failures.push(format!("commit: {err:?}")),
+            }
+        }
+        (conflicts, failures)
+    }
+
+    /// Two writers committing a chunked set from the version each last saw:
+    /// a lost race is always `Conflict`, and the set ends as one of the writes.
+    #[test]
+    fn audit_r2_store_racing_chunked_commits_only_conflict() {
+        const ROUNDS: usize = 40;
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let (a, b) = (tagged("A", true), tagged("B", false));
+        let set_id = chunked_set(&store, &tagged("C", false), &key);
+
+        let results = std::thread::scope(|s| {
+            let ta = s.spawn(|| commit_racing(&store, set_id, &a, &key, ROUNDS));
+            let tb = s.spawn(|| commit_racing(&store, set_id, &b, &key, ROUNDS));
+            [ta.join().unwrap(), tb.join().unwrap()]
+        });
+        let conflicts: Vec<usize> = results.iter().map(|(c, _)| *c).collect();
+        let failures: Vec<&String> = results.iter().flat_map(|(_, f)| f).collect();
+        assert!(failures.is_empty(), "conflicts {conflicts:?}: {failures:#?}");
+        let history = store.load_snapshot(USER, set_id, &key).unwrap().history;
+        let tag = one_tag(&history, 0).unwrap();
+        assert!(tag == "A" || tag == "B", "final content {tag}");
+    }
+
+    /// Privacy changes racing content commits, on whole-blob and chunked sets:
+    /// every outcome is Ok or `Conflict`.
+    #[test]
+    fn audit_r2_store_policy_change_racing_commits_only_conflicts() {
+        const ROUNDS: usize = 30;
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let (a, b) = (tagged("A", true), tagged("B", false));
+        for set_id in [whole_set(&store, &a, &key), chunked_set(&store, &a, &key)] {
+            let (writer, policy) = std::thread::scope(|s| {
+                let writer = s.spawn(|| {
+                    let (_, mut failures) = commit_racing(&store, set_id, &b, &key, ROUNDS / 2);
+                    failures.extend(commit_racing(&store, set_id, &a, &key, ROUNDS / 2).1);
+                    failures
+                });
+                let policy = s.spawn(|| {
+                    let mut version = store.load_meta(USER, set_id).unwrap().version;
+                    let mut failures = Vec::new();
+                    for round in 0..ROUNDS {
+                        let level = if round % 2 == 0 {
+                            PrivacyLevel::NonPrivate
+                        } else {
+                            PrivacyLevel::Private
+                        };
+                        match store.change_policy(USER, set_id, version, level, &key) {
+                            Ok(next) => version = next,
+                            Err(StoreError::Conflict { current }) => version = current,
+                            Err(err) => failures.push(format!("change_policy: {err:?}")),
+                        }
+                    }
+                    failures
+                });
+                (writer.join().unwrap(), policy.join().unwrap())
+            });
+            assert!(writer.is_empty() && policy.is_empty(), "writer {writer:#?} policy {policy:#?}");
+            let history = store.load_snapshot(USER, set_id, &key).unwrap().history;
+            let tag = one_tag(&history, 0).unwrap();
+            assert!(tag == "A" || tag == "B", "final content {tag}");
+        }
     }
 }
