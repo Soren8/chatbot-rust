@@ -96,11 +96,7 @@ impl<T> OwnerReceipts<T> {
         let now = receipt.created_at;
         let ttl_secs = self.ttl_secs;
         if now >= self.next_sweep {
-            self.owners.retain(|_, receipts| {
-                receipts.retain(|(receipt, _)| !Self::expired(ttl_secs, receipt, now));
-                !receipts.is_empty()
-            });
-            self.next_sweep = now + IDLE_OWNER_SWEEP_SECS;
+            self.purge_expired(now);
         }
         let receipts = self.owners.entry(owner.to_owned()).or_default();
         receipts.retain(|(old, _)| {
@@ -112,9 +108,28 @@ impl<T> OwnerReceipts<T> {
         }
     }
 
+    /// Drops every owner's expired receipts and returns how many were removed.
+    pub(crate) fn purge_expired(&mut self, now: u64) -> usize {
+        let ttl_secs = self.ttl_secs;
+        let mut removed = 0;
+        self.owners.retain(|_, receipts| {
+            let before = receipts.len();
+            receipts.retain(|(receipt, _)| !Self::expired(ttl_secs, receipt, now));
+            removed += before - receipts.len();
+            !receipts.is_empty()
+        });
+        self.next_sweep = now + IDLE_OWNER_SWEEP_SECS;
+        removed
+    }
+
     #[cfg(test)]
     pub(crate) fn stored(&self, owner: &str) -> usize {
         self.owners.get(owner).map_or(0, VecDeque::len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_count(&self) -> usize {
+        self.owners.len()
     }
 }
 
@@ -160,9 +175,21 @@ impl SttReceipts {
         self.receipts.lock().unwrap_or_else(|e| e.into_inner()).insert(owner, receipt, body);
     }
 
+    /// Drops expired transcripts now, so they do not wait for the next STT
+    /// request's lazy sweep.
+    pub(crate) fn purge_expired(&self) -> usize {
+        let now = self.clock.now_secs();
+        self.receipts.lock().unwrap_or_else(|e| e.into_inner()).purge_expired(now)
+    }
+
     #[cfg(test)]
     fn stored(&self, owner: &str) -> usize {
         self.receipts.lock().unwrap().stored(owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_count(&self) -> usize {
+        self.receipts.lock().unwrap().owner_count()
     }
 }
 
@@ -246,5 +273,47 @@ mod tests {
         let latest = receipts.replay("guest:flood", &op(9_999)).unwrap().expect("latest replays");
         assert_eq!(latest.status(), StatusCode::OK);
         assert!(receipts.replay("guest:flood", &op(0)).unwrap().is_none(), "oldest was evicted");
+    }
+
+    #[test]
+    fn audit_r2_purge_expired_drops_expired_stt_transcripts_without_further_traffic() {
+        let clock = Arc::new(FakeClock(1_000.into()));
+        let receipts = SttReceipts::with_clock(clock.clone());
+        receipts.record("guest:idle", &op(1), StatusCode::OK, json!({"text":"secret words"}));
+        assert_eq!(receipts.owner_count(), 1);
+
+        clock.0.store(1_000 + STT_RECEIPT_TTL_SECS, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(receipts.purge_expired(), 1);
+        assert_eq!(receipts.stored("guest:idle"), 0);
+        assert_eq!(receipts.owner_count(), 0, "idle owner's expired transcript must leave memory");
+    }
+
+    #[tokio::test]
+    async fn audit_r2_purge_expired_keeps_unexpired_stt_receipts_replayable() {
+        let clock = Arc::new(FakeClock(1_000.into()));
+        let receipts = SttReceipts::with_clock(clock.clone());
+        receipts.record("guest:old", &op(1), StatusCode::OK, json!({"text":"old"}));
+        clock.0.store(1_000 + 60, std::sync::atomic::Ordering::SeqCst);
+        receipts.record("guest:new", &op(2), StatusCode::OK, json!({"text":"fresh"}));
+
+        clock.0.store(1_000 + STT_RECEIPT_TTL_SECS, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(receipts.purge_expired(), 1);
+        assert_eq!(receipts.owner_count(), 1);
+        assert_eq!(receipts.stored("guest:old"), 0);
+        assert_eq!(receipts.stored("guest:new"), 1);
+        let replayed = receipts.replay("guest:new", &op(2)).unwrap().expect("unexpired receipt replays");
+        let body = axum::body::to_bytes(replayed.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"text":"fresh"}));
+    }
+
+    #[test]
+    fn audit_r2_owner_receipts_purge_expired_uses_the_shared_sweep() {
+        let mut receipts = OwnerReceipts::<()>::default();
+        let receipt = |i, at| Receipt::new(&op(i), chatbot_core::operation_receipt::ReceiptOutcome::Applied, 200, Vec::new(), at);
+        receipts.insert("user:a", receipt(1, 0), ());
+        receipts.insert("user:b", receipt(2, 10), ());
+        assert_eq!(receipts.purge_expired(RECEIPT_TTL_SECS), 1);
+        assert_eq!(receipts.stored("user:a"), 0);
+        assert!(receipts.get("user:b", &op(2).id, RECEIPT_TTL_SECS).is_some());
     }
 }
