@@ -44,6 +44,13 @@ public final class CarVoiceCodecTest {
     }
 
     @Test
+    public void jsonStringsEscapeEveryOtherControlCharacter() {
+        assertEquals("raw U+0000-U+001F is invalid inside a JSON string",
+                "\"a\\u0000b\\u0008c\\u000cd\\u001be\\u001f\"",
+                CarVoiceCodec.escapeJson("a\u0000b\bc\fd\u001be\u001f"));
+    }
+
+    @Test
     public void csrfTokenComesFromThePageMeta() {
         assertEquals("tok-123", CarVoiceCodec.csrfToken(
                 "<head><meta name=\"csrf-token\" content=\"tok-123\"></head>"));

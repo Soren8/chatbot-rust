@@ -159,6 +159,7 @@ public final class ClientLogReporter {
             conn.setConnectTimeout(connectTimeoutMs);
             conn.setReadTimeout(readTimeoutMs);
             conn.setRequestMethod("POST");
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestProperty("Content-Type", "application/json");
             String cookie = CookieManager.getInstance().getCookie(urlStr);
             if (cookie != null && !cookie.isEmpty()) {

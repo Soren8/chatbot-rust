@@ -300,6 +300,7 @@ public class NativeVoiceTtsPlugin extends Plugin {
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(120000);
         conn.setRequestMethod("GET");
+        conn.setInstanceFollowRedirects(false);
         try {
             if (!isGenerationActive(generation)) {
                 return null;
