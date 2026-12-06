@@ -2904,7 +2904,13 @@ fn normalise_set_name(candidate: Option<&str>) -> Result<String, PrepareError> {
         .map_err(|_| validation_failed(PrepareValidationError::InvalidSetName))
 }
 
+/// A key that is not Fernet-format is client input, answered like a wrong key;
+/// other Fernet failures are internal.
 fn map_fernet_error(context: &str, err: &FernetError) -> SessionOperationError {
+    if matches!(err, FernetError::InvalidEncryptionKey) {
+        warn!(?err, "{context}");
+        return SessionOperationError::InvalidEncryptionKey;
+    }
     error!(?err, "{context}");
     SessionOperationError::HistoryUnavailable
 }
