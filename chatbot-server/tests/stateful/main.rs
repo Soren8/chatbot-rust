@@ -21,6 +21,7 @@ mod agent_connection_receipts;
 mod agent_connections;
 mod auth_hash_offload;
 mod auth_rejections;
+mod busy_generation_reconnect;
 mod chat;
 mod chat_route_rejections;
 mod client_derivation;

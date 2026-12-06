@@ -8,12 +8,12 @@ use std::{
 use axum::{
     body::{to_bytes, Body},
     extract::{Path, Query},
-    http::{header, Request, Response, StatusCode},
+    http::{header, HeaderValue, Request, Response, StatusCode},
 };
 use bytes::Bytes;
 use chatbot_core::{
     operation_receipt::{Receipt, ReceiptClock, ReceiptOutcome, SystemReceiptClock},
-    session::FinalizeOutcome,
+    session::{FinalizeOutcome, PreparePolicyError},
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,11 @@ use crate::{
 };
 
 const BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Bound on waiting for a stopped generation of the same chat session to
+/// release that session's generation lock. Stop is observed at the worker's
+/// next poll and the partial save is synchronous, so this is one default
+/// heartbeat of headroom, well inside clients' admission read timeouts.
+const STOP_SETTLE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub struct GenerationTiming {
@@ -130,10 +135,13 @@ impl State {
 }
 struct Generation {
     owner: String,
+    session_id: String,
     set_id: String,
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
     stop: watch::Sender<bool>,
+    /// Set once the worker settled, after it released the session lock.
+    settled: watch::Sender<bool>,
 }
 impl Generation {
     fn descriptor(&self) -> Descriptor {
@@ -264,6 +272,32 @@ impl GenerationRegistry {
             })
             .collect()
     }
+    /// Unsettled generations holding this chat session's generation lock,
+    /// whatever their set. An account's chat session is keyed by username, so
+    /// this spans all of its devices.
+    fn session_running(&self, owner: &str, session_id: &str) -> Vec<Arc<Generation>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|g| g.owner == owner && g.session_id == session_id)
+            .filter(|g| !g.state.lock().unwrap_or_else(|e| e.into_inner()).settled)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Retriable rejection while an earlier generation still holds this chat
+/// session's generation lock.
+fn generation_busy() -> Response<Body> {
+    let mut response = json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"generation_busy"}),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
 }
 
 fn json_response(status: StatusCode, value: impl Serialize) -> Response<Body> {
@@ -277,6 +311,13 @@ fn json_response(status: StatusCode, value: impl Serialize) -> Response<Body> {
         .expect("valid response")
 }
 fn owner(services: &AppServices, request: &Request<Body>, csrf: bool) -> Result<String, HttpError> {
+    owner_and_session(services, request, csrf).map(|(owner, _)| owner)
+}
+fn owner_and_session(
+    services: &AppServices,
+    request: &Request<Body>,
+    csrf: bool,
+) -> Result<(String, String), HttpError> {
     let cookie = crate::request_context::extract_cookie(request.headers());
     if csrf
         && !services
@@ -299,20 +340,21 @@ fn owner(services: &AppServices, request: &Request<Body>, csrf: bool) -> Result<
         "generations::identity",
     )?;
     let session = context.session();
-    if let Some(username) = &session.username {
+    let owner = if let Some(username) = &session.username {
         services
             .chat()
             .validate_encryption_key_for_user(username, context.unverified_encryption_key())
             .map_err(crate::http_error::map_encryption_key_validation_err)?;
-        Ok(format!("user:{username}"))
+        format!("user:{username}")
     } else {
-        Ok(format!("guest:{}", session.session_id))
-    }
+        format!("guest:{}", session.session_id)
+    };
+    Ok((owner, session.session_id.clone()))
 }
 
 pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response<Body>, HttpError> {
     let services = AppServices::from_extensions(request.extensions());
-    let owner = owner(&services, &request, true)?;
+    let (owner, session_id) = owner_and_session(&services, &request, true)?;
     let (mut parts, body) = request.into_parts();
     let bytes = to_bytes(body, 5 * 1024 * 1024)
         .await
@@ -357,6 +399,22 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
             json!({"error":"generation_active", "generation":active}),
         ));
     }
+    // A generation for another set holds this chat session's lock: stop it
+    // exactly as an explicit Stop does and admit once it has settled.
+    for active in registry.session_running(&owner, &session_id) {
+        active.stop.send_replace(true);
+        let mut settled = active.settled.subscribe();
+        let released = tokio::time::timeout(STOP_SETTLE_WAIT, settled.wait_for(|done| *done))
+            .await
+            .is_ok();
+        if !released {
+            tracing::warn!(
+                generation_id = %active.descriptor().generation_id,
+                "stopped generation did not settle before admission"
+            );
+            return Ok(generation_busy());
+        }
+    }
     let feedback = GenerationFeedback {
         expected_version,
         base_version: Arc::new(Mutex::new(0)),
@@ -372,6 +430,11 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
     } {
         Ok(response) => response,
         Err(error) => {
+            if error.0 == StatusCode::TOO_MANY_REQUESTS
+                && error.1.0["error"] == PreparePolicyError::Busy.message()
+            {
+                return Ok(generation_busy());
+            }
             if error.0 == StatusCode::BAD_REQUEST || error.0 == StatusCode::CONFLICT {
                 if let Some(operation) = &operation { registry.record(&owner, operation, error.0, &error.1.0); }
             }
@@ -389,8 +452,10 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
     };
     let (events, _) = broadcast::channel(256);
     let (stop, _) = watch::channel(false);
+    let (settled, _) = watch::channel(false);
     let generation = Arc::new(Generation {
         owner: owner.clone(),
+        session_id,
         set_id,
         state: Mutex::new(State {
             descriptor: descriptor.clone(),
@@ -401,6 +466,7 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
         }),
         events,
         stop,
+        settled,
     });
     registry
         .entries
@@ -525,6 +591,7 @@ async fn worker(
         state.descriptor.state = terminal.into();
         state.settled = true;
     }
+    generation.settled.send_replace(true);
     tokio::time::sleep(registry.timing.grace).await;
     registry
         .entries
