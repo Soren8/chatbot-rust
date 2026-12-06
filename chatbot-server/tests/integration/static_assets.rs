@@ -1,22 +1,11 @@
-use std::{collections::HashMap, path::Path, process::Command, sync::Arc};
+use std::{path::Path, process::Command};
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
     Router,
 };
-use chatbot_core::{
-    account_service::AccountService, config::TtsAccess, config_source::ConfigSource,
-    session_identity::HttpSessionStore,
-};
-use chatbot_server::{
-    build_router_with_services,
-    generation_deps::GenerationDeps,
-    identity::RequestIdentity,
-    policy::{RatePolicy, TtsPolicy, TtsSynthesis},
-    resolve_static_root,
-    services::AppServices,
-};
+use chatbot_server::resolve_static_root;
 use tower::ServiceExt;
 
 use crate::common;
@@ -126,54 +115,9 @@ async fn blocks_static_directory_traversal() {
 }
 
 /// Guest pages from a router whose services are all owned, so rendering
-/// reads no process-global config.
-struct PageServer {
-    _accounts_root: tempfile::TempDir,
-    app: Router,
-}
-
-fn page_server() -> PageServer {
-    let accounts_root = tempfile::tempdir().unwrap();
-    let config = ConfigSource::new(
-        true,
-        3600,
-        "system".into(),
-        "http://127.0.0.1:1".into(),
-    );
-    let identity = RequestIdentity::with_store_and_config(
-        Arc::new(HttpSessionStore::new(3600)),
-        config.clone(),
-    );
-    let services = AppServices::with_owned_stores(identity)
-        .with_account_service(AccountService::with_root_and_secret(
-            accounts_root.path().to_owned(),
-            "page_secret",
-        ))
-        .with_config_source(config)
-        .with_rate_policy(RatePolicy::new(0, 0))
-        .with_generation_deps(GenerationDeps::new(
-            HashMap::new(),
-            String::new(),
-            false,
-            false,
-            None,
-        ))
-        .with_tts_policy(TtsPolicy::new(
-            TtsAccess::Anyone,
-            "opus".into(),
-            TtsSynthesis {
-                base_url: "http://127.0.0.1:9".into(),
-                api_key: None,
-                model: "kokoro".into(),
-                voice: None,
-                sample_rate: 24_000,
-                allowed_providers: Vec::new(),
-            },
-        ));
-    PageServer {
-        _accounts_root: accounts_root,
-        app: build_router_with_services(resolve_static_root(), services),
-    }
+/// reads no process-global config or store.
+fn page_server() -> common::OwnedRouter {
+    common::owned_router(resolve_static_root())
 }
 
 async fn get(app: &Router, uri: &str) -> (StatusCode, Option<String>, String) {
