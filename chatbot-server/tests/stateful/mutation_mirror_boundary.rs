@@ -558,7 +558,7 @@ async fn invalid_key_precedes_invalid_set_id() {
 }
 
 #[tokio::test]
-async fn mirror_failure_after_durable_success_persists_and_counts_once() {
+async fn non_fernet_mirror_failure_after_durable_success_persists_as_a_401() {
     common::init_tracing();
     let _guard = common::test_lock();
     env::set_var("SECRET_KEY", "integration_test_secret");
@@ -586,9 +586,9 @@ async fn mirror_failure_after_durable_success_persists_and_counts_once() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // Loading records the active set in the session cipher; the seal fails
-    // for the Fernet-invalid key, which is the initialized-mirror
-    // precondition for the write below.
+    // Loading records the active set in the session cipher; the seal rejects
+    // the Fernet-invalid key, which is the initialized-mirror precondition
+    // for the write below.
     let (status, body) = post_json(
         &app,
         &auth.cookie,
@@ -600,11 +600,11 @@ async fn mirror_failure_after_durable_success_persists_and_counts_once() {
     .await;
     assert_eq!(
         status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "load mirror seal with a non-Fernet key must 500, got {body}"
+        StatusCode::UNAUTHORIZED,
+        "load mirror seal with a non-Fernet key must 401, got {body}"
     );
 
-    // Now the durable write succeeds and the mirror seal fails after it.
+    // Now the durable write succeeds and the mirror seal rejects the key after it.
     let _ = take_error_count();
     let (status, body) = post_json(
         &app,
@@ -617,17 +617,14 @@ async fn mirror_failure_after_durable_success_persists_and_counts_once() {
     .await;
     assert_eq!(
         status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "mirror seal with a non-Fernet key must 500, got {body}"
+        StatusCode::UNAUTHORIZED,
+        "mirror seal with a non-Fernet key must 401, got {body}"
     );
-    assert_eq!(
-        body["error"],
-        "internal error while accessing chat history"
-    );
+    assert_eq!(body["error"], "Invalid encryption key.");
     assert_eq!(
         take_error_count(),
-        1,
-        "mirror 500 must record the counter exactly once"
+        0,
+        "a malformed client key is not a server error"
     );
 
     let short_key = EncryptionKey::from_header_value(&auth.enc_key).expect("short key");

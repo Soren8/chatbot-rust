@@ -63,6 +63,10 @@ fn good_fernet_key() -> EncryptionKey {
         .expect("fernet key")
 }
 
+fn other_fernet_key() -> EncryptionKey {
+    EncryptionKey::from_header_value("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").expect("fernet key")
+}
+
 fn guest_context(session_id: &str) -> SessionContext {
     SessionContext {
         session_id: session_id.to_string(),
@@ -291,7 +295,7 @@ fn premium_tier_with_unusable_store_returns_typed_unavailable() {
 }
 
 #[test]
-fn mirror_replace_with_unsealable_key_returns_history_unavailable() {
+fn mirror_replace_with_non_fernet_key_returns_invalid_encryption_key() {
     let owned = make_service("mod001-seal");
     let username = "mod001_seal_user";
     let short = short_key();
@@ -310,16 +314,16 @@ fn mirror_replace_with_unsealable_key_returns_history_unavailable() {
             Some(&short),
         )
         .expect_err("short Fernet key must fail seal");
-    assert_eq!(err, SessionOperationError::HistoryUnavailable);
-    assert_eq!(err.message(), "internal error while accessing chat history");
+    assert_eq!(err, SessionOperationError::InvalidEncryptionKey);
+    assert_eq!(err.message(), "Invalid encryption key.");
 }
 
 #[test]
-fn unsealing_with_invalid_key_returns_history_unavailable() {
+fn unsealing_with_another_enrolled_key_returns_history_unavailable() {
     let owned = make_service("mod001-corrupt");
     let username = "mod001_corrupt_user";
     let good = good_fernet_key();
-    let short = short_key();
+    let other = other_fernet_key();
     enroll(&owned, username, &good);
 
     owned
@@ -336,20 +340,20 @@ fn unsealing_with_invalid_key_returns_history_unavailable() {
         )
         .expect("good seal must succeed");
 
-    // Blob stays intact from the good key; only the presented key is invalid.
-    // Rebind the verifier to the short key so the require gate passes but the
-    // Fernet open of the intact blob fails.
+    // Blob stays intact from the good key; the presented key is well-formed
+    // but different. Rebind the verifier to it so the require gate passes but
+    // the Fernet open of the intact blob fails.
     let verifier = owned
         .account_root
         .join("key_verifiers")
         .join(format!("{username}_kv.json"));
     std::fs::remove_file(&verifier).expect("remove verifier");
-    enroll(&owned, username, &short);
+    enroll(&owned, username, &other);
 
     let err = owned
         .service
-        .session_history_for_request(username, Some(username), Some(&short))
-        .expect_err("intact blob with invalid key must fail unseal");
+        .session_history_for_request(username, Some(username), Some(&other))
+        .expect_err("intact blob with another key must fail unseal");
     assert_eq!(err, SessionOperationError::HistoryUnavailable);
 }
 
