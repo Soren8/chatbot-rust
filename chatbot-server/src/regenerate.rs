@@ -340,15 +340,18 @@ pub(crate) async fn handle_regenerate_legacy(
         .unwrap_or_else(|| payload.message.clone());
 
     // Image decode/resize and stored-image decryption are blocking work.
-    let (context, user_message, prepared) = tokio::task::spawn_blocking(move || {
-        let prepared = chat::prepare_chat_messages(&context, user_message.as_str());
-        (context, user_message, prepared)
+    let ((context, user_message, prepared), opens) = tokio::task::spawn_blocking(move || {
+        chatbot_core::history::cost::carry(|| {
+            let prepared = chat::prepare_chat_messages(&context, user_message.as_str());
+            (context, user_message, prepared)
+        })
     })
     .await
     .map_err(|err| {
         error!(?err, "regenerate prompt preparation task failed");
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "prompt preparation failed")
     })?;
+    chatbot_core::history::cost::absorb(opens);
 
     if prepared.was_truncated() {
         debug!(
