@@ -404,6 +404,9 @@ public class NativeMicPlugin extends Plugin {
             FileLogger.log(TAG, "requestAudioFocus skipped: audioManager=" + (audioManager != null) + " hasAudioFocus=" + hasAudioFocus);
             return;
         }
+        if (MicFocusPolicy.shouldAbandonBeforeRequest(audioFocusRequest != null, hasAudioFocus)) {
+            abandonAudioFocus();
+        }
         audioFocusRequest = AudioFocusCompat.request(audioManager,
                 change -> {
                     Log.i(TAG, "Audio focus change: " + change);

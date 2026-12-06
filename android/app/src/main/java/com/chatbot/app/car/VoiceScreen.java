@@ -372,7 +372,7 @@ public class VoiceScreen extends Screen {
         } catch (CarVoicePolicy.SessionStopped e) {
             FileLogger.log(TAG, "turn abandoned: voice session stopped");
         } catch (Exception e) {
-            FileLogger.log(TAG, "ERROR handleUtterance", e);
+            FileLogger.log(TAG, "ERROR handleUtterance " + e.getClass().getSimpleName());
             setStatus("Listening…");
         }
     }
@@ -380,6 +380,7 @@ public class VoiceScreen extends Screen {
     private String csrfToken = "";
 
     private void applyIdentity(HttpURLConnection conn, String turnUrl) {
+        conn.setInstanceFollowRedirects(false);
         String cookie = android.webkit.CookieManager.getInstance().getCookie(turnUrl);
         for (java.util.Map.Entry<String, String> header : CarVoiceCodec.identityHeaders(cookie, csrfToken).entrySet()) {
             conn.setRequestProperty(header.getKey(), header.getValue());
@@ -657,7 +658,7 @@ public class VoiceScreen extends Screen {
                 }
             }
         } catch (IOException e) {
-            FileLogger.log(TAG, "playTts stream read error", e);
+            FileLogger.log(TAG, "playTts stream read error " + e.getClass().getSimpleName());
         }
         FileLogger.log(TAG, "playTts wrote bytes=" + total);
         if (!session.stopped()) try {
