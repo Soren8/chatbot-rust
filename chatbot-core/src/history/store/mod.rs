@@ -388,7 +388,12 @@ impl RedbHistoryStore {
         level: PrivacyLevel,
         key: &EncryptionKey,
     ) -> Result<Option<PolicyChange>, StoreError> {
-        let (meta, current_policy) = self.load_meta_policy(user_id, set_id, key)?;
+        // Meta, policy and the content resealed below come from one commit, so
+        // a racing commit is a version mismatch here or at commit, never a
+        // manifest opened against a stale version.
+        let txn = self.db.begin_read()?;
+        let meta = chunks::read_meta(&txn, user_id, set_id)?;
+        let current_policy = chunks::read_policy(&txn, user_id, set_id, key)?;
         if meta.version != expected {
             return Err(StoreError::Conflict {
                 current: meta.version,
@@ -405,7 +410,7 @@ impl RedbHistoryStore {
         let blob = if meta.blob_format.is_chunked() {
             None
         } else {
-            let snap = self.load_snapshot(user_id, set_id, key)?;
+            let snap = Self::load_whole_blob(&txn, user_id, set_id, &meta, key)?;
             Some(crypto::seal_blob(
                 user_id,
                 set_id,
@@ -416,7 +421,7 @@ impl RedbHistoryStore {
             )?)
         };
         let manifest = if meta.blob_format.is_chunked() {
-            let old = self.load_manifest(user_id, set_id, expected, key)?;
+            let old = chunks::read_manifest(&txn, user_id, set_id, expected, key)?;
             Some(crypto::seal_manifest_v1(user_id, set_id, next, &old, key)?)
         } else {
             None
@@ -486,12 +491,23 @@ impl RedbHistoryStore {
         set_id: SetId,
         key: &EncryptionKey,
     ) -> Result<SetSnapshot, StoreError> {
-        let meta = self.load_meta(user_id, set_id)?;
-        if meta.blob_format.is_chunked() {
-            let logical = self.load_logical(user_id, set_id, key)?;
-            return self.materialize_snapshot(user_id, &logical, key);
-        }
         let txn = self.db.begin_read()?;
+        let meta = chunks::read_meta(&txn, user_id, set_id)?;
+        if meta.blob_format.is_chunked() {
+            return Self::load_chunked_snapshot(&txn, user_id, set_id, &meta, key);
+        }
+        Self::load_whole_blob(&txn, user_id, set_id, &meta, key)
+    }
+
+    /// A format 0/1 set's blob and policy as committed in `txn`, the one
+    /// that produced `meta`.
+    fn load_whole_blob(
+        txn: &redb::ReadTransaction,
+        user_id: &str,
+        set_id: SetId,
+        meta: &SetMetaValue,
+        key: &EncryptionKey,
+    ) -> Result<SetSnapshot, StoreError> {
         let blob_table = txn.open_table(SETS_BLOB)?;
         let id_key = set_id_key(set_id);
         let blob = blob_table
@@ -506,7 +522,7 @@ impl RedbHistoryStore {
             key,
         )?;
         let mut snapshot = payload.into_snapshot(set_id, meta.version, meta.is_default);
-        snapshot.privacy_level = self.load_policy(user_id, set_id, key)?;
+        snapshot.privacy_level = chunks::read_policy(txn, user_id, set_id, key)?;
         Ok(snapshot)
     }
 
