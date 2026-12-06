@@ -393,6 +393,7 @@ An inline system prompt on durable chat/regenerate admission is applied only aft
 
 - **redb write transactions** serialize commits; CAS provides logical multi-tab safety.
 - **One read transaction per store read:** the manifest AAD binds the set version, so snapshots, pages, pairs and images each read meta, policy, manifest and content from a single redb read transaction. A concurrent commit or chunk migration cannot mix versions or surface as a spurious `DecryptFailed`/`NotFound`.
+- **`HistoryService::load`** materializes the cached logical snapshot in a new read transaction; if the set's version has moved since, it returns the current commit loaded whole from that transaction (uncached), so pair text and images never come from different versions.
 - **Commit and privacy-change pre-reads** (meta, policy, manifest, header, unchanged pairs) share one read transaction taken outside the write lock; the CAS in the write transaction reports a racing commit as a version conflict.
 - **Session generate lock** keeps one active stream per HTTP session (UX / provider cost).
 - **No file locks** on `sets.json` after cutover.

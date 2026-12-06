@@ -220,7 +220,10 @@ impl RedbHistoryStore {
     }
 
     /// Expand a cached logical snapshot into the public materialized DTO.
-    /// The cache entry is never mutated: callers get an owned copy.
+    /// The cache entry is never mutated: callers get an owned copy. When a
+    /// commit has moved the set past `logical.version`, the current commit is
+    /// loaded whole from this read transaction instead, so pair text and
+    /// images always come from one version.
     pub fn materialize_snapshot(
         &self,
         user_id: &str,
@@ -233,6 +236,12 @@ impl RedbHistoryStore {
         }
         let txn = self.db.begin_read()?;
         let meta = read_meta(&txn, user_id, inner.set_id)?;
+        if meta.version != inner.version {
+            if meta.blob_format.is_chunked() {
+                return Self::load_chunked_snapshot(&txn, user_id, inner.set_id, &meta, key);
+            }
+            return Self::load_whole_blob(&txn, user_id, inner.set_id, &meta, key);
+        }
         if !meta.blob_format.is_chunked() {
             return Ok(inner.clone());
         }

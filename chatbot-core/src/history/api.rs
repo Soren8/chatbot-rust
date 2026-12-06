@@ -2648,4 +2648,93 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, HistoryError::DecryptFailed), "{err:?}");
     }
+
+    /// `load` races commits that alternately drop and re-add every image:
+    /// each load is one committed content with its images resolved.
+    #[test]
+    fn audit_r3_load_sees_one_commit_while_images_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const COMMITS: usize = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = HistoryService::open_ephemeral(dir.path().join("race.redb")).unwrap();
+        let key = key();
+        let user = "audit-r3-load";
+        let jpeg = crate::chat_images::fixture_jpeg_data_url(16, 16);
+        let content = |tag: &str, image: bool| -> Vec<(String, String)> {
+            (0..4)
+                .map(|i| {
+                    let text = if image {
+                        format!("{tag} user {i}\n[IMAGE:{jpeg}]")
+                    } else {
+                        format!("{tag} user {i}")
+                    };
+                    (text, format!("{tag} assistant {i}"))
+                })
+                .collect()
+        };
+        let (a, b) = (content("A", true), content("B", false));
+        let set_id = svc.create_set(user, "race", &key).unwrap().set_id;
+        svc.ensure_chunked(user, set_id, &key).unwrap();
+        let mut snap = svc.store.load_snapshot(user, set_id, &key).unwrap();
+        snap.history = a.clone();
+        snap.pair_ids = (0..a.len()).map(|_| crate::history::types::PairId::new()).collect();
+        snap.version = svc.store.commit_snapshot(user, snap.version, snap.clone(), &key).unwrap().0;
+        let done = AtomicBool::new(false);
+
+        let (loads, failures) = std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let result = (|| {
+                    let mut snap = svc.store.load_snapshot(user, set_id, &key)?;
+                    for round in 0..COMMITS {
+                        snap.history = if round % 2 == 0 { b.clone() } else { a.clone() };
+                        snap.version = svc
+                            .store
+                            .commit_snapshot(user, snap.version, snap.clone(), &key)?
+                            .0;
+                    }
+                    Ok::<_, StoreError>(())
+                })();
+                done.store(true, Ordering::Release);
+                result
+            });
+            let read = || {
+                let mut loads = 0usize;
+                let mut failures = Vec::new();
+                while !done.load(Ordering::Acquire) && failures.len() < 5 {
+                    match svc.load(user, set_id, &key) {
+                        Ok(loaded) => {
+                            let tag = if loaded.history.first().is_some_and(|(_, x)| x.starts_with('A')) {
+                                "A"
+                            } else {
+                                "B"
+                            };
+                            let coherent = loaded.history.len() == 4
+                                && loaded.history.iter().enumerate().all(|(i, (u, x))| {
+                                    *x == format!("{tag} assistant {i}")
+                                        && u.starts_with(&format!("{tag} user {i}"))
+                                        && !u.contains("[IMAGE:unavailable]")
+                                        && (tag == "B" || u.contains("[IMAGE:data:image/"))
+                                });
+                            if !coherent {
+                                failures.push(format!("v{}: {:.300?}", loaded.version.0, loaded.history));
+                            }
+                        }
+                        Err(err) => failures.push(format!("load: {err:?}")),
+                    }
+                    loads += 1;
+                }
+                (loads, failures)
+            };
+            let other = s.spawn(read);
+            let (mut loads, mut failures) = read();
+            let (more, extra) = other.join().unwrap();
+            loads += more;
+            failures.extend(extra);
+            writer.join().unwrap().expect("writer commit");
+            (loads, failures)
+        });
+        assert!(loads > 0, "reader never ran");
+        assert!(failures.is_empty(), "after {loads} loads: {failures:#?}");
+    }
 }
