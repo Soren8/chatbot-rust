@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -59,6 +59,49 @@ where
     Ok(keys)
 }
 
+/// Meta of `set_id` as committed in `txn`, checked for ownership.
+fn read_meta(txn: &ReadTransaction, user_id: &str, set_id: SetId) -> Result<SetMetaValue, StoreError> {
+    let table = txn.open_table(SETS_META)?;
+    let row = table
+        .get(set_id_key(set_id).as_slice())?
+        .ok_or(StoreError::NotFound)?;
+    let meta = SetMetaValue::decode(row.value())
+        .ok_or(StoreError::Database("corrupt set meta".into()))?;
+    if meta.user_id != user_id {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(meta)
+}
+
+fn read_manifest(
+    txn: &ReadTransaction,
+    user_id: &str,
+    set_id: SetId,
+    version: SetVersion,
+    key: &EncryptionKey,
+) -> Result<ManifestV1, StoreError> {
+    let table = txn.open_table(SETS_MANIFEST)?;
+    let blob = table
+        .get(set_id_key(set_id).as_slice())?
+        .ok_or(StoreError::NotFound)?;
+    let manifest = crypto::open_manifest_v1(user_id, set_id, version, blob.value(), key)?;
+    Ok(manifest)
+}
+
+fn read_policy(
+    txn: &ReadTransaction,
+    user_id: &str,
+    set_id: SetId,
+    key: &EncryptionKey,
+) -> Result<PrivacyLevel, StoreError> {
+    let table = txn.open_table(SETS_POLICY)?;
+    let level = match table.get(set_id_key(set_id).as_slice())? {
+        Some(blob) => crypto::open_policy_v1(user_id, set_id, blob.value(), key)?,
+        None => PrivacyLevel::default_chat(),
+    };
+    Ok(level)
+}
+
 impl RedbHistoryStore {
     pub fn load_logical(
         &self,
@@ -66,38 +109,28 @@ impl RedbHistoryStore {
         set_id: SetId,
         key: &EncryptionKey,
     ) -> Result<LogicalSnapshot, StoreError> {
-        let meta = self.load_meta(user_id, set_id)?;
+        let txn = self.db.begin_read()?;
+        let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
             let snap = self.load_snapshot(user_id, set_id, key)?;
             return Ok(LogicalSnapshot::from_normalized(snap));
         }
-        Ok(LogicalSnapshot::from_normalized(
-            self.load_logical_chunked(user_id, set_id, &meta, key)?,
-        ))
-    }
-
-    fn load_logical_chunked(
-        &self,
-        user_id: &str,
-        set_id: SetId,
-        meta: &SetMetaValue,
-        key: &EncryptionKey,
-    ) -> Result<SetSnapshot, StoreError> {
-        Ok(self.load_chunked_window(user_id, set_id, meta, key, |total| 0..total)?.0)
+        let (snap, _, _) = Self::load_chunked_window(&txn, user_id, set_id, &meta, key, |total| 0..total)?;
+        Ok(LogicalSnapshot::from_normalized(snap))
     }
 
     /// Header, name, policy and manifest plus only the pairs in the range
-    /// `window` picks from the pair count. The snapshot's `history` and
-    /// `pair_ids` hold just that range.
+    /// `window` picks from the pair count, all read in `txn` (the one that
+    /// produced `meta`). The snapshot's `history` and `pair_ids` hold just
+    /// that range.
     fn load_chunked_window(
-        &self,
+        txn: &ReadTransaction,
         user_id: &str,
         set_id: SetId,
         meta: &SetMetaValue,
         key: &EncryptionKey,
         window: impl FnOnce(usize) -> std::ops::Range<usize>,
     ) -> Result<(SetSnapshot, ManifestV1, std::ops::Range<usize>), StoreError> {
-        let txn = self.db.begin_read()?;
         let id_key = set_id_key(set_id);
         let header_table = txn.open_table(SETS_HEADER)?;
         let manifest_table = txn.open_table(SETS_MANIFEST)?;
@@ -164,7 +197,7 @@ impl RedbHistoryStore {
             history,
             pair_ids,
             is_default: meta.is_default,
-            privacy_level: self.load_policy(user_id, set_id, key)?,
+            privacy_level: read_policy(txn, user_id, set_id, key)?,
         };
         Ok((snapshot, manifest, range))
     }
@@ -181,12 +214,13 @@ impl RedbHistoryStore {
         if inner.pair_ids.is_empty() {
             return Ok(inner.clone());
         }
-        let meta = self.load_meta(user_id, inner.set_id)?;
+        let txn = self.db.begin_read()?;
+        let meta = read_meta(&txn, user_id, inner.set_id)?;
         if !meta.blob_format.is_chunked() {
             return Ok(inner.clone());
         }
-        let manifest = self.load_manifest(user_id, inner.set_id, meta.version, key)?;
-        let images = self.images_for_entries(user_id, inner.set_id, &manifest, &manifest.pairs, key)?;
+        let manifest = read_manifest(&txn, user_id, inner.set_id, meta.version, key)?;
+        let images = Self::images_for_entries(&txn, user_id, inner.set_id, &manifest, &manifest.pairs, key)?;
         let mut snap = inner.clone();
         for (user, _) in &mut snap.history {
             *user = materialize_full(user, &images);
@@ -201,19 +235,9 @@ impl RedbHistoryStore {
         version: SetVersion,
         key: &EncryptionKey,
     ) -> Result<ManifestV1, StoreError> {
-        let _ = self.load_meta(user_id, set_id)?;
         let txn = self.db.begin_read()?;
-        let table = txn.open_table(SETS_MANIFEST)?;
-        let blob = table
-            .get(set_id_key(set_id).as_slice())?
-            .ok_or(StoreError::NotFound)?;
-        Ok(crypto::open_manifest_v1(
-            user_id,
-            set_id,
-            version,
-            blob.value(),
-            key,
-        )?)
+        read_meta(&txn, user_id, set_id)?;
+        read_manifest(&txn, user_id, set_id, version, key)
     }
 
     pub fn load_image_by_id(
@@ -223,35 +247,35 @@ impl RedbHistoryStore {
         image_id: ImageId,
         key: &EncryptionKey,
     ) -> Result<Option<ImagePayloadV1>, StoreError> {
-        let sealed_in = self.image_sealed_in(user_id, set_id, image_id, key)?;
-        self.open_image(user_id, set_id, sealed_in, image_id, key)
+        let txn = self.db.begin_read()?;
+        let sealed_in = Self::image_sealed_in(&txn, user_id, set_id, image_id, key)?;
+        Self::open_image(&txn, user_id, set_id, sealed_in, image_id, key)
     }
 
     /// Set holding (and bound into the AAD of) one image/thumb of a chunked set.
     fn image_sealed_in(
-        &self,
+        txn: &ReadTransaction,
         user_id: &str,
         set_id: SetId,
         image_id: ImageId,
         key: &EncryptionKey,
     ) -> Result<SetId, StoreError> {
-        let meta = self.load_meta(user_id, set_id)?;
+        let meta = read_meta(txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
             return Ok(set_id);
         }
-        let manifest = self.load_manifest(user_id, set_id, meta.version, key)?;
+        let manifest = read_manifest(txn, user_id, set_id, meta.version, key)?;
         Ok(manifest.sealed_in(set_id, image_id.as_uuid()))
     }
 
     fn open_image(
-        &self,
+        txn: &ReadTransaction,
         user_id: &str,
         set_id: SetId,
         sealed_in: SetId,
         image_id: ImageId,
         key: &EncryptionKey,
     ) -> Result<Option<ImagePayloadV1>, StoreError> {
-        let txn = self.db.begin_read()?;
         let blob = shared::read_blob(
             &txn.open_table(IMAGE_BLOBS)?,
             &txn.open_table(PRESERVED_BLOBS)?,
@@ -270,7 +294,7 @@ impl RedbHistoryStore {
     }
 
     fn images_for_entries(
-        &self,
+        txn: &ReadTransaction,
         user_id: &str,
         set_id: SetId,
         manifest: &ManifestV1,
@@ -281,7 +305,7 @@ impl RedbHistoryStore {
         for entry in entries {
             for image_id in &entry.image_ids {
                 let sealed_in = manifest.sealed_in(set_id, image_id.as_uuid());
-                if let Some(payload) = self.open_image(user_id, set_id, sealed_in, *image_id, key)? {
+                if let Some(payload) = Self::open_image(txn, user_id, set_id, sealed_in, *image_id, key)? {
                     images.insert(*image_id, (payload.mime, payload.bytes));
                 }
             }
@@ -296,19 +320,19 @@ impl RedbHistoryStore {
         image_id: ImageId,
         key: &EncryptionKey,
     ) -> Result<Option<(String, Vec<u8>)>, StoreError> {
-        let sealed_in = self.image_sealed_in(user_id, set_id, image_id, key)?;
-        self.open_thumb(user_id, set_id, sealed_in, image_id, key)
+        let txn = self.db.begin_read()?;
+        let sealed_in = Self::image_sealed_in(&txn, user_id, set_id, image_id, key)?;
+        Self::open_thumb(&txn, user_id, set_id, sealed_in, image_id, key)
     }
 
     fn open_thumb(
-        &self,
+        txn: &ReadTransaction,
         user_id: &str,
         set_id: SetId,
         sealed_in: SetId,
         image_id: ImageId,
         key: &EncryptionKey,
     ) -> Result<Option<(String, Vec<u8>)>, StoreError> {
-        let txn = self.db.begin_read()?;
         let blob = shared::read_blob(
             &txn.open_table(THUMB_BLOBS)?,
             &txn.open_table(PRESERVED_BLOBS)?,
@@ -336,7 +360,8 @@ impl RedbHistoryStore {
         before: Option<usize>,
         thumbnails: bool,
     ) -> Result<SetPage, StoreError> {
-        let meta = self.load_meta(user_id, set_id)?;
+        let txn = self.db.begin_read()?;
+        let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
             let snap = self.load_snapshot(user_id, set_id, key)?;
             let page = page_history(snap.history.len(), limit, before);
@@ -361,7 +386,7 @@ impl RedbHistoryStore {
             });
         }
 
-        let (logical, manifest, range) = self.load_chunked_window(user_id, set_id, &meta, key, |total| {
+        let (logical, manifest, range) = Self::load_chunked_window(&txn, user_id, set_id, &meta, key, |total| {
             let page = page_history(total, limit, before);
             page.start..page.end
         })?;
@@ -376,7 +401,7 @@ impl RedbHistoryStore {
                 .map(|(u, a)| (defer_image_payloads(u), a.clone()))
                 .collect()
         } else {
-            let images = self.images_for_entries(user_id, set_id, &manifest, window, key)?;
+            let images = Self::images_for_entries(&txn, user_id, set_id, &manifest, window, key)?;
             slice
                 .iter()
                 .map(|(u, a)| (materialize_full(u, &images), a.clone()))
@@ -405,7 +430,8 @@ impl RedbHistoryStore {
         pair_index: usize,
         key: &EncryptionKey,
     ) -> Result<(SetVersion, (String, String)), StoreError> {
-        let meta = self.load_meta(user_id, set_id)?;
+        let txn = self.db.begin_read()?;
+        let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
             let snap = self.load_snapshot(user_id, set_id, key)?;
             let pair = snap
@@ -415,7 +441,7 @@ impl RedbHistoryStore {
                 .ok_or(StoreError::InvalidInput)?;
             return Ok((snap.version, pair));
         }
-        let (logical, manifest, _) = self.load_chunked_window(user_id, set_id, &meta, key, |_| {
+        let (logical, manifest, _) = Self::load_chunked_window(&txn, user_id, set_id, &meta, key, |_| {
             pair_index..pair_index.saturating_add(1)
         })?;
         let (user, assistant) = logical
@@ -428,7 +454,7 @@ impl RedbHistoryStore {
             .get(pair_index)
             .ok_or(StoreError::InvalidInput)?;
         let images =
-            self.images_for_entries(user_id, set_id, &manifest, std::slice::from_ref(entry), key)?;
+            Self::images_for_entries(&txn, user_id, set_id, &manifest, std::slice::from_ref(entry), key)?;
         Ok((
             logical.version,
             (materialize_full(&user, &images), assistant),
@@ -443,7 +469,8 @@ impl RedbHistoryStore {
         image_index: usize,
         key: &EncryptionKey,
     ) -> Result<(String, Vec<u8>), StoreError> {
-        let meta = self.load_meta(user_id, set_id)?;
+        let txn = self.db.begin_read()?;
+        let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
             let snap = self.load_snapshot(user_id, set_id, key)?;
             let pair = snap
@@ -455,7 +482,7 @@ impl RedbHistoryStore {
                 .ok_or(StoreError::NotFound)?;
             return Ok(payload);
         }
-        let manifest = self.load_manifest(user_id, set_id, meta.version, key)?;
+        let manifest = read_manifest(&txn, user_id, set_id, meta.version, key)?;
         let entry = manifest
             .pairs
             .get(pair_index)
@@ -466,8 +493,7 @@ impl RedbHistoryStore {
             .copied()
             .ok_or(StoreError::NotFound)?;
         let sealed_in = manifest.sealed_in(set_id, image_id.as_uuid());
-        let payload = self
-            .open_image(user_id, set_id, sealed_in, image_id, key)?
+        let payload = Self::open_image(&txn, user_id, set_id, sealed_in, image_id, key)?
             .ok_or(StoreError::NotFound)?;
         Ok((payload.mime, payload.bytes))
     }
@@ -482,7 +508,8 @@ impl RedbHistoryStore {
         image_index: usize,
         key: &EncryptionKey,
     ) -> Result<(String, Vec<u8>), StoreError> {
-        let meta = self.load_meta(user_id, set_id)?;
+        let txn = self.db.begin_read()?;
+        let meta = read_meta(&txn, user_id, set_id)?;
         if !meta.blob_format.is_chunked() {
             let (mime, bytes) = self.load_image(user_id, set_id, pair_index, image_index, key)?;
             if let Some(jpeg) = ui_thumb_jpeg(&bytes) {
@@ -490,7 +517,7 @@ impl RedbHistoryStore {
             }
             return Ok((mime, bytes));
         }
-        let manifest = self.load_manifest(user_id, set_id, meta.version, key)?;
+        let manifest = read_manifest(&txn, user_id, set_id, meta.version, key)?;
         let entry = manifest
             .pairs
             .get(pair_index)
@@ -501,10 +528,10 @@ impl RedbHistoryStore {
             .copied()
             .ok_or(StoreError::NotFound)?;
         let sealed_in = manifest.sealed_in(set_id, image_id.as_uuid());
-        if let Some(thumb) = self.open_thumb(user_id, set_id, sealed_in, image_id, key)? {
+        if let Some(thumb) = Self::open_thumb(&txn, user_id, set_id, sealed_in, image_id, key)? {
             return Ok(thumb);
         }
-        if let Some(img) = self.open_image(user_id, set_id, sealed_in, image_id, key)? {
+        if let Some(img) = Self::open_image(&txn, user_id, set_id, sealed_in, image_id, key)? {
             if let Some(jpeg) = ui_thumb_jpeg(&img.bytes) {
                 return Ok(("image/jpeg".into(), jpeg));
             }
@@ -1447,6 +1474,73 @@ mod tests {
         assert_eq!(snap.version, next);
         assert_eq!(snap.history, history);
         assert_eq!(snap.privacy_level, PrivacyLevel::NonPrivate);
+    }
+
+    /// Every chunked read sees one committed state: a reader racing a writer
+    /// that rewrites every pair never mixes versions or fails to decrypt.
+    #[test]
+    fn audit_store_chunked_reads_see_one_commit_under_concurrent_writes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const COMMITS: usize = 150;
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbHistoryStore::open(dir.path().join("history.redb")).unwrap();
+        let key = key();
+        let content = |tag: &str| -> Vec<(String, String)> {
+            (0..4)
+                .map(|i| (format!("{tag} user {i}"), format!("{tag} assistant {i}")))
+                .collect()
+        };
+        let (a, b) = (content("A"), content("B"));
+        let set_id = chunked_set(&store, &a, &key);
+        let done = AtomicBool::new(false);
+
+        let (loads, failures) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut snap = store.load_snapshot(USER, set_id, &key).unwrap();
+                for round in 0..COMMITS {
+                    snap.history = if round % 2 == 0 { b.clone() } else { a.clone() };
+                    let (version, _) = store
+                        .commit_snapshot(USER, snap.version, snap.clone(), &key)
+                        .unwrap();
+                    snap.version = version;
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut loads = 0usize;
+            let mut failures = Vec::new();
+            while !done.load(Ordering::Acquire) && failures.len() < 5 {
+                match store.load_logical(USER, set_id, &key) {
+                    Ok(logical) => {
+                        let history = logical.into_snapshot().history;
+                        if history != a && history != b {
+                            failures.push(format!("load_logical mixed: {history:?}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("load_logical: {err:?}")),
+                }
+                match store.load_page(USER, set_id, &key, Some(2), None, false) {
+                    Ok(page) => {
+                        if page.history != a[2..] && page.history != b[2..] {
+                            failures.push(format!("load_page mixed: {:?}", page.history));
+                        }
+                    }
+                    Err(err) => failures.push(format!("load_page: {err:?}")),
+                }
+                match store.load_pair(USER, set_id, 3, &key) {
+                    Ok((_, pair)) => {
+                        if pair != a[3] && pair != b[3] {
+                            failures.push(format!("load_pair mixed: {pair:?}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("load_pair: {err:?}")),
+                }
+                loads += 1;
+            }
+            (loads, failures)
+        });
+        assert!(loads > 0, "reader never ran");
+        assert!(failures.is_empty(), "after {loads} load rounds: {failures:#?}");
     }
 
     /// Chunk cleanup is part of the delete: when it fails, nothing is deleted.
