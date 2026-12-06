@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn carry_moves_only_the_closures_opens_to_the_awaiting_thread() {
-        take_all();
+        let _ = take_all();
         let (_, carried) = std::thread::spawn(|| {
             image_opened();
             carry(|| {
@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn carry_keeps_counts_already_on_the_thread() {
-        take_all();
+        let _ = take_all();
         image_opened();
         let (_, carried) = carry(thumb_opened);
         assert_eq!(take_blob_opens(), BlobOpens { pairs: 0, images: 1, thumbs: 0 });
