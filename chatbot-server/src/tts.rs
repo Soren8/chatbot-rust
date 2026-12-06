@@ -398,11 +398,16 @@ pub async fn handle_tts_stream(
     let result = backend::synthesize_pcm(cleaned.clone(), &owned_policy).await;
     match result {
         Ok(clip) => {
-            let audio = match encode_tts_wire_audio(
-                &clip.pcm,
-                clip.sample_rate,
-                &admitted_destination.codec,
-            ) {
+            let codec = admitted_destination.codec.clone();
+            let encoded = tokio::task::spawn_blocking(move || {
+                encode_tts_wire_audio(&clip.pcm, clip.sample_rate, &codec)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                error!(?err, "TTS encoding task failed");
+                Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "TTS encoding failed"))
+            });
+            let audio = match encoded {
                 Ok(audio) => audio,
                 Err(err) => {
                     lease.fail();

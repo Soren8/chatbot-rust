@@ -23,6 +23,7 @@ mod audit_http;
 mod audit_sets;
 mod audit_generation;
 mod audit_ratelimit;
+mod audit_r2_server;
 mod audit_tests_rate_paths;
 mod auth_hash_offload;
 mod auth_rejections;
