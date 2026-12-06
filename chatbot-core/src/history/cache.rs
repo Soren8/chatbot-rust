@@ -140,6 +140,7 @@ impl SetCache {
         user: &str,
         set_id: SetId,
         expected_version: SetVersion,
+        created_at: u64,
         updated_at: u64,
     ) -> Option<SetSummary> {
         let map_key = Self::key(user, set_id);
@@ -150,6 +151,7 @@ impl SetCache {
                     set_id,
                     version: entry.version,
                     display_name: entry.snapshot.as_snapshot().display_name.clone(),
+                    created_at,
                     updated_at,
                     is_default: entry.snapshot.as_snapshot().is_default,
                     privacy_level: entry.snapshot.as_snapshot().privacy_level,
@@ -174,6 +176,7 @@ impl SetCache {
             set_id,
             version: entry.version,
             display_name: entry.display_name.clone(),
+            created_at,
             updated_at,
             is_default: entry.is_default,
             privacy_level: entry.privacy_level,
@@ -345,9 +348,10 @@ mod tests {
             .get_snapshot_if_version("alice", set_id, SetVersion(2))
             .is_none());
         let summary = cache
-            .get_summary_if_version("alice", set_id, SetVersion(3), 99)
+            .get_summary_if_version("alice", set_id, SetVersion(3), 42, 99)
             .unwrap();
         assert_eq!(summary.display_name, "work");
+        assert_eq!(summary.created_at, 42);
         assert_eq!(summary.updated_at, 99);
         cache.invalidate("alice", set_id);
         assert!(cache

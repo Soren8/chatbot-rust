@@ -274,6 +274,8 @@ pub struct SetSummary {
     pub set_id: SetId,
     pub version: SetVersion,
     pub display_name: String,
+    /// Creation time in ms since the epoch; `updated_at` for rows without one.
+    pub created_at: u64,
     pub updated_at: u64,
     pub is_default: bool,
     pub privacy_level: PrivacyLevel,

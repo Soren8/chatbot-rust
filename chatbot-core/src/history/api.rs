@@ -417,9 +417,14 @@ impl HistoryService {
             Err(err) => return Err(err.into()),
         };
         let updated_at = updated_at.unwrap_or(meta.updated_at);
+        let created_at = if meta.created_at == 0 {
+            updated_at
+        } else {
+            meta.created_at
+        };
         if let Some(summary) =
             self.cache
-                .get_summary_if_version(user, set_id, meta.version, updated_at)
+                .get_summary_if_version(user, set_id, meta.version, created_at, updated_at)
         {
             return Ok(Some(summary));
         }
@@ -450,6 +455,7 @@ impl HistoryService {
             set_id,
             version: meta.version,
             display_name,
+            created_at,
             updated_at,
             is_default: meta.is_default,
             privacy_level,

@@ -668,6 +668,7 @@ impl RedbHistoryStore {
             set_id,
             version,
             display_name: display_name.to_owned(),
+            created_at: now,
             updated_at: now,
             is_default,
             privacy_level,

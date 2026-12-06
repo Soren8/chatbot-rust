@@ -219,6 +219,11 @@ impl UserStore {
         Ok(CreateOutcome::Created)
     }
 
+    pub fn user_exists(&self, username: &str) -> Result<bool, UserStoreError> {
+        let normalised = normalise_username(username).map_err(UserStoreError::Crypto)?;
+        Ok(self.load_users()?.contains_key(&normalised))
+    }
+
     pub fn validate_user(&self, username: &str, password: &str) -> Result<bool, UserStoreError> {
         let normalised = normalise_username(username).map_err(UserStoreError::Crypto)?;
         let users = self.load_users()?;
@@ -668,6 +673,25 @@ mod tests {
             .load_users()
             .expect("load users")
             .contains_key("alice"));
+    }
+
+    #[test]
+    fn audit_followup_user_exists_reports_normalised_usernames() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = UserStore::open(root.path()).expect("open store");
+        assert!(!store.user_exists("alice").expect("lookup before signup"));
+        store
+            .create_user("alice", "existing-password-hash")
+            .expect("create alice");
+        assert!(store.user_exists("alice").expect("lookup alice"));
+        assert!(store.user_exists("  alice ").expect("lookup trimmed alice"));
+        assert!(!store.user_exists("bob").expect("lookup bob"));
+        assert!(matches!(
+            store
+                .create_user(" alice", "other-hash")
+                .expect("duplicate signup"),
+            CreateOutcome::AlreadyExists
+        ));
     }
 
     #[test]

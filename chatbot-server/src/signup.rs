@@ -89,6 +89,17 @@ pub async fn handle_signup_post(
         }
     };
 
+    let mut store = accounts.users().map_err(|err| {
+        map_user_store_err(err, "signup::post", "Unable to create user")
+    })?;
+
+    if store
+        .user_exists(&username)
+        .map_err(|err| map_user_store_err(err, "signup::post::user_exists", "Unable to create user"))?
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, "User already exists."));
+    }
+
     // bcrypt at DEFAULT_COST is ~100-300 ms of CPU; keep it off the async
     // worker so streams sharing it keep flowing.
     let blocking_password = password.to_owned();
@@ -110,10 +121,6 @@ pub async fn handle_signup_post(
                 err,
             )
         })?;
-
-    let mut store = accounts.users().map_err(|err| {
-        map_user_store_err(err, "signup::post", "Unable to create user")
-    })?;
 
     match store.create_user(&username, &hashed) {
         Ok(CreateOutcome::Created) => {

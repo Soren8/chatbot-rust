@@ -786,7 +786,10 @@ fn parse_yaml_config_contents(contents: &str) -> RawConfig {
 /// `OPENROUTER_API_KEY`, as OpenRouter `llms` entries do.
 fn voice_api_key(configured: Option<String>, base_url: &str) -> Option<String> {
     let configured = configured.filter(|key| !key.trim().is_empty());
-    if configured.is_some() || !base_url.contains("openrouter.ai") {
+    let host = url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    if configured.is_some() || host.as_deref() != Some("openrouter.ai") {
         return configured;
     }
     env::var("OPENROUTER_API_KEY").ok().filter(|key| !key.trim().is_empty())
@@ -2109,6 +2112,32 @@ mod tests {
         assert_eq!(
             finalized_key("xai", "https://proxy.example/v1").as_deref(),
             Some("xai-key")
+        );
+    }
+
+    #[test]
+    fn audit_followup_voice_api_key_requires_exact_openrouter_host() {
+        let _lock = test_lock();
+        let _openrouter_guard = EnvVarGuard::set("OPENROUTER_API_KEY", "or-key");
+
+        for base_url in [
+            "https://openrouter.ai.example.net/v1",
+            "https://evil.example/openrouter.ai/v1",
+            "https://evil.example/v1?h=openrouter.ai",
+            "https://notopenrouter.ai/v1",
+            "not a url openrouter.ai",
+        ] {
+            assert_eq!(voice_api_key(None, base_url), None, "{base_url}");
+        }
+
+        assert_eq!(
+            voice_api_key(None, "https://openrouter.ai/api/v1").as_deref(),
+            Some("or-key")
+        );
+        assert_eq!(
+            voice_api_key(Some("explicit".to_string()), "https://openrouter.ai.example.net/v1")
+                .as_deref(),
+            Some("explicit")
         );
     }
 
