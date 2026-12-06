@@ -367,7 +367,7 @@ The implemented `SetCache` holds plaintext `Arc<LogicalSnapshot>` values, with T
 | `POST /chat` | `set_name` | `set_id` (+ optional `expected_version`); respond with `new_version` if practical (trailer/event) or client re-lists |
 | `POST /regenerate` | `set_name`, `pair_index` | `set_id`, `pair_index`, `expected_version`; non-destructive prepare |
 | `POST /load_set` | `set_name` → replace session | `set_id` → load snapshot; return history + `version`; update cache slot only |
-| `GET /get_sets` | names from decrypted map | list via `HistoryService`; include `set_id`, `version`, `name` |
+| `GET /get_sets` | names from decrypted map | list via `HistoryService`; include `set_id`, `version`, `name`, `created` |
 | `POST /create_set` | name only | create → return `set_id`, `version` |
 | `POST /delete_set` / rename | by name | by `set_id` + `expected_version` |
 | `POST /delete_message` | session history RMW + store | `HistoryService::delete_pair` with CAS + content match |

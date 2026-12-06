@@ -186,7 +186,9 @@ TTS admission receipts are owner-scoped RAM records retained for 24 hours; a
 replay rechecks authorization and returns the valid token, or replaces an expired
 token for that same sentence. STT receipts fingerprint audio bytes, codec and set
 binding, and replay the transcript without a second backend call; they expire
-after 10 minutes and their transcript bytes are zeroized on drop. A dedicated
+after 10 minutes and their transcript bytes are zeroized on drop. A 60-second
+background task purges expired STT, generation and TTS admission receipts, so
+idle owners' receipts do not wait for the next insert. A dedicated
 STT receipt owner in `AppServices` keeps transcripts and in-flight serialization
 separate from generation lifetime. Composed page tests drive STT response-loss
 replay through speech submission and verify one chat turn; queue tests feed
