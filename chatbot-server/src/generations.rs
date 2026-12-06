@@ -425,7 +425,7 @@ impl EventText {
         self.pending.push_str(text);
         loop {
             let tags: &[&str] = if self.thinking {
-                &["</think>", "</thinking>"]
+                &["</think>", "</thinking>", "[BEGIN FINAL RESPONSE]"]
             } else {
                 &["<think>", "<thinking>"]
             };
@@ -445,7 +445,8 @@ impl EventText {
             let held = if end {
                 0
             } else {
-                (1..=self.pending.len().min(10))
+                let longest = tags.iter().map(|tag| tag.len()).max().unwrap_or(0);
+                (1..=self.pending.len().min(longest))
                     .filter(|len| {
                         self.pending.is_char_boundary(self.pending.len() - len)
                             && tags.iter().any(|tag| {
@@ -826,5 +827,85 @@ mod tests {
         drop(held);
         let again = tokio::time::timeout(Duration::from_millis(50), registry.admission_lock("user:a")).await;
         assert!(again.is_ok(), "released owner admits again");
+    }
+
+    const AUDIT_R2_MARKER: &str = "[BEGIN FINAL RESPONSE]";
+
+    fn audit_r2_think_project(chunks: &[&str]) -> Vec<(String, String)> {
+        let generation = audit_generation_fixture("think");
+        let mut text = EventText::default();
+        for chunk in chunks {
+            text.push(&generation, chunk, false);
+        }
+        text.push(&generation, "", true);
+        let state = generation.state.lock().unwrap();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for event in &state.events {
+            match out.last_mut() {
+                Some((kind, text)) if *kind == event.kind => text.push_str(&event.text),
+                _ => out.push((event.kind.clone(), event.text.clone())),
+            }
+        }
+        out
+    }
+
+    fn audit_r2_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect()
+    }
+
+    #[test]
+    fn audit_r2_think_whole_marker_closes_thinking() {
+        let whole = format!("<think>reason{AUDIT_R2_MARKER}answer");
+        assert_eq!(
+            audit_r2_think_project(&[&whole]),
+            audit_r2_pairs(&[("thinking", "reason"), ("delta", "answer")])
+        );
+    }
+
+    #[test]
+    fn audit_r2_think_marker_split_at_every_offset_matches_unsplit() {
+        let whole = format!("<think>reason{AUDIT_R2_MARKER}answer");
+        let expected = audit_r2_pairs(&[("thinking", "reason"), ("delta", "answer")]);
+        assert_eq!(audit_r2_think_project(&[&whole]), expected);
+        let start = whole.find(AUDIT_R2_MARKER).unwrap();
+        for split in start..=start + AUDIT_R2_MARKER.len() {
+            let (a, b) = whole.split_at(split);
+            assert_eq!(audit_r2_think_project(&[a, b]), expected, "split at byte {split}");
+        }
+        let chars: Vec<String> = whole.chars().map(String::from).collect();
+        let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+        assert_eq!(audit_r2_think_project(&chars), expected, "one character per chunk");
+    }
+
+    #[test]
+    fn audit_r2_think_partial_marker_prefix_stays_thinking_text() {
+        assert_eq!(
+            audit_r2_think_project(&["<think>a[BEGIN FINAL", " RESP done"]),
+            audit_r2_pairs(&[("thinking", "a[BEGIN FINAL RESP done")])
+        );
+        assert_eq!(
+            audit_r2_think_project(&["<think>a[BEGIN FINAL RESPONSE"]),
+            audit_r2_pairs(&[("thinking", "a[BEGIN FINAL RESPONSE")]),
+            "an unfinished marker at end of stream is flushed as thinking"
+        );
+        assert_eq!(
+            audit_r2_think_project(&["<think>a[begin final response]b"]),
+            audit_r2_pairs(&[("thinking", "a[begin final response]b")]),
+            "matching is case-sensitive like core and the client"
+        );
+    }
+
+    #[test]
+    fn audit_r2_think_marker_outside_thinking_passes_through() {
+        let text = format!("hi {AUDIT_R2_MARKER} there");
+        assert_eq!(audit_r2_think_project(&[&text]), audit_r2_pairs(&[("delta", text.as_str())]));
+    }
+
+    #[test]
+    fn audit_r2_think_close_tag_behaviour_unchanged() {
+        let expected = audit_r2_pairs(&[("delta", "pre"), ("thinking", "r"), ("delta", "ans")]);
+        assert_eq!(audit_r2_think_project(&["pre<think>r</think>ans"]), expected);
+        assert_eq!(audit_r2_think_project(&["pre<thi", "nk>r</th", "ink>ans"]), expected);
+        assert_eq!(audit_r2_think_project(&["pre<thinking>r</thinking>ans"]), expected);
     }
 }
