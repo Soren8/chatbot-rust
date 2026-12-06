@@ -173,7 +173,7 @@ pub async fn handle_get_sets(
                 "name": s.display_name,
                 "version": s.version.get(),
                 "modified": (s.updated_at as f64) / 1000.0,
-                "created": (s.updated_at as f64) / 1000.0,
+                "created": (s.created_at as f64) / 1000.0,
                 "is_default": s.is_default,
                 "privacy_level": s.privacy_level,
                 "encrypted": true

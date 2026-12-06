@@ -809,6 +809,7 @@ impl RedbHistoryStore {
             set_id,
             version: fork.version,
             display_name: fork.display_name.to_owned(),
+            created_at: now,
             updated_at: now,
             is_default: false,
             privacy_level: fork.privacy_level,
