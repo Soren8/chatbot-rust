@@ -38,7 +38,7 @@ function testSlotKeyPredicates() {
 
 function testHashedSlotsAreHidden() {
   // Given a legacy 64-hex slot username, when checked, then it is hashed
-  // (the server no longer maps hashes, so it must never list).
+  // (the server does not map hashes, so it must never list).
   const hashed = 'a'.repeat(64);
   assert.equal(M.isHashedSlotUsername(hashed), true);
   assert.equal(M.isHashedSlotUsername('alice'), false);

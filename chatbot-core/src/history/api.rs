@@ -2151,11 +2151,11 @@ mod tests {
             let _ = second.join();
             panic!("second initializer did not start");
         }
-        // The first call is held just after observing no default. If the
-        // second reaches the same seam, both initializers observed absence
-        // before either can insert. With the mutation lock, the second stays
-        // behind the first until this bounded wait expires. Do not inspect the
-        // DashMap here: the first initializer still owns its entry guard.
+        // The first call is held just after observing no default, holding the
+        // user's name mutation mutex (`keyed_lock` has already released the
+        // DashMap shard). The second blocks on that mutex, so it must not reach
+        // the same seam before this bounded wait expires; if it did, both
+        // initializers would observe absence before either inserts.
         let second_checked = checked_rx.recv_timeout(HANDSHAKE_TIMEOUT).is_ok();
         release_tx.send(()).unwrap();
 

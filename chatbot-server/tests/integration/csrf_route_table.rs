@@ -5,8 +5,10 @@
 //! POST/PATCH/DELETE route in `chatbot-server/src/lib.rs` needs a row here
 //! (axum cannot list a router's routes, so the table cannot be derived).
 //! Each row also sends the same request with the session's own token and
-//! requires a different response, which proves the route exists and that the
-//! rejection came from the CSRF check rather than from the body or the auth.
+//! requires it to be admitted past the CSRF check: the route exists, the
+//! response is not the CSRF rejection and not a server error (a 502 from an
+//! unreachable fixture backend is allowed), which proves the rejection came
+//! from the CSRF check rather than from the body or the auth.
 
 use std::{collections::BTreeMap, collections::HashMap, path::Path, sync::Arc};
 
@@ -33,7 +35,8 @@ use tower::ServiceExt;
 
 use crate::common;
 
-const KEY: &str = "csrf-table-user-key";
+/// Fernet-format key (base64url of 32 bytes), as clients derive them.
+const KEY: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
 const PASSWORD: &str = "csrf-table-password";
 const STT_BOUNDARY: &str = "csrf-table-boundary";
 
@@ -323,7 +326,11 @@ async fn every_mutating_route_rejects_missing_and_foreign_csrf_tokens_without_si
             let accepted = send(&f, &route, session, Token::Own).await;
             let missing_route = accepted.0 == StatusCode::METHOD_NOT_ALLOWED
                 || (accepted.0 == StatusCode::NOT_FOUND && accepted.2 == Value::String(String::new()));
-            if missing_route || is_rejection(route.rejection, &accepted) {
+            let mentions_csrf = accepted.2["error"].as_str().is_some_and(|error| error.contains("CSRF"));
+            // Voice and model backends point at nothing, so 502 is the expected
+            // outcome of an admitted request that reaches them.
+            let server_error = accepted.0.is_server_error() && accepted.0 != StatusCode::BAD_GATEWAY;
+            if missing_route || is_rejection(route.rejection, &accepted) || mentions_csrf || server_error {
                 failures.push(format!("{} {} ({who}) with its own token: {accepted:?}", route.method, route.path));
             }
         }
