@@ -1,5 +1,11 @@
-use std::{env, time::Duration};
-use tracing::info;
+use std::{env, sync::Arc, time::Duration};
+use tracing::{debug, info};
+
+use crate::idempotency::SttReceipts;
+
+/// STT receipts hold plaintext transcripts, so their expiry is enforced on
+/// this short period instead of the configurable session purge interval.
+const STT_RECEIPT_PURGE_SECS: u64 = 60;
 
 /// Background purge for the router's identity: expired records are purged
 /// from that same HTTP store instance, plus the shared chat store.
@@ -44,6 +50,7 @@ pub fn spawn_session_purge_task_with_identity(
 /// live remember-store behavior.
 pub fn spawn_session_purge_task_with_services(services: crate::services::AppServices) {
     let interval_secs = purge_interval_secs();
+    spawn_stt_receipt_purge_task(services.stt_receipts());
 
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
@@ -71,10 +78,65 @@ pub fn spawn_session_purge_task_with_services(services: crate::services::AppServ
     });
 }
 
+fn spawn_stt_receipt_purge_task(receipts: Arc<SttReceipts>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(STT_RECEIPT_PURGE_SECS));
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            purge_stt_receipts(&receipts);
+        }
+    });
+}
+
+fn purge_stt_receipts(receipts: &SttReceipts) -> usize {
+    let removed = receipts.purge_expired();
+    if removed > 0 {
+        debug!(stt_receipts_removed = removed, "background STT receipt purge completed");
+    }
+    removed
+}
+
 fn purge_interval_secs() -> u64 {
     env::var("SESSION_PURGE_INTERVAL_SECS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|&secs| secs > 0)
         .unwrap_or(300)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    use axum::http::StatusCode;
+    use chatbot_core::operation_receipt::{OperationId, OperationRequest, ReceiptClock};
+    use serde_json::json;
+
+    use super::*;
+    use crate::idempotency::{SttReceipts, STT_RECEIPT_TTL_SECS};
+
+    struct FakeClock(AtomicU64);
+    impl ReceiptClock for FakeClock {
+        fn now_secs(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn audit_r2_background_tick_purges_expired_stt_receipts() {
+        assert!(STT_RECEIPT_PURGE_SECS <= 60);
+        let clock = Arc::new(FakeClock(AtomicU64::new(1_000)));
+        let receipts = SttReceipts::with_clock(clock.clone());
+        let operation = OperationRequest::new(OperationId::parse("op-0000000000000001").unwrap(), "/stt", &json!({}));
+        receipts.record("guest:idle", &operation, StatusCode::OK, json!({"text":"secret"}));
+
+        clock.0.store(1_000 + STT_RECEIPT_TTL_SECS, Ordering::SeqCst);
+        assert_eq!(purge_stt_receipts(&receipts), 1);
+        assert_eq!(receipts.owner_count(), 0);
+    }
 }
