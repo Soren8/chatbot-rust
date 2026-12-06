@@ -314,6 +314,10 @@ impl ConnectionService {
     }
 
     pub fn update(&self, user: &str, key: &EncryptionKey, id: Uuid, expected_revision: u64, patch: ConnectionPatch) -> Result<ConnectionRecord, ConnectionError> {
+        let mut name = Zeroizing::new(patch.name);
+        let mut base_url = Zeroizing::new(patch.base_url);
+        let mut username = Zeroizing::new(patch.username);
+        let mut password = Zeroizing::new(patch.password);
         let owner = self.verify(user, key)?;
         let tx = self.0.db.begin_write().map_err(storage)?;
         let (result, invalidate) = {
@@ -324,11 +328,12 @@ impl ConnectionService {
             if revision != expected_revision { return Err(ConnectionError::Conflict { current_revision: revision }); }
             let mut secret = unseal(&owner, id, revision, blob, key)?;
             drop(old);
-            if let Some(name) = patch.name { secret.name = name; }
+            // Swapping leaves each replaced plaintext in its zeroizing slot.
+            if let Some(name) = (*name).as_mut() { std::mem::swap(&mut secret.name, name); }
             let mut invalidate = false;
-            if let Some(url) = patch.base_url { invalidate |= url != secret.base_url; secret.base_url = url; }
-            if let Some(username) = patch.username { invalidate |= username != secret.username; secret.username = username; }
-            if let Some(password) = patch.password { invalidate |= password != secret.password; secret.password = password; }
+            if let Some(url) = (*base_url).as_mut() { invalidate |= *url != secret.base_url; std::mem::swap(&mut secret.base_url, url); }
+            if let Some(username) = (*username).as_mut() { invalidate |= *username != secret.username; std::mem::swap(&mut secret.username, username); }
+            if let Some(password) = (*password).as_mut() { invalidate |= *password != secret.password; std::mem::swap(&mut secret.password, password); }
             validate(&secret)?;
             let next = revision.checked_add(1).ok_or(ConnectionError::Corrupt)?;
             let blob = seal(&owner, id, next, &secret, key)?;
