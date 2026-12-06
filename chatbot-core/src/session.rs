@@ -475,14 +475,14 @@ impl ChatSessionStore {
             .unwrap_or_default()
     }
 
-    /// Owned memory replace. No-op when the session does not exist.
+    /// Owned memory replace. Creates the session (seeded with this store's
+    /// default prompt) when missing.
     pub fn update_memory(&self, session_id: &str, memory: &str) {
-        if let Some(entry) = self.entries.get(session_id) {
-            let mut data = entry.lock_data();
-            data.memory = memory.to_owned();
-            data.initialised = true;
-            data.last_used = Instant::now();
-        }
+        let entry = self.entry(session_id);
+        let mut data = entry.lock_data();
+        data.memory = memory.to_owned();
+        data.initialised = true;
+        data.last_used = Instant::now();
     }
 
     /// Owned system-prompt read. Unknown sessions report empty; created
@@ -494,14 +494,14 @@ impl ChatSessionStore {
             .unwrap_or_default()
     }
 
-    /// Owned system-prompt replace. No-op when the session does not exist.
+    /// Owned system-prompt replace. Creates the session (with empty memory)
+    /// when missing.
     pub fn update_system_prompt(&self, session_id: &str, prompt: &str) {
-        if let Some(entry) = self.entries.get(session_id) {
-            let mut data = entry.lock_data();
-            data.system_prompt = prompt.to_owned();
-            data.initialised = true;
-            data.last_used = Instant::now();
-        }
+        let entry = self.entry(session_id);
+        let mut data = entry.lock_data();
+        data.system_prompt = prompt.to_owned();
+        data.initialised = true;
+        data.last_used = Instant::now();
     }
 
     /// Default system prompt seeding new sessions in this store.
@@ -2176,12 +2176,12 @@ impl ChatService {
         self.sessions().update_history(session_id, history);
     }
 
-    /// Owned memory replace for server composition (no-op when missing).
+    /// Owned memory replace for server composition (creates when missing).
     pub fn update_session_memory(&self, session_id: &str, memory: &str) {
         self.sessions().update_memory(session_id, memory);
     }
 
-    /// Owned system-prompt replace for server composition (no-op when missing).
+    /// Owned system-prompt replace for server composition (creates when missing).
     pub fn update_session_system_prompt(&self, session_id: &str, prompt: &str) {
         self.sessions().update_system_prompt(session_id, prompt);
     }
@@ -3914,5 +3914,28 @@ mod audit_session_tests {
             store.purge_expired()
         }));
         assert!(survived.is_ok(), "poisoned entry must not break later operations");
+    }
+
+    #[test]
+    fn audit_r2_guest_memory_and_prompt_create_missing_entry() {
+        let store = ChatSessionStore::new(3600, "default-prompt".to_string());
+
+        let memory_only = "guest_audit_r2_memory_only";
+        store.update_memory(memory_only, "remember me");
+        assert_eq!(store.memory(memory_only), "remember me");
+        assert_eq!(store.system_prompt(memory_only), "default-prompt");
+
+        let prompt_only = "guest_audit_r2_prompt_only";
+        store.update_system_prompt(prompt_only, "custom prompt");
+        assert_eq!(store.system_prompt(prompt_only), "custom prompt");
+        assert_eq!(store.memory(prompt_only), "");
+
+        let both = "guest_audit_r2_both";
+        store.update_memory(both, "kept memory");
+        store.update_system_prompt(both, "kept prompt");
+        store.update_history(both, &[("u".into(), "a".into())]);
+        assert_eq!(store.memory(both), "kept memory");
+        assert_eq!(store.system_prompt(both), "kept prompt");
+        assert_eq!(store.history(both), vec![("u".to_string(), "a".to_string())]);
     }
 }

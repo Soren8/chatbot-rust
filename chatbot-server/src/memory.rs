@@ -158,7 +158,9 @@ pub async fn handle_update_memory(
             Err(err) => map_mutation_mirror_error(err),
         }
     } else {
-        chat.update_session_memory(&data_context.session().session_id, &memory_text);
+        if identity.has_live_session(cookie_header.as_deref()) {
+            chat.update_session_memory(&data_context.session().session_id, &memory_text);
+        }
 
         build_json_response(
             StatusCode::OK,
@@ -243,7 +245,9 @@ pub async fn handle_update_system_prompt(
             Err(err) => map_mutation_mirror_error(err),
         }
     } else {
-        chat.update_session_system_prompt(&data_context.session().session_id, &system_prompt);
+        if identity.has_live_session(cookie_header.as_deref()) {
+            chat.update_session_system_prompt(&data_context.session().session_id, &system_prompt);
+        }
 
         build_json_response(
             StatusCode::OK,
