@@ -56,6 +56,11 @@ A different send while a generation runs returns 409 `generation_active` with
 its generation descriptor. The client attaches to it and keeps the new message
 queued; it does not run a 429 retry loop.
 
+A send to a different set while the account's (or guest session's) generation
+lock is held stops that generation exactly as an explicit Stop does, waits up to
+5 seconds for it to settle and is then admitted. If it has not settled, the
+reply is 503 `generation_busy` with `Retry-After: 1`, which clients retry.
+
 Version-changing set operations on an active set also return
 `generation_active`. True rate-limit 429 responses remain distinct from
 reservation contention. Existing set CAS still rejects stale versions.

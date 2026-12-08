@@ -346,7 +346,7 @@ Rules:
 2. `regenerate_prepare` **must not** remove pairs from any durable or shared cache. It computes `context.history = capture.history[..index]` for the model only; full `capture.history` retained for commit/rollback.
 3. `regenerate_finalize` commits via the named `HistoryService::commit_regenerate` operation with CAS; snapshot writes are internal to the store.
 4. Mid-stream `load_set` in another tab updates a **different** cache key `(user, other_set_id)` and must not alter the in-flight `PrepareCapture`.
-5. Session lock (existing `SessionEntry::try_lock` → 429) remains for single-stream-per-session UX, but correctness does not depend on it alone—CAS does.
+5. Session lock (existing `SessionEntry::try_lock`) remains for single-stream-per-session UX; durable admission stops the holder instead of refusing, and only non-durable requests see its 429. Either way, correctness does not depend on it alone—CAS does.
 
 ### Session cache redesign
 
@@ -395,7 +395,7 @@ An inline system prompt on durable chat/regenerate admission is applied only aft
 - **One read transaction per store read:** the manifest AAD binds the set version, so snapshots, pages, pairs and images each read meta, policy, manifest and content from a single redb read transaction. A concurrent commit or chunk migration cannot mix versions or surface as a spurious `DecryptFailed`/`NotFound`.
 - **`HistoryService::load`** materializes the cached logical snapshot in a new read transaction; if the set's version has moved since, it returns the current commit loaded whole from that transaction (uncached), so pair text and images never come from different versions.
 - **Commit and privacy-change pre-reads** (meta, policy, manifest, header, unchanged pairs) share one read transaction taken outside the write lock; the CAS in the write transaction reports a racing commit as a version conflict.
-- **Session generate lock** keeps one active stream per HTTP session (UX / provider cost).
+- **Session generate lock** keeps one active stream per account (keyed by username, so across devices) or per guest session. A durable send to another set stops the generation holding it and is admitted once that one has settled.
 - **No file locks** on `sets.json` after cutover.
 - Single-node Docker: one `webserver` process opens DB; do not run two writers on the same data volume.
 
