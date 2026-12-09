@@ -32,9 +32,12 @@ user's machine, and no URLs or credentials are configured on either side.
    and **Forget a server…**.
 
 `GET /remote/devices` lists the user's devices; `DELETE /remote/devices/{id}`
-(CSRF) revokes one and closes its socket. A request with a revoked or unknown
-token gets 401, after which OpenCode drops the remembered entry and tells the
-user to pair again.
+(CSRF) revokes one and closes its socket with close code 4401. A request with
+a revoked or unknown token gets 401. A failed WebSocket upgrade does not expose
+its status to the client, so after one OpenCode calls `GET <base>/remote/token`
+with the bearer token: 204 means the token is valid (keep retrying), 401 means
+it was revoked. On 401 or close code 4401 OpenCode stops reconnecting, drops
+the remembered entry and tells the user to pair again.
 
 ## Socket
 
