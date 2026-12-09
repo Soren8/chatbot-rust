@@ -7,8 +7,6 @@
 //! the `stateful` binary; `http_identity_lazy_init` stays a top-level target
 //! because it asserts first initialisation of the global session store.
 
-mod agent_connection_service;
-mod agent_egress;
 mod chat_service_isolation;
 mod chat_service_lazy_history;
 mod chat_session_isolation;

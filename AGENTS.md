@@ -4,7 +4,7 @@ Project-specific agent instructions for chatbot-rust.
 
 Cross-project direction for privacy-aware chat, agents, and workspaces lives in the sibling `../ai-platform-design/design.md`; implementation details remain in this repository.
 
-Current privacy and agent-connection behavior: [docs/design-privacy.md](docs/design-privacy.md).
+Current privacy behavior: [docs/design-privacy.md](docs/design-privacy.md).
 
 ## Running tests
 

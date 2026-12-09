@@ -405,7 +405,7 @@ async fn home_route_guest_settings_has_system_prompt_and_memory() {
 }
 
 #[tokio::test]
-async fn home_route_logged_in_settings_has_system_prompt_memory_and_connections() {
+async fn home_route_logged_in_settings_has_system_prompt_and_memory() {
     let _guard = common::test_lock();
     let workspace = setup_workspace();
 
@@ -494,7 +494,7 @@ async fn home_route_logged_in_settings_has_system_prompt_memory_and_connections(
     assert_settings_has_system_prompt_and_memory(body);
     assert!(
         !body.contains(r#"id="connections-settings""#),
-        "disabled Connections section must not render for logged-in users",
+        "removed Connections section must not render for logged-in users",
     );
 }
 

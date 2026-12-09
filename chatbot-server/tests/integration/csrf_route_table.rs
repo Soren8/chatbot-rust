@@ -19,7 +19,6 @@ use axum::{
 };
 use chatbot_core::{
     account_service::AccountService,
-    agent_connections::ConnectionService,
     config::{PrivacyLevel, ProviderConfig},
     config_source::ConfigSource,
     enc_key::EncryptionKey,
@@ -87,15 +86,6 @@ fn routes() -> Vec<Route> {
     vec![
         Route { method: "POST", path: "/generations/abc/stop", transport: Transport::Json, body: empty, rejection: CSRF_401 },
         Route { method: "POST", path: "/reset_chat", transport: Transport::Json, body: set_body, rejection: CSRF_401 },
-        Route { method: "POST", path: "/agent_connections", transport: Transport::Json,
-            body: |_| json!({"name":"n","kind":"opencode","base_url":"http://127.0.0.1:9","username":"u","password":"p"}).to_string(),
-            rejection: Rejection::Json(StatusCode::UNAUTHORIZED, "Invalid or missing CSRF token") },
-        Route { method: "PATCH", path: "/agent_connections/00000000-0000-4000-8000-000000000000", transport: Transport::Json,
-            body: |_| json!({"expected_revision":1,"name":"renamed"}).to_string(), rejection: CSRF_401 },
-        Route { method: "DELETE", path: "/agent_connections/00000000-0000-4000-8000-000000000000", transport: Transport::Json,
-            body: |_| json!({"expected_revision":1}).to_string(), rejection: CSRF_401 },
-        Route { method: "POST", path: "/agent_connections/00000000-0000-4000-8000-000000000000/check", transport: Transport::Json,
-            body: empty, rejection: CSRF_401 },
         Route { method: "POST", path: "/create_set", transport: Transport::Json,
             body: |_| json!({"set_name":"Created by CSRF"}).to_string(), rejection: CSRF_401 },
         Route { method: "POST", path: "/fork_set", transport: Transport::Json,
@@ -201,11 +191,9 @@ async fn fixture() -> Fixture {
     let set_id = history.ensure_default_set_id("alice", &key).unwrap();
     let version = history.load("alice", set_id, &key).unwrap().version;
     history.append_pair("alice", set_id, version, "first question", "first answer", &key).unwrap();
-    let connections = ConnectionService::open(root.path(), accounts.clone()).unwrap();
     let services = AppServices::with_owned_stores(identity.clone())
         .with_chat_service(chat.clone())
         .with_account_service(accounts)
-        .with_connection_service(connections)
         .with_config_source(config)
         .with_rate_policy(RatePolicy::new(0, 0))
         .with_generation_deps(generation);

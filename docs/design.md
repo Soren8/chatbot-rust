@@ -6,8 +6,6 @@ This document captures the current architecture of the project and the potential
 
 The Compose webserver uses host networking so browser/Tailscale traffic avoids Docker bridge NAT. DNS and tests remain on the bridge; a read-only resolver bind points webserver at the sidecar's pinned bridge address. The standalone chatbot-voice service publishes only `127.0.0.1:5100`, and webserver service/provider references use localhost. Custom DNS addresses require a matching resolver file via `WEB_RESOLV_CONF` (see `dns/README.md`).
 
-Home rendering exposes `agentConnectionsEnabled` only for authenticated, deployment-allowed accounts with an enrolled key verifier and a connection service. The Connections panel and client initialization are gated by that flag; API authorization continues to enforce the policy independently.
-
 Android foreground stops propagate stopped/already-stopped/failure outcomes through the platform adapter. Failed stops retain session ownership; successful outcomes reconcile only the initiating generation. Platform start/stop calls are serialized separately from the session monitor so an older stop cannot follow a replacement start.
 
 

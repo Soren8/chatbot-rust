@@ -120,10 +120,9 @@ struct Worktree {
 | **OAuth app / user token** | Acting as the user (PRs authored by the user, private repos the app is not installed on) | user-to-server refresh token, sealed with the user's data key |
 | **Fine-grained PAT** | Fallback for self-hosters without an app | the token, sealed with the user's data key |
 
-Connection records extend the existing agent-connection pattern
-(`agent_connections.rs`): per-user, sealed, AAD-bound, CRUD under
-`/github_connections`, with a `check` route that calls `GET /user` or
-`GET /installation/repositories` only.
+Connection records follow a per-user sealed-record pattern: per-user,
+sealed, AAD-bound, CRUD under `/github_connections`, with a `check` route
+that calls `GET /user` or `GET /installation/repositories` only.
 
 ### 4.2 Token broker
 

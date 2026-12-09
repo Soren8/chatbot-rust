@@ -246,11 +246,11 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   await h.sync.request('/history_image/s/1/0/0?size=thumb'); assert.equal(imageAttempts, 2);
   console.log('PASS image read retry');
 
-  let connectionKey;
-  h = harness(async (url, init) => { connectionKey = init.headers['Idempotency-Key']; return response(200, {}); });
-  await h.sync.request('/agent_connections', { method: 'POST', body: '{}' });
-  assert.ok(connectionKey, 'connection create is a mutation');
-  console.log('PASS connection create operation identity');
+  let mutationKey;
+  h = harness(async (url, init) => { mutationKey = init.headers['Idempotency-Key']; return response(200, {}); });
+  await h.sync.request('/create_set', { method: 'POST', body: '{}' });
+  assert.ok(mutationKey, 'create_set is a mutation');
+  console.log('PASS create_set operation identity');
 
   let admitted;
   h = harness(url => url === '/chat' ? new Promise(resolve => { admitted = resolve; }) : response(200, null, frames([{ seq: 1, type: 'saved' }])));

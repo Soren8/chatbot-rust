@@ -50,7 +50,7 @@
     // later write; network errors still retry until delivered.
     var ORDERED_HTTP_ATTEMPTS = 4;
     function safeRead(url) {
-      return /^\/(get_sets|load_set|history_pair|history_image(?:\/|$)|activity(?:\?|$))/.test(url) || (url === '/agent_connections');
+      return /^\/(get_sets|load_set|history_pair|history_image(?:\/|$)|activity(?:\?|$))/.test(url);
     }
     async function send(url, init, signal, maxHttpAttempts) {
       var attempt = 0;

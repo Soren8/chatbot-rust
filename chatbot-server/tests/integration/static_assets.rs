@@ -198,7 +198,6 @@ fn position(srcs: &[String], src: &str) -> usize {
 }
 
 /// chat.js reads the shared unit globals while it evaluates, and
-/// agent-connections.js reads the `window.activitySync` chat.js publishes.
 #[tokio::test]
 async fn chat_page_loads_shared_units_before_the_chat_script() {
     let server = page_server();
@@ -238,10 +237,6 @@ async fn chat_page_loads_shared_units_before_the_chat_script() {
             && position(&srcs, "/static/credential-crypto.js")
                 < position(&srcs, "/static/enc-key.js"),
         "enc-key.js needs both credential units at load; order: {srcs:?}"
-    );
-    assert!(
-        position(&srcs, "/static/agent-connections.js") > chat,
-        "agent-connections.js uses the activity sync chat.js publishes; order: {srcs:?}"
     );
 }
 
@@ -322,11 +317,6 @@ fn run_fixture(fixture: &str, modules: &[&str]) {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-}
-
-#[test]
-fn connections_client_stays_inert_until_enabled() {
-    run_fixture("page_agent_connections_test.js", &["agent-connections.js"]);
 }
 
 #[test]

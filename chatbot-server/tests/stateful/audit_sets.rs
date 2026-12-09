@@ -5,19 +5,15 @@ use crate::common;
 
 use std::{
     env,
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener as StdTcpListener},
+    net::SocketAddr,
     path::PathBuf,
     sync::{atomic::{AtomicUsize, Ordering}, Arc},
-    thread,
-    time::Duration,
 };
 
 use axum::{body::{to_bytes, Body}, http::{header, Method, Request, StatusCode}, routing::post, Router};
 use bcrypt::{hash, DEFAULT_COST};
 use chatbot_core::{
     account_service::AccountService,
-    agent_connections::ConnectionService,
     enc_key::EncryptionKey,
     history::{HistoryService, SetId},
     session::{ChatService, ChatSessionStore},
@@ -198,89 +194,4 @@ llms:
         .header(header::COOKIE, &session.cookie).header("X-Enc-Key", &session.key)
         .body(Body::empty()).unwrap()).await;
     assert_eq!(status, DECRYPT_FAILED, "history_image: {body}");
-}
-
-const AGENT_USER: &str = "audit_sets_agent_user";
-const AGENT_KEY: &str = "audit-sets-agent-key-not-a-secret";
-
-fn serve_health_once(listener: StdTcpListener) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut input = [0; 4096];
-        let mut size = 0;
-        while size < input.len() {
-            let received = stream.read(&mut input[size..]).unwrap();
-            if received == 0 { break; }
-            size += received;
-            if input[..size].windows(4).any(|slice| slice == b"\r\n\r\n") { break; }
-        }
-        let body = br#"{"healthy":true,"version":"9.9.9"}"#;
-        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-        let _ = stream.write_all(header.as_bytes());
-        let _ = stream.write_all(body);
-        // Dropping the listener here leaves the port closed for later checks.
-    })
-}
-
-#[tokio::test]
-async fn failed_agent_check_replaces_previous_reachable_status() {
-    let _guard = common::test_lock();
-    env::set_var("SECRET_KEY", SECRET);
-    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let workspace = common::TestWorkspace::with_config(&format!(r#"
-llms:
-  - provider_name: default
-    type: openai
-    model_name: gpt-test
-    base_url: https://api.openai.com/v1
-    api_key: "${{OPENAI_API_KEY}}"
-external_connections:
-  enabled: true
-  allowed_users: [{AGENT_USER}]
-  targets:
-    - id: audit-check
-      base_url: http://127.0.0.1:{port}/agent
-      allowed_users: [{AGENT_USER}]
-      allowed_ips: [127.0.0.1]
-      allow_tunneled_http: true
-"#));
-    let accounts = AccountService::with_root_and_secret(workspace.path().join("accounts"), "audit-sets-verifier");
-    accounts.users().unwrap().ensure_key_verifier(AGENT_USER, AGENT_KEY.as_bytes()).unwrap();
-    let connections = ConnectionService::open(workspace.path(), accounts.clone()).unwrap();
-    let store = Arc::new(HttpSessionStore::new(3600));
-    let chat = ChatService::with_storage_and_accounts(
-        Arc::new(ChatSessionStore::new(3600, "You are helpful".into())),
-        workspace.path().to_path_buf(), accounts.clone(),
-    );
-    let services = AppServices::with_owned_stores(RequestIdentity::with_store_and_csrf(store.clone(), true))
-        .with_chat_service(chat).with_account_service(accounts).with_connection_service(connections);
-    let app = build_router_with_services(resolve_static_root(), services);
-    let login = store.finalize_login(None, AGENT_USER, true).unwrap();
-    let session = Session { cookie: common::extract_cookie(&login.set_cookie), csrf: login.csrf_token, key: AGENT_KEY.into() };
-
-    let (status, created) = json_post(&app, &session, "/agent_connections", json!({
-        "name":"audit", "kind":"opencode", "base_url":format!("http://127.0.0.1:{port}/agent"),
-        "username":"opencode", "password":"dummy-password"
-    })).await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let check_path = format!("/agent_connections/{}/check", created["id"].as_str().unwrap());
-
-    let server = serve_health_once(listener);
-    let (status, first) = json_post(&app, &session, &check_path, json!({"expected_revision":1})).await;
-    server.join().unwrap();
-    assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["status"], "reachable");
-
-    let (status, second) = json_post(&app, &session, &check_path, json!({"expected_revision":1})).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{second}");
-    assert_eq!(second["error"], "agent_unavailable");
-
-    let (status, list) = send(&app, Request::builder().uri("/agent_connections")
-        .header(header::COOKIE, &session.cookie).header("X-Enc-Key", &session.key)
-        .body(Body::empty()).unwrap()).await;
-    assert_eq!(status, StatusCode::OK, "{list}");
-    assert_ne!(list[0]["last_check"]["status"], "reachable", "failed check must not leave a stale reachable status: {list}");
-    assert_eq!(list[0]["last_check"]["status"], "unreachable", "{list}");
 }

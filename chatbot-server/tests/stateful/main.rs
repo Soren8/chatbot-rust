@@ -17,8 +17,6 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-mod agent_connection_receipts;
-mod agent_connections;
 mod audit_http;
 mod audit_sets;
 mod audit_generation;

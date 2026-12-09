@@ -511,8 +511,7 @@ network policy:
 
 - Host allowlist globs normalized (lowercase, IDNA, trailing dot, ports).
 - Resolved addresses re-checked against the private/link-local/metadata deny
-  list after DNS resolution (rebinding protection), as `agent_egress.rs` does
-  today for agent connections.
+  list after DNS resolution (rebinding protection).
 - Default allowlist for `Proxy` mode: package registries the operator
   configures (crates.io, npm, PyPI) and `github.com` only through the git
   credential helper path (workspaces-git.md §4).

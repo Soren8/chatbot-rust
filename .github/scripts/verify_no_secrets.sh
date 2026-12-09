@@ -14,23 +14,14 @@ if grep -RnE '(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,}|sk-or-v1-|xai-[A-Za-z0-9]
   exit 1
 fi
 
-# `base_url` is also the intentionally exposed field name of a user's own
-# encrypted agent connection. Allow only the metadata uses in that UI; keep
-# rejecting provider/operator endpoint configuration everywhere else. This is
-# line-level text matching, not a JavaScript parser, and does not exempt the
-# asset from the credential/header scans above.
+# `base_url` is operator/provider endpoint configuration; it must not
+# appear in served assets.
 if grep -RinE 'base_url' static | awk -F: '
   {
-    path = $1
     raw = $0
     line = $0
     sub(/^[^:]*:[0-9]+:/, "", raw)
     line = tolower(raw)
-    if (path == "static/agent-connections.js") {
-      gsub(/invalid_base_url:/, "", line)
-      gsub(/record[.]base_url/, "", line)
-      gsub(/base_url:[[:space:]]*url[.]value/, "", line)
-    }
     if (line ~ /base_url/) {
       print $0
       found = 1
