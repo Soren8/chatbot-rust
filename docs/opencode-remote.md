@@ -1,0 +1,97 @@
+# OpenCode remote control
+
+A running OpenCode TUI attaches its current session to a chatbot account. The
+chat UI (including voice mode) then sends prompts to that session and renders
+its replies. OpenCode always dials out; the chatbot never connects to the
+user's machine, and no URLs or credentials are configured on either side.
+
+## Pairing
+
+1. The logged-in user opens **Connect OpenCode** in the web UI. The browser
+   calls `POST /remote/pair` (CSRF) and receives `{code, expires_in}`; the UI
+   shows the pairing string `<location.origin><base path>/<code>`, for example
+   `https://dev.chat.example.com/K7QP-4M2X`.
+   Codes are 8 characters from an unambiguous alphabet shown as `XXXX-XXXX`,
+   single use, valid for 5 minutes, held in memory only.
+2. In OpenCode the user runs `/remote-control` and enters the pairing string.
+   OpenCode splits it at the last `/`: the left part is the server base URL
+   (`https://` is assumed when no scheme is given), the right part is the code
+   (case-insensitive, hyphen optional).
+3. OpenCode calls `POST <base>/remote/claim` with
+   `{code, device_name, remember}` (no cookie, no CSRF). The server answers
+   `{token, device_id}`. The token is 32 random bytes, base64url; the server
+   stores only its SHA-256 hash with the owner, device id, device name, creation
+   time and `remember`.
+   - `remember: true`: the token survives restarts until revoked.
+   - `remember: false`: the token is deleted when its WebSocket closes and
+     cannot be reused.
+4. OpenCode opens the socket. With `remember: true` it saves
+   `{base, token, device_id, label}` (label defaults to the host name of `base`)
+   in `<Global.Path.data>/remote-control.json`, mode 0600. Later runs of
+   `/remote-control` offer the remembered servers plus **Pair with a code…**
+   and **Forget a server…**.
+
+`GET /remote/devices` lists the user's devices; `DELETE /remote/devices/{id}`
+(CSRF) revokes one and closes its socket. A request with a revoked or unknown
+token gets 401, after which OpenCode drops the remembered entry and tells the
+user to pair again.
+
+## Socket
+
+`GET <base>/remote/ws` with `Authorization: Bearer <token>`, upgraded to a
+WebSocket. Frames are JSON text. One socket carries one remote session: the
+OpenCode session currently open in that TUI.
+
+OpenCode → server:
+
+| Frame | Meaning |
+|---|---|
+| `{"type":"hello","session_id":S\|null,"title":T,"directory":D,"host":H,"version":V}` | First frame. `session_id` is null on the TUI home screen; the first prompt then creates a session and the TUI opens it. |
+| `{"type":"session","session_id":S,"title":T,"directory":D}` | The TUI switched session or the title changed. |
+| `{"type":"delta","id":P,"channel":"answer"\|"thinking","text":X}` | Reply text for prompt `P`. |
+| `{"type":"tool","id":P,"name":N,"title":T,"status":"running"\|"completed"\|"error"}` | A tool call; rendered as a short status line, never spoken in full. |
+| `{"type":"permission","id":P,"request_id":R,"title":T,"kind":K,"detail":X}` | OpenCode is waiting for an approval. |
+| `{"type":"done","id":P}` | The session went idle after prompt `P`. |
+| `{"type":"error","id":P\|null,"message":M}` | The prompt failed. |
+| `{"type":"history","id":Q,"messages":[{"role":"user"\|"assistant","text":X}]}` | Answer to a `history` request, oldest first, text parts only. |
+
+Server → OpenCode:
+
+| Frame | Meaning |
+|---|---|
+| `{"type":"prompt","id":P,"text":X}` | Send `X` to the bound session (`prompt_async`). |
+| `{"type":"abort","id":P}` | Abort the bound session. |
+| `{"type":"permission_reply","request_id":R,"reply":"once"\|"always"\|"reject"}` | Answer a pending approval. |
+| `{"type":"history","id":Q,"limit":N}` | Return the last `N` user/assistant messages. |
+
+Both sides send WebSocket pings every 20 s and close a socket silent for 60 s.
+OpenCode reconnects with exponential backoff (1 s doubling to 30 s) while
+remote control is on.
+
+## Chat side
+
+- `GET /remote/sessions` lists the user's connected sessions:
+  `{id, title, directory, host, device_name, busy}`. `id` is the server's id
+  for the socket, not the OpenCode session id.
+- The model picker shows them in a **Remote sessions** group with value
+  `remote:<id>`. Choosing one attaches the chat; voice mode follows the picker
+  like any model.
+- Sending with a remote session selected calls
+  `POST /remote/sessions/{id}/prompt` (CSRF) with `{message}`. The response is
+  a plain-text stream in the legacy chat format: thinking wrapped in
+  `<think>…</think>`, tool lines as `\n› <title>\n`, a permission request as a
+  line naming what is being asked. It ends when OpenCode reports `done` or
+  `error`, or the socket closes. One prompt per session at a time; a second
+  gets 409.
+- Stopping calls `POST /remote/sessions/{id}/abort` (CSRF).
+- Attaching calls `GET /remote/sessions/{id}/history` and shows the last 20
+  messages.
+- Remote turns are not saved to chatbot history: the OpenCode session is the
+  record. They render as local-only turns.
+- Remote sessions are a `non_private` destination and follow the same privacy
+  gate as non-private providers. Guests cannot pair.
+
+## Deployment
+
+The reverse proxy in front of the chatbot must forward WebSocket upgrades on
+`/remote/ws`.
