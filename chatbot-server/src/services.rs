@@ -79,6 +79,7 @@ pub struct AppServices {
     set_privacy: SetPrivacyCoordinator,
     stt_receipts: Arc<crate::idempotency::SttReceipts>,
     generations: Arc<crate::generations::GenerationRegistry>,
+    remote: crate::remote::RemoteRegistry,
 }
 
 impl AppServices {
@@ -99,6 +100,7 @@ impl AppServices {
             set_privacy: SetPrivacyCoordinator::default(),
             stt_receipts: Arc::new(crate::idempotency::SttReceipts::default()),
             generations: Arc::new(crate::generations::GenerationRegistry::default()),
+            remote: crate::remote::RemoteRegistry::default(),
         }
     }
 
@@ -124,6 +126,7 @@ impl AppServices {
             set_privacy: SetPrivacyCoordinator::default(),
             stt_receipts: Arc::new(crate::idempotency::SttReceipts::default()),
             generations: Arc::new(crate::generations::GenerationRegistry::default()),
+            remote: crate::remote::RemoteRegistry::default(),
         }
     }
 
@@ -154,6 +157,7 @@ impl AppServices {
             set_privacy: SetPrivacyCoordinator::default(),
             stt_receipts: Arc::new(crate::idempotency::SttReceipts::default()),
             generations: Arc::new(crate::generations::GenerationRegistry::default()),
+            remote: crate::remote::RemoteRegistry::default(),
         }
     }
 
@@ -278,6 +282,17 @@ impl AppServices {
 
     pub(crate) fn generations(&self) -> Arc<crate::generations::GenerationRegistry> {
         self.generations.clone()
+    }
+
+    pub fn remote(&self) -> crate::remote::RemoteRegistry {
+        self.remote.clone()
+    }
+
+    /// Back this router with an explicit remote-control registry (pairing
+    /// codes, ephemeral tokens, live sockets, durable store root).
+    pub fn with_remote_registry(mut self, remote: crate::remote::RemoteRegistry) -> Self {
+        self.remote = remote;
+        self
     }
 
     pub fn with_generation_timing(mut self, timing: crate::generations::GenerationTiming) -> Self {

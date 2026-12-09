@@ -128,6 +128,11 @@ fn routes() -> Vec<Route> {
             body: |_| json!({"text": "hello there"}).to_string(), rejection: CSRF_401 },
         Route { method: "DELETE", path: "/tts_stream/csrf-table-token", transport: Transport::Json, body: empty, rejection: CSRF_401 },
         Route { method: "POST", path: "/stt", transport: Transport::Multipart, body: |_| stt_form(), rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/pair", transport: Transport::Json, body: empty, rejection: CSRF_401 },
+        Route { method: "DELETE", path: "/remote/devices/csrf-table-device", transport: Transport::Json, body: empty, rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/sessions/csrf-table-session/prompt", transport: Transport::Json,
+            body: |_| json!({"message": "planted remote prompt"}).to_string(), rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/sessions/csrf-table-session/abort", transport: Transport::Json, body: empty, rejection: CSRF_401 },
     ]
 }
 

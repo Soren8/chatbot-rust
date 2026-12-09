@@ -32,6 +32,10 @@
   // scrollToBottom(), shouldStickChatToBottom(), setGeneratingState(on),
   // syncSendButtonState(), getLoadSets() -> loadSets|null, setTimeout(fn, ms),
   // requestAnimationFrame(fn)?, cancelAnimationFrame(id)?, console.
+  // Optional remote hooks (defaults keep durable behavior): isRemoteSelected()
+  // -> bool, remotePromptRequest(init) -> Promise<Response> (plain-text
+  // stream), markRemoteLocalOnly($user, $ai), remoteAbort() -> Promise,
+  // request(url, init)? (plain fetch via activitySync.request when present).
 
   // Canonical wire shape for data-original and source publishes alike.
   function combinedAiOriginal(fullVisibleText, fullThinkingText) {
@@ -451,6 +455,36 @@
       });
     }
 
+    // --- Remote OpenCode sessions (plain-text stream, local-only turns) ---
+    function remoteSessionId() {
+      var value = '';
+      try { value = $('#modelSelect').val() || ''; } catch (e) { value = ''; }
+      return (typeof value === 'string' && value.indexOf('remote:') === 0) ? value.slice(7) : '';
+    }
+    function isRemoteSelected() {
+      if (typeof deps.isRemoteSelected === 'function') return !!deps.isRemoteSelected();
+      return !!remoteSessionId();
+    }
+    function remoteFetch(url, init) {
+      if (typeof deps.remotePromptRequest === 'function') return deps.remotePromptRequest(url, init);
+      throw new Error('Remote transport unavailable');
+    }
+    function markRemoteLocalOnly($user, $clickedAi) {
+      if (typeof deps.markRemoteLocalOnly === 'function') {
+        deps.markRemoteLocalOnly($user, $clickedAi);
+        return;
+      }
+      if ($user && $user.length) $user.attr('data-local-only', '1');
+      if ($clickedAi && $clickedAi.length) $clickedAi.attr('data-local-only', '1');
+    }
+    function requestPlain(url, init) {
+      if (deps.activitySync && typeof deps.activitySync.request === 'function') {
+        return deps.activitySync.request(url, init);
+      }
+      if (typeof deps.request === 'function') return deps.request(url, init);
+      return remoteFetch(url, init);
+    }
+
     function sendMessage(opts) {
       opts = opts || {};
       const privacy = deps.privacy;
@@ -514,6 +548,19 @@
       // Initiating set plus generation; the tracker sequence alone stays live
       // across a set switch.
       const chatBinding = ctx.captureChatBinding(seq);
+
+      if (isRemoteSelected()) {
+        sendRemoteMessage({
+          seq: seq,
+          chatBinding: chatBinding,
+          fullMessage: fullMessage,
+          message: message,
+          reuseLastUser: reuseLastUser,
+          $pendingUserMessage: $pendingUserMessage,
+          opts: opts
+        });
+        return;
+      }
 
       generationResponse('chat', {
         method: 'POST',
@@ -745,7 +792,184 @@
         });
     }
 
+    // Remote prompt: POST the plain-text stream endpoint and drive the same
+    // render/TTS machinery as durable chat. Turns stay local-only (nothing
+    // is saved or regenerated through history); client disconnect never
+    // aborts OpenCode — only stopRemote (abort route) does.
+    function sendRemoteMessage(ctxRemote) {
+      var seq = ctxRemote.seq;
+      var chatBinding = ctxRemote.chatBinding;
+      var fullMessage = ctxRemote.fullMessage;
+      var $pendingUserMessage = ctxRemote.$pendingUserMessage;
+      var opts = ctxRemote.opts || {};
+      var remoteId = remoteSessionId();
+      var started = false;
+      var $targetElement = null;
+
+      function live() { return isLiveChatRequest(seq) && isLiveConversation(chatBinding); }
+
+      remoteFetch('/remote/sessions/' + encodeURIComponent(remoteId) + '/prompt', {
+        method: 'POST',
+        headers: deps.withCsrf({ 'Content-Type': 'application/json' }),
+        signal: chatRequests.signal(),
+        body: JSON.stringify({ message: ctxRemote.message != null ? ctxRemote.message : fullMessage,
+          set_id: ctx.currentSetId ? ctx.currentSetId() : undefined })
+      }).then(function (response) {
+        if (!live()) {
+          try { if (response.body && typeof response.body.cancel === 'function') swallowCancel(response.body.cancel()); } catch (e) {}
+          return;
+        }
+        if (response.status === 401) throw new Error(deps.sessionExpiredSendMessage);
+        if (!response.ok) {
+          return response.text().then(function (t) { throw new Error(apiErrorText(t, 'Network response was not ok')); });
+        }
+        started = true;
+        $('#user-input').val('');
+        if (pendingImagePreview) { pendingImagePreview.remove(); pendingImagePreview = null; }
+        pendingImageData = null;
+        try { $('#image-input').val(''); } catch (e) {}
+
+        appendMessage(null, 'ai-message');
+        $targetElement = $('.ai-message:last-child');
+        liveStreamPlaybackSource = deps.bindMessagePlaybackSource($targetElement[0], { original: '', visible: '', boundSeq: seq });
+        if (deps.getAppData().autoplayTTS || deps.isVoiceModeActive()) {
+          const playBtn = $targetElement.find('.play-button')[0];
+          if (playBtn) deps.setTimeout(() => { if (live()) deps.playMessageTts(playBtn); }, 50);
+        }
+        deps.scrollToBottom();
+        const $messageTextElement = $targetElement.find('.ai-message-text');
+        const $thinkingContainerWrapper = $targetElement.find('.thinking-container');
+        const $thinkingContentElement = $targetElement.find('.thinking-content');
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        const streamState = deps.streamDecoder.createStreamState();
+        let hasWrittenToDOM = false;
+        let fullVisibleText = '';
+        let fullThinkingText = '';
+        let visibleDirty = false;
+        let thinkingDirty = false;
+        let originalDirty = false;
+        const frame = frameRenderer(function () {
+          if (!live()) return;
+          const nearBottom = deps.shouldStickChatToBottom();
+          if (originalDirty) {
+            const aiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
+            $targetElement.attr('data-original', aiOriginal);
+            deps.publishMessagePlaybackText($targetElement, aiOriginal, fullVisibleText);
+          }
+          if (visibleDirty) $messageTextElement.html(deps.renderMarkdown(fullVisibleText));
+          if (thinkingDirty) $thinkingContentElement.text(fullThinkingText);
+          visibleDirty = thinkingDirty = originalDirty = false;
+          if (nearBottom) deps.scrollToBottom();
+        });
+        function appendVisible(content) {
+          if (!content || !isLiveConversation(chatBinding)) return;
+          fullVisibleText += content; visibleDirty = true; frame.request(); hasWrittenToDOM = true; originalDirty = true;
+        }
+        function appendThinking(content) {
+          if (!content || !isLiveConversation(chatBinding)) return;
+          fullThinkingText += content;
+          $thinkingContainerWrapper.show();
+          $thinkingContainerWrapper.find('.toggle-thinking').show();
+          thinkingDirty = true; frame.request(); originalDirty = true;
+          if (!hasWrittenToDOM) { $messageTextElement.text(''); hasWrittenToDOM = true; }
+        }
+        function flushStreamRemainder() {
+          deps.streamDecoder.flushRemainder(streamState, { onVisible: appendVisible, onThinking: appendThinking });
+        }
+        function settleRemote() {
+          frame.flush();
+          const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
+          $targetElement.attr('data-original', finalAiOriginal);
+          settleButtons($targetElement);
+          markRemoteLocalOnly($pendingUserMessage, $targetElement);
+          finishChatRequest(seq);
+          deps.finishMessagePlayback($targetElement);
+        }
+        function readStream() {
+          return reader.read().then(function (result) {
+            if (!live()) {
+              frame.cancel();
+              try { if (typeof reader.cancel === 'function') swallowCancel(reader.cancel()); } catch (e) {}
+              return;
+            }
+            if (result.done) {
+              flushStreamRemainder();
+              settleRemote();
+              return;
+            }
+            const chunk = decoder.decode(result.value, { stream: true });
+            deps.streamDecoder.pushChunk(streamState, chunk, {
+              onVisible: appendVisible, onThinking: appendThinking,
+              stripConsoleDetail: true,
+              onConsoleDetail: function (detail) { try { deps.console.error(detail); } catch (e) {} }
+            });
+            if (deps.isDocumentHidden()) frame.flush();
+            return readStream();
+          }).catch(function (err) {
+            if (!live()) return;
+            settleButtons($targetElement);
+            try { deps.console.error('Remote stream read failed:', err); } catch (e) {}
+            flushStreamRemainder();
+            appendVisible('\n[Error] The response stream was interrupted.');
+            settleRemote();
+          });
+        }
+        readStream();
+      }).catch(function (error) {
+        if (!live()) return;
+        try { deps.console.error('Remote chat request failed:', error); } catch (e) {}
+        if (error && error.name === 'AbortError') {
+          const $lastAI = $('.ai-message:last-child');
+          $lastAI.find('.ai-message-text').append(' [Stopped]');
+          settleButtons($lastAI);
+          markRemoteLocalOnly($pendingUserMessage, $lastAI);
+          deps.finishMessagePlayback($lastAI);
+        } else {
+          const errText = error && error.message ? error.message : String(error);
+          if ($pendingUserMessage && $pendingUserMessage.length) {
+            deps.paintFailedAiTurn($pendingUserMessage, errText);
+            if (deps.isVoiceModeActive() && !opts.voiceRetried) {
+              sendMessage({ reuseLastUser: true, message: fullMessage, voiceRetried: true });
+              return;
+            }
+            markRemoteLocalOnly($pendingUserMessage, $pendingUserMessage.next && $pendingUserMessage.next('.message.ai-message'));
+          } else {
+            appendMessage(errText, 'error-message');
+          }
+        }
+        finishChatRequest(seq);
+      });
+    }
+
+    // Explicit remote abort (Stop / voice barge-in while remote selected).
+    async function stopRemote() {
+      const remoteId = remoteSessionId();
+      if (!remoteId) return;
+      try {
+        await requestPlain('/remote/sessions/' + encodeURIComponent(remoteId) + '/abort', {
+          method: 'POST',
+          headers: deps.withCsrf({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ set_id: ctx.currentSetId ? ctx.currentSetId() : undefined })
+        });
+      } catch (e) { /* abort is best-effort; the stream ends on done/error/close */ }
+    }
+
+    // Voice amend while remote selected: amend-by-regenerate cannot rewrite
+    // an OpenCode turn, so send the amended text as a fresh remote prompt
+    // instead of calling /regenerate (smallest correct option).
+    function amendRemoteTurn($user, finalText) {
+      if (!$user || !$user.length) return false;
+      sendMessage({ reuseLastUser: false, message: String(finalText || '') });
+      return true;
+    }
+
     return {
+      sendRemoteMessage: sendRemoteMessage,
+      stopRemote: stopRemote,
+      amendRemoteTurn: amendRemoteTurn,
+      isRemoteSelected: isRemoteSelected,
+      remoteSessionId: remoteSessionId,
       beginChatRequest: beginChatRequest,
       finishChatRequest: finishChatRequest,
       settleForSetSwitch: settleForSetSwitch,

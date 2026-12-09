@@ -24,6 +24,7 @@ pub mod client_logs;
 pub mod enc_key_cookies;
 pub mod generation_deps;
 pub mod generations;
+pub mod remote;
 mod health;
 pub mod http_error;
 pub mod identity;
@@ -102,7 +103,10 @@ pub fn compose_services(
     );
     Ok(services::AppServices::with_owned_stores(identity)
         .with_chat_service(chat)
-        .with_account_service(accounts))
+        .with_account_service(accounts)
+        .with_remote_registry(crate::remote::RemoteRegistry::with_root(
+            app_config.host_data_dir.clone(),
+        )))
 }
 
 async fn set_cross_origin_isolation_headers(
@@ -387,6 +391,16 @@ pub fn build_router_with_services(
         .route("/generations/{id}/events", get(generations::events))
         .route("/generations/{id}/stop", post(generations::stop))
         .route("/activity", get(generations::activity))
+        .route("/remote/pair", post(remote::handle_pair))
+        .route("/remote/claim", post(remote::handle_claim))
+        .route("/remote/token", get(remote::handle_token))
+        .route("/remote/ws", get(remote::handle_ws))
+        .route("/remote/devices", get(remote::handle_list_devices))
+        .route("/remote/devices/{id}", axum::routing::delete(remote::handle_delete_device))
+        .route("/remote/sessions", get(remote::handle_list_sessions))
+        .route("/remote/sessions/{id}/prompt", post(remote::handle_prompt))
+        .route("/remote/sessions/{id}/abort", post(remote::handle_abort))
+        .route("/remote/sessions/{id}/history", get(remote::handle_history))
         .route("/", get(home::handle_home))
         .route("/logout", get(logout::handle_logout))
         .route("/reset_chat", post(reset_chat::handle_reset_chat))

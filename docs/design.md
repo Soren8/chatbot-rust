@@ -223,3 +223,5 @@ Optional `Idempotency-Key` operation IDs give fork mutations encrypted, owner-sc
 - **Documentation**
   - [ ] Host a `/docs` page or integrate with tooling like Redoc to expose interactive docs.
   - [ ] Consider publishing documentation to ReadTheDocs or GitHub Pages for auto-publishing from the repo.
+
+OpenCode remote control (pairing, the `/remote/ws` socket, sessions in the model picker, local-only turns) replaces the former agent-connection surface; see [opencode-remote.md](opencode-remote.md). Remote sessions are a `non_private` destination and follow the same privacy gate as non-private providers.

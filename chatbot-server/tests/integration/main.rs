@@ -46,6 +46,7 @@ mod operation_receipts;
 mod page_chat;
 mod phase3_client_characterization;
 mod playback_source_boundary;
+mod remote_control;
 mod provider_timeouts;
 mod server_settings_entry;
 mod session_client;

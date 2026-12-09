@@ -180,3 +180,5 @@ Saved chats currently have selectable **Private / Standard / Non-private** modes
 ### Phase 3: Advanced Features
 - [ ] **Chat Migration:** Allow converting a chat from "Private" to "Recoverable".
 - [ ] **Recovery Kit:** Implement the UI/Logic to generate and accept emergency kits.
+
+Remote OpenCode sessions are a `non_private` destination (`destination_is_eligible` + the picker's `selectedModelProblem` gate); see [opencode-remote.md](opencode-remote.md). Nothing is written to chatbot history.

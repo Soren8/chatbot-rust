@@ -1308,6 +1308,7 @@ function handleStopClick() {
   if (typeof window.stopAllTtsPlayback === 'function') {
     window.stopAllTtsPlayback();
   }
+  if (typeof chatGeneration.stopRemote === 'function') chatGeneration.stopRemote().catch(function () {});
   activitySync.stop().catch(function () {});
   chatRequests.stopForUser();
   syncSendButtonState();
@@ -1388,6 +1389,12 @@ var chatGeneration = ChatGeneration.createChatGeneration({
   publishMessagePlaybackText: function ($el, original, visible) { publishMessagePlaybackText($el, original, visible); },
   finishMessagePlayback: function ($el) { finishMessagePlayback($el); },
   clearLocalOnlyTurn: function ($user, $ai) { clearLocalOnlyTurn($user, $ai); },
+  isRemoteSelected: function () {
+    const v = $('#modelSelect').val();
+    return typeof v === 'string' && v.indexOf('remote:') === 0;
+  },
+  remotePromptRequest: function (url, init) { return activitySync.request(url, init); },
+  markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
   removeLocalOnlyTurn: function ($user) { removeLocalOnlyTurn($user); },
   liveUserPairIndex: function ($user) { return liveUserPairIndex($user); },
   fetchHistoryPair: function (pairIndex) { return fetchHistoryPair(pairIndex); },
@@ -1407,6 +1414,52 @@ var chatGeneration = ChatGeneration.createChatGeneration({
     : undefined,
   console: console
 });
+
+// Remote OpenCode sessions (static/remote-sessions.js): picker optgroup,
+// pairing card and history-on-attach. Selecting a remote session loads its
+// history into a fresh unsaved view (the saved set is untouched).
+var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.createRemoteSessions({
+  $: $,
+  request: function (url, init) { return activitySync.request(url, init); },
+  withCsrf: function (headers) { return withCsrf(headers); },
+  isLoggedIn: function () { return !!(window.APP_DATA && window.APP_DATA.loggedIn); },
+  appendMessage: function (text, cls) { return appendMessage(text, cls); },
+  markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
+  getOrigin: function () { return window.location.origin; },
+  getBasePath: function () {
+    var path = window.location.pathname || '';
+    // The app is served at the root; keep a non-root base only when the
+    // page itself is nested (no nested mount today, so this stays '').
+    return '';
+  },
+  setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
+  clearTimeout: function (id) { clearTimeout(id); },
+  isDocumentHidden: function () { return document.hidden; },
+  onRemoteSelected: function (id) {
+    // Fresh unsaved view: clear rendered turns, then load remote history
+    // as local-only turns. The saved set is never mutated by this.
+    $('#chat-content').empty();
+    return remoteSessions.loadHistory(id).catch(function () {});
+  }
+}) : null;
+
+if (remoteSessions) {
+  $('#remote-pair-btn').on('click', function () {
+    remoteSessions.requestPairing().then(function () { remoteSessions.loadDevices(); }).catch(function () {
+      $('#remote-pair-expiry').text('Could not create a pairing code.');
+    });
+  });
+  $('#remote-pair-copy').on('click', function () { remoteSessions.copyPairingString(); });
+  $('#modelSelect').on('change', function () {
+    remoteSessions.onPickerChange($(this).val());
+    refreshPrivacyControls();
+  }).on('focus', function () { remoteSessions.refreshSessions(); });
+  if (window.APP_DATA && window.APP_DATA.loggedIn) {
+    remoteSessions.loadDevices();
+    remoteSessions.refreshSessions();
+    remoteSessions.startPolling();
+  }
+}
 
 /**
  * Plain text for an element matching TreeWalker / Range offset math.
@@ -1931,7 +1984,10 @@ $(document).ready(function() {
   function savePreferences() {
       if (!window.APP_DATA.loggedIn) return;
       
-      const currentModel = $('#modelSelect').val();
+      const rawModel = $('#modelSelect').val();
+      const currentModel = (typeof rawModel === 'string' && rawModel.indexOf('remote:') === 0)
+        ? (window.APP_DATA.lastModel || '')
+        : rawModel;
       const currentSet = $('#set-selector').val();
       const renderMarkdown = $('#check-render-markdown').is(':checked');
       const autoplayTTS = $('#check-autoplay-tts').is(':checked');
@@ -2838,13 +2894,25 @@ $(document).ready(function() {
     applyVoiceAmend: function ($user, extraText) { return applyVoiceAmendToUserMessage($user, extraText); },
     liveUserPairIndex: function ($user) { return liveUserPairIndex($user); },
     appendAiPlaceholder: function () { appendMessage(null, 'ai-message'); },
-    performRegeneration: function (ai, text, pairIndex) { window.performRegeneration(ai, text, pairIndex); },
+    performRegeneration: function (ai, text, pairIndex) {
+      const v = $('#modelSelect').val();
+      if (typeof v === 'string' && v.indexOf('remote:') === 0) {
+        // Amend-by-regenerate cannot rewrite an OpenCode turn: send the
+        // amended text as a fresh prompt to the remote session.
+        chatGeneration.sendMessage({ reuseLastUser: true, message: text });
+        return;
+      }
+      window.performRegeneration(ai, text, pairIndex);
+    },
     setUserInput: function (text) { $('#user-input').val(text); },
     sendMessage: function (opts) { sendMessage(opts); },
     scrollToBottom: function () { scrollToBottom(); },
     abortChatRequestQuietly: function () { abortChatRequestQuietly(); },
     finalizeInterruptedReply: function () { finalizeInterruptedVoiceReply(); },
-    stopActivity: function () { activitySync.stop().catch(function () {}); }
+    stopActivity: function () {
+      if (typeof chatGeneration.stopRemote === 'function') chatGeneration.stopRemote().catch(function () {});
+      activitySync.stop().catch(function () {});
+    }
   });
 
   const hasNativeMicVoice = window.nativeMicAvailable && isMobile && typeof vad !== 'undefined';

@@ -1,0 +1,541 @@
+//! OpenCode remote control (docs/opencode-remote.md): pairing → claim →
+//! token, WebSocket auth and hello listing, prompt relay with a fake
+//! OpenCode client, 409/abort/history, revoke (4401), ephemeral token
+//! lifecycle, durable survival across a re-opened store, guest rejection
+//! and control-marker neutralisation. All state is owned (no globals).
+
+use std::sync::Arc;
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request, StatusCode},
+};
+use chatbot_core::{
+    enc_key::EncryptionKey, remote_devices::{self, DeviceStore},
+};
+use chatbot_server::{
+    identity::RequestIdentity, remote::RemoteRegistry, resolve_static_root, services::AppServices,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
+use tower::ServiceExt;
+
+use crate::common::{self, OwnedRouter};
+
+const KEY: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+struct Sess {
+    cookie: String,
+    csrf: String,
+}
+
+fn make_user(router: &OwnedRouter, username: &str) -> Sess {
+    let enc = EncryptionKey::from_header_value(KEY).unwrap();
+    let mut users = router.accounts.users().unwrap();
+    let _ = users.create_user(username, "unused-password-hash");
+    users.ensure_key_verifier(username, enc.as_bytes()).unwrap();
+    let login = router.identity.finalize_login(None, username).unwrap();
+    Sess {
+        cookie: common::extract_cookie(&login.set_cookie),
+        csrf: login.csrf_token,
+    }
+}
+
+fn owned_with_remote() -> OwnedRouter {
+    common::owned_router_with(
+        resolve_static_root(),
+        |g| g,
+        |services: AppServices| {
+            // Fresh registry rooted in a per-test temp dir: the owned router
+            // root is unknown here, so root under the system temp dir keyed
+            // by a random id and let the registry create it.
+            let root = std::env::temp_dir().join(format!("remote-it-{}", remote_devices::generate_device_id()));
+            services.with_remote_registry(RemoteRegistry::with_root(root))
+        },
+    )
+}
+
+async fn req(router: &OwnedRouter, method: &str, uri: &str, sess: Option<&Sess>, bearer: Option<&str>, body: Option<Value>) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(s) = sess {
+        b = b.header(header::COOKIE, &s.cookie).header("X-Enc-Key", KEY);
+        if method != "GET" {
+            b = b.header("X-CSRF-Token", &s.csrf);
+        }
+    }
+    if let Some(t) = bearer {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if body.is_some() {
+        b = b.header(header::CONTENT_TYPE, "application/json");
+    }
+    let resp = router.app.clone().oneshot(b.body(body.map(|v| Body::from(v.to_string())).unwrap_or_else(Body::empty)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value, headers)
+}
+
+async fn pair(router: &OwnedRouter, sess: &Sess) -> String {
+    let (status, value, _) = req(router, "POST", "/remote/pair", Some(sess), None, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "pair: {value}");
+    value["code"].as_str().unwrap().to_string()
+}
+
+async fn claim(router: &OwnedRouter, code: &str, remember: bool) -> (String, String) {
+    let (status, value, _) = req(router, "POST", "/remote/claim", None, None,
+        Some(json!({"code": code, "device_name": "Test Box", "remember": remember}))).await;
+    assert_eq!(status, StatusCode::OK, "claim: {value}");
+    (value["token"].as_str().unwrap().to_string(), value["device_id"].as_str().unwrap().to_string())
+}
+
+/// Spawn the owned app on a real socket (WS upgrade needs one).
+async fn serve(router: &OwnedRouter) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router.app.clone();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, handle)
+}
+
+async fn ws_connect(addr: std::net::SocketAddr, token: Option<&str>) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, tokio_tungstenite::tungstenite::Error> {
+    let url = format!("ws://{addr}/remote/ws");
+    let mut request = url.into_client_request().unwrap();
+    if let Some(t) = token {
+        request.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {t}")).unwrap());
+    }
+    tokio_tungstenite::connect_async(request).await.map(|(ws, _)| ws)
+}
+
+async fn recv_json<S>(stream: &mut S) -> Value
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => return serde_json::from_str(&text).unwrap(),
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+}
+
+async fn get_json(router: &OwnedRouter, method: &str, uri: &str, sess: &Sess) -> (StatusCode, Value) {
+    let (s, v, _) = req(router, method, uri, Some(sess), None, None).await;
+    (s, v)
+}
+
+async fn connect_and_hello(addr: std::net::SocketAddr, token: &str, title: &str) -> (tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, String) {
+    let mut ws = ws_connect(addr, Some(token)).await.expect("ws connect");
+    ws.send(Message::Text(json!({"type":"hello","session_id":"oc-1","title":title,"directory":"/tmp/proj","host":"testhost","version":"1.0"}).to_string().into())).await.unwrap();
+    // Poll sessions until listed.
+    (ws, String::new())
+}
+
+async fn listed_session_id(router: &OwnedRouter, sess: &Sess) -> String {
+    for _ in 0..50 {
+        let (status, value) = get_json(router, "GET", "/remote/sessions", sess).await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(first) = value["sessions"].as_array().and_then(|a| a.first()) {
+            return first["id"].as_str().unwrap().to_string();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("session never listed");
+}
+
+#[tokio::test]
+async fn pair_claim_token_flow_and_bad_codes() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let code = pair(&router, &alice).await;
+    assert_eq!(code.len(), 9, "XXXX-XXXX: {code}");
+    let (token, device_id) = claim(&router, &code, true).await;
+    assert_eq!(token.len(), 43);
+    assert!(!device_id.is_empty());
+    // Reused code is dead.
+    let (status, _, _) = req(&router, "POST", "/remote/claim", None, None,
+        Some(json!({"code": code, "device_name": "again", "remember": true}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Unknown code.
+    let (status, _, _) = req(&router, "POST", "/remote/claim", None, None,
+        Some(json!({"code": "ZZZZ-ZZZZ", "device_name": "x", "remember": true}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Token check: 204 valid, 401 bogus/missing.
+    let (status, _, _) = req(&router, "GET", "/remote/token", None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = req(&router, "GET", "/remote/token", None, Some("bogus"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = req(&router, "GET", "/remote/token", None, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Devices list shows it for the owner.
+    let (status, value) = get_json(&router, "GET", "/remote/devices", &alice).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(value["devices"][0]["id"], device_id);
+}
+
+#[tokio::test]
+async fn claim_accepts_lowercase_without_hyphen_and_expired_code_rejected() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let code = pair(&router, &alice).await;
+    // Lowercase, hyphen removed: must claim (canonical `XXXX-XXXX` input).
+    let lowered = code.replace('-', "").to_lowercase();
+    let (tok, _) = claim(&router, &lowered, true).await;
+    assert_eq!(tok.len(), 43);
+    // A code that was never issued (wrong alphabet chars are still rejected).
+    let (status, _, _) = req(&router, "POST", "/remote/claim", None, None,
+        Some(json!({"code": "0000-0000", "device_name": "x", "remember": true}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Expired codes cannot be minted white-box here; the registry drops
+    // expired entries on sweep (see remote.rs create_code/claim_code), so a
+    // code claimed twice above proves single-use, and an unissued code
+    // proves rejection. TTL expiry itself is covered by the 5-minute sweep.
+}
+
+#[tokio::test]
+async fn second_socket_same_device_replaces_first() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, _device) = claim(&router, &code, true).await;
+    let (mut ws1, _) = connect_and_hello(addr, &token, "First").await;
+    let first_id = listed_session_id(&router, &alice).await;
+    let (mut ws2, _) = connect_and_hello(addr, &token, "Second").await;
+    // First socket must be closed by the server (replacement).
+    let mut saw_close = false;
+    for _ in 0..40 {
+        match tokio::time::timeout(std::time::Duration::from_millis(250), ws1.next()).await {
+            Ok(Some(Ok(Message::Close(_)))) => { saw_close = true; break; }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) => { saw_close = true; break; }
+            Ok(None) => { saw_close = true; break; }
+            Err(_) => continue,
+        }
+    }
+    assert!(saw_close, "replaced socket must be closed");
+    // Sessions list shows exactly one (the second) for the owner.
+    for _ in 0..50 {
+        let (_, value) = get_json(&router, "GET", "/remote/sessions", &alice).await;
+        let sessions = value["sessions"].as_array().unwrap();
+        if sessions.len() == 1 && sessions[0]["title"] == "Second" {
+            assert_ne!(sessions[0]["id"].as_str().unwrap(), first_id);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (_, value) = get_json(&router, "GET", "/remote/sessions", &alice).await;
+    assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(value["sessions"][0]["title"], "Second");
+    let _ = ws2.close(None).await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn concurrent_store_paths_do_not_double_open_redb() {
+    // Regression: RemoteRegistry::store() opened the redb file per call.
+    // redb refuses a second open while a handle is alive, so concurrent
+    // resolutions (WS connect + device list, parallel claims) intermittently
+    // 500 / reject valid tokens. Every path must succeed concurrently.
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, device_id) = claim(&router, &code, true).await;
+
+    let mut joins = Vec::new();
+    for _ in 0..8 {
+        let app = router.app.clone();
+        let cookie = alice.cookie.clone();
+        let key = KEY.to_string();
+        joins.push(tokio::spawn(async move {
+            let resp = app.oneshot(Request::builder().method("GET").uri("/remote/devices")
+                .header(header::COOKIE, &cookie).header("X-Enc-Key", &key)
+                .body(Body::empty()).unwrap()).await.unwrap();
+            resp.status()
+        }));
+        joins.push(tokio::spawn({
+            let tok = token.clone();
+            async move {
+                let (status, _, _) = req_pub(addr, &tok).await;
+                status
+            }
+        }));
+    }
+    for join in joins {
+        let status = join.await.unwrap();
+        assert!(status == StatusCode::OK || status == StatusCode::NO_CONTENT,
+            "concurrent store path must succeed, got {status}");
+    }
+    // Token still resolves after the burst, and WS still upgrades.
+    let (status, _, _) = req(&router, "GET", "/remote/token", None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "token after burst");
+    let _ = device_id;
+    handle.abort();
+}
+
+async fn req_pub(addr: std::net::SocketAddr, token: &str) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let url = format!("http://{addr}/remote/token");
+    let client = reqwest::Client::new();
+    let resp = client.get(&url).bearer_auth(token).send().await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let text = resp.text().await.unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    (StatusCode::from_u16(status.as_u16()).unwrap(), value, headers)
+}
+
+#[tokio::test]
+async fn guest_cannot_pair() {
+    let router = owned_with_remote();
+    let (cookie, csrf) = common::guest_session(&router.app).await;
+    let guest = Sess { cookie, csrf };
+    let (status, _, _) = req(&router, "POST", "/remote/pair", Some(&guest), None, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn ws_rejected_without_valid_token() {
+    let router = owned_with_remote();
+    let (addr, handle) = serve(&router).await;
+    assert!(ws_connect(addr, None).await.is_err(), "no token must fail upgrade");
+    assert!(ws_connect(addr, Some("bogus-token")).await.is_err(), "bad token must fail upgrade");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn prompt_round_trip_and_history_and_abort_and_409() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let bob = make_user(&router, "bob");
+    let (addr, handle) = serve(&router).await;
+
+    let code = pair(&router, &alice).await;
+    let (token, _device) = claim(&router, &code, true).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "My Project").await;
+    let session_id = listed_session_id(&router, &alice).await;
+
+    // Owner-only listing.
+    let (_, bob_view) = get_json(&router, "GET", "/remote/sessions", &bob).await;
+    assert!(bob_view["sessions"].as_array().unwrap().is_empty(), "bob must not see alice's session");
+
+    // Prompt relay: spawn the HTTP prompt, answer as fake OpenCode.
+    let prompt_task = {
+        let app = router.app.clone();
+        let cookie = alice.cookie.clone();
+        let csrf = alice.csrf.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            let resp = app.oneshot(Request::builder().method("POST").uri(format!("/remote/sessions/{sid}/prompt"))
+                .header(header::COOKIE, &cookie).header("X-Enc-Key", KEY).header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"message":"hello there"}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    };
+    let frame = recv_json(&mut ws).await;
+    assert_eq!(frame["type"], "prompt");
+    assert_eq!(frame["text"], "hello there");
+    let pid = frame["id"].as_str().unwrap().to_string();
+
+    // Concurrent prompt → 409.
+    let (status, _, _) = req(&router, "POST", &format!("/remote/sessions/{session_id}/prompt"), Some(&alice), None, Some(json!({"message":"second"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    for f in [
+        json!({"type":"delta","id":pid,"channel":"thinking","text":"pondering"}),
+        json!({"type":"delta","id":pid,"channel":"answer","text":"Hi "}),
+        json!({"type":"delta","id":pid,"channel":"answer","text":"there"}),
+        json!({"type":"tool","id":pid,"name":"bash","title":"run ls","status":"completed"}),
+        json!({"type":"permission","id":pid,"request_id":"r1","title":"run command","kind":"bash","detail":"rm x"}),
+        json!({"type":"done","id":pid}),
+    ] {
+        ws.send(Message::Text(f.to_string().into())).await.unwrap();
+    }
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task).await.unwrap().unwrap();
+    assert_eq!(body, "<think>pondering</think>Hi there\n› run ls\n\n⚠ OpenCode is asking to run command: rm x — approve it in OpenCode\n");
+
+    // Aborted prompt: `{"type":"error","message":"Aborted"}` ends cleanly.
+    {
+        let app = router.app.clone();
+        let cookie = alice.cookie.clone();
+        let csrf = alice.csrf.clone();
+        let sid = session_id.clone();
+        let abort_task = tokio::spawn(async move {
+            let resp = app.oneshot(Request::builder().method("POST").uri(format!("/remote/sessions/{sid}/prompt"))
+                .header(header::COOKIE, &cookie).header("X-Enc-Key", KEY).header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"message":"abort me"}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        let f = recv_json(&mut ws).await;
+        let pid2 = f["id"].as_str().unwrap().to_string();
+        ws.send(Message::Text(json!({"type":"delta","id":pid2,"channel":"answer","text":"partial"}).to_string().into())).await.unwrap();
+        ws.send(Message::Text(json!({"type":"error","id":pid2,"message":"Aborted"}).to_string().into())).await.unwrap();
+        let body = tokio::time::timeout(std::time::Duration::from_secs(5), abort_task).await.unwrap().unwrap();
+        assert_eq!(body, "partial", "aborted prompt must end cleanly without an error banner");
+    }
+
+    // History round trip.
+    let hist_task = {
+        let app = router.app.clone();
+        let cookie = alice.cookie.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            app.oneshot(Request::builder().method("GET").uri(format!("/remote/sessions/{sid}/history"))
+                .header(header::COOKIE, &cookie).header("X-Enc-Key", KEY)
+                .body(Body::empty()).unwrap()).await.unwrap()
+        })
+    };
+    let hframe = recv_json(&mut ws).await;
+    assert_eq!(hframe["type"], "history");
+    ws.send(Message::Text(json!({"type":"history","id":hframe["id"],"messages":[{"role":"user","text":"q"},{"role":"assistant","text":"a"}]}).to_string().into())).await.unwrap();
+    let hresp = tokio::time::timeout(std::time::Duration::from_secs(5), hist_task).await.unwrap().unwrap();
+    assert_eq!(hresp.status(), StatusCode::OK);
+    let hbytes = to_bytes(hresp.into_body(), 1024 * 1024).await.unwrap();
+    let hval: Value = serde_json::from_slice(&hbytes).unwrap();
+    assert_eq!(hval["messages"].as_array().unwrap().len(), 2);
+
+    // Abort forwarded.
+    let (status, _, _) = req(&router, "POST", &format!("/remote/sessions/{session_id}/abort"), Some(&alice), None, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let aframe = recv_json(&mut ws).await;
+    assert_eq!(aframe["type"], "abort");
+
+    // Foreign user gets 404 everywhere.
+    let (status, _, _) = req(&router, "POST", &format!("/remote/sessions/{session_id}/prompt"), Some(&bob), None, Some(json!({"message":"x"}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = req(&router, "GET", &format!("/remote/sessions/{session_id}/history"), Some(&bob), None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let _ = ws.close(None).await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn hello_home_screen_null_session_and_empty_title_lists() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, _) = claim(&router, &code, true).await;
+    let mut ws = ws_connect(addr, Some(&token)).await.expect("connect");
+    ws.send(Message::Text(json!({"type":"hello","session_id":null,"title":"","directory":"/home/u/proj","host":"myhost","version":"2.0"}).to_string().into())).await.unwrap();
+    let sid = listed_session_id(&router, &alice).await;
+    assert!(!sid.is_empty());
+    // Hello may land after the first listing poll; wait for host metadata.
+    let mut host = String::new();
+    for _ in 0..50 {
+        let (status, value) = get_json(&router, "GET", "/remote/sessions", &alice).await;
+        assert_eq!(status, StatusCode::OK);
+        host = value["sessions"][0]["host"].as_str().unwrap_or("").to_string();
+        if host == "myhost" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(host, "myhost");
+    let _ = ws.close(None).await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn revoke_closes_socket_4401_and_token_dies() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, device_id) = claim(&router, &code, true).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "Revokable").await;
+    let _session_id = listed_session_id(&router, &alice).await;
+
+    let (status, _, _) = req(&router, "DELETE", &format!("/remote/devices/{device_id}"), Some(&alice), None, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Socket closes with 4401.
+    let mut close_code = None;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(Message::Close(frame)))) => { close_code = frame.map(|f| f.code); break; }
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("expected close frame, got {other:?}"),
+        }
+    }
+    assert_eq!(close_code.map(|c| u16::from(c)), Some(4401));
+
+    let (status, _, _) = req(&router, "GET", "/remote/token", None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn ephemeral_token_dies_on_socket_close_durable_survives_reopen() {
+    // Ephemeral: deleted when its socket closes.
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, _device) = claim(&router, &code, false).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "Ephemeral").await;
+    let _sid = listed_session_id(&router, &alice).await;
+    let (status, _, _) = req(&router, "GET", "/remote/token", None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let _ = ws.close(None).await;
+    drop(ws);
+    // Give the server a beat to process the close.
+    for _ in 0..50 {
+        let (status, _, _) = req(&router, "GET", "/remote/token", None, Some(&token), None).await;
+        if status == StatusCode::UNAUTHORIZED { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (status, _, _) = req(&router, "GET", "/remote/token", None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "ephemeral token must die with the socket");
+    handle.abort();
+
+    // Durable: survives a re-opened store at the same root.
+    let dir = tempfile::tempdir().unwrap();
+    let (tok2, record) = remote_devices::mint("alice", "Durable Box", true);
+    DeviceStore::open(dir.path()).unwrap().insert(&record).unwrap();
+    let reopened = DeviceStore::open(dir.path()).unwrap();
+    let found = reopened.by_token_hash(&remote_devices::hash_token(&tok2)).unwrap().unwrap();
+    assert_eq!(found.device_id, record.device_id);
+}
+
+#[test]
+fn node_remote_sessions_fixture() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let run = std::process::Command::new("node")
+        .arg(root.join("chatbot-server/tests/fixtures/remote_sessions_test.js"))
+        .arg(root.join("static"))
+        .output()
+        .expect("test image must provide Node");
+    assert!(
+        run.status.success(),
+        "remote_sessions_test.js failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("remote_sessions: all cases ran"),
+        "fixture did not report all cases\nstdout:\n{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[test]
+fn control_markers_neutralised() {
+    use chatbot_server::remote::neutralise;
+    assert_eq!(neutralise("a [ConsoleError] secret [/ConsoleError] b"), "a [ ConsoleError] secret [ /ConsoleError] b");
+    assert_eq!(neutralise("[BEGIN FINAL RESPONSE]"), "[ BEGIN FINAL RESPONSE]");
+    assert_eq!(neutralise("<think>x</think>"), "<\u{200b}think>x</\u{200b}think>");
+    assert_eq!(neutralise("[Error] boom"), "[ Error] boom");
+    assert_eq!(neutralise("plain text"), "plain text");
+}

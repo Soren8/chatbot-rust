@@ -43,9 +43,20 @@
         || !!(app().voiceCapabilities && app().voiceCapabilities[path]
           && privacyEligible(app().voiceCapabilities[path].privacy_level, loadedPrivacy.level)));
     }
+    function isRemoteValue(name) {
+      return typeof name === 'string' && name.indexOf('remote:') === 0 && name.length > 7;
+    }
     function selectedModelProblem() {
       if (!$('#modelSelect').length && !app().loggedIn) return '';
       const name = $('#modelSelect').val();
+      // Remote OpenCode sessions are a non_private destination: eligible
+      // only when the loaded chat policy admits non-private processing.
+      if (isRemoteValue(name)) {
+        if (app().loggedIn && loadedPrivacy && !privacyEligible('non_private', loadedPrivacy.level)) {
+          return 'Remote sessions are unavailable for ' + privacyLabel(loadedPrivacy.level) + ' chats. Choose an eligible model or change this chat’s privacy level.';
+        }
+        return '';
+      }
       const model = (app().availableModels || []).find(m => m.provider_name === name);
       if (!model) return 'Select an available model before sending.';
       if (model.tier === 'premium' && app().userTier !== 'premium') return 'This model requires a Premium Account.';
@@ -56,6 +67,7 @@
     }
     function searchProblem() {
       if (!$('#web-search-toggle').hasClass('btn-primary')) return '';
+      if (isRemoteValue($('#modelSelect').val())) return 'Search is unavailable while a remote session is selected.';
       if (!$('#modelSelect').length && !app().loggedIn) return '';
       const model = (app().availableModels || []).find(m => m.provider_name === $('#modelSelect').val());
       if (!model || !model.search) return 'Search is unavailable for this model.';
@@ -77,7 +89,11 @@
       $('#privacy-select').prop('disabled', !ready).val(saved && ready && loadedPrivacy ? loadedPrivacy.level : '');
       $('#modelSelect option').each(function() {
         const model = (app().availableModels || []).find(m => m.provider_name === this.value);
-        const reason = !model ? 'Unavailable' : model.tier === 'premium' && app().userTier !== 'premium'
+        const remoteReason = isRemoteValue(this.value)
+          ? (saved && loadedPrivacy && !privacyEligible('non_private', loadedPrivacy.level)
+              ? 'Not ' + privacyLabel(loadedPrivacy.level) + '-eligible' : '')
+          : null;
+        const reason = remoteReason !== null ? remoteReason : !model ? 'Unavailable' : model.tier === 'premium' && app().userTier !== 'premium'
           ? 'Premium required' : saved && loadedPrivacy && !privacyEligible(model.privacy_level, loadedPrivacy.level)
             ? 'Not ' + privacyLabel(loadedPrivacy.level) + '-eligible' : '';
         // Keep an incompatible selection visible (including a missing saved model).
@@ -151,6 +167,7 @@
       setLoaded: function (policy) { loadedPrivacy = policy; },
       chatPolicyReady: chatPolicyReady,
       voicePathReady: voicePathReady,
+      isRemoteValue: isRemoteValue,
       selectedModelProblem: selectedModelProblem,
       searchProblem: searchProblem,
       canSubmitChat: canSubmitChat,

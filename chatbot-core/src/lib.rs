@@ -13,6 +13,7 @@ pub mod names;
 pub mod operation_receipt;
 pub mod persistence;
 pub mod rate_limit;
+pub mod remote_devices;
 pub mod remember_store;
 pub mod session;
 pub mod session_identity;
