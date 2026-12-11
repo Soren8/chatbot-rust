@@ -86,7 +86,7 @@
       const ready = chatPolicyReady();
       const currentPolicy = loadedPrivacy && loadedPrivacy.setId === deps.currentSetId();
       $('#chat-privacy-indicator').text(remoteActive
-        ? 'OpenCode session — replies come from your OpenCode TUI.'
+        ? (typeof deps.remoteIndicatorText === 'function' ? deps.remoteIndicatorText() : 'OpenCode session')
         : saved
           ? (currentPolicy ? privacyLabel(loadedPrivacy.level) : 'Loading chat privacy…')
           : 'Temporary in this app — providers may retain your requests independently.');

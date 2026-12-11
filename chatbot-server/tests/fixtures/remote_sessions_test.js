@@ -21,22 +21,23 @@ async function flush(n) { for (let i = 0; i < (n || 80); i++) await Promise.reso
 
 function fakeEl(tag) {
   const el = {
-    _tag: tag, _attrs: {}, _val: '', _text: '', _children: [], _handlers: {}, length: 1,
+    _tag: tag, _attrs: {}, _val: '', _text: '', _children: [], _handlers: {}, length: 1, parentNode: null,
     attr(k, v) { if (v === undefined) return el._attrs[k]; el._attrs[k] = v; return el; },
     removeAttr(k) { delete el._attrs[k]; return el; },
     val(v) { if (v === undefined) return el._val; el._val = v; return el; },
     text(v) { if (v === undefined) return el._text; el._text = v; return el; },
     html(v) { if (v === undefined) return el._html || ''; el._html = v; return el; },
     prop(k, v) { el._props = el._props || {}; if (v === undefined) return el._props[k]; el._props[k] = v; return el; },
-    append(child) { el._children.push(child); return el; },
-    prepend(child) { el._children.unshift(child); return el; },
+    append(child) { el._children.push(child); if (child) child.parentNode = el; return el; },
+    prepend(child) { el._children.unshift(child); if (child) child.parentNode = el; return el; },
     appendTo(parent) { parent.append(el); return el; },
-    empty() { el._children = []; return el; },
+    empty() { el._children.forEach((c) => { if (c) c.parentNode = null; }); el._children = []; return el; },
     find(sel) { return el._find ? el._find(sel) : fakeEl(el._tag + '>' + sel); },
     on(ev, fn) { el._handlers[ev] = fn; return el; },
     show() { return el; }, hide() { return el; },
     children() { return { each() {} }; },
   };
+  el[0] = el;
   return el;
 }
 
@@ -61,6 +62,7 @@ async function sidebarCases() {
   }
   group = freshGroup();
   setSelector._children = [group];
+  group.parentNode = setSelector;
   setSelector.find = (sel) => (typeof sel === 'string' && sel.includes('optgroup')) ? group : fakeEl(sel);
   const modelSelect = fakeEl('#modelSelect');
   modelSelect._val = 'model-a';
@@ -138,6 +140,10 @@ async function sidebarCases() {
   // marker, and the model picker is never touched.
   const sessions = await unit.refreshSessions();
   assert.equal(sessions.length, 2);
+  await unit.refreshSessions();
+  await unit.refreshSessions();
+  assert.equal(setSelector._children.filter((c) => c && c._tag === 'optgroup').length, 1,
+    'repeated refreshes keep one OpenCode group');
   const topGroup = setSelector._children[0];
   assert.equal(topGroup._tag, 'optgroup', 'OpenCode group is first in the selector');
   const values = topGroup._children.map((c) => c._attrs.value);

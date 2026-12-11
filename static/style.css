@@ -999,3 +999,16 @@ body.image-lightbox-open {
     background: rgba(70, 70, 70, 0.95);
     color: #fff;
 }
+
+/* OpenCode remote view: the transcript belongs to OpenCode, so the
+   saved-chat edit/branch/delete/regenerate actions do not apply. */
+body.remote-view #chat-content .user-message .regenerate-container,
+body.remote-view #chat-content .ai-message .regenerate-button {
+    display: none;
+}
+body.remote-view #rename-set,
+body.remote-view #delete-set,
+body.remote-view #reset-chat,
+body.remote-view #privacy-row {
+    display: none;
+}

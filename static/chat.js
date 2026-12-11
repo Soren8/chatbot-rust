@@ -1003,6 +1003,7 @@ var chatPrivacy = ChatPrivacy.createChatPrivacy({
   isRemoteActive: function () {
     return !!(remoteSessions && remoteSessions.isRemoteActive());
   },
+  remoteIndicatorText: function () { return remoteIndicatorText(); },
   currentSetId: function () { return currentSetId(); },
   isVoiceModeActive: function () { return !!window.voiceModeActive; },
   confirm: function (message) { return confirm(message); },
@@ -1454,8 +1455,16 @@ function setChatTitle(title) {
   var $title = $('#chat-title');
   if ($title.length) $title.text(title);
 }
+function remoteIndicatorText() {
+  var session = remoteSessions && remoteSessions.getActiveSession();
+  var text = 'OpenCode · ' + remoteSessionTitle(session);
+  if (session && session.device_name) text += ' · ' + session.device_name;
+  if (remoteSessions && remoteSessions.isRemoteClosed()) text += ' (disconnected)';
+  return text;
+}
 function syncRemoteChrome(session) {
   var active = !!(remoteSessions && remoteSessions.isRemoteActive());
+  $('body').toggleClass('remote-view', active);
   var $saved = $('#saved-set-controls');
   if ($saved.length) {
     if (active) $saved.hide(); else $saved.show();
@@ -1465,7 +1474,7 @@ function syncRemoteChrome(session) {
   $('#privacy-select').prop('disabled', active || !chatPolicyReady());
   if (active) {
     setChatTitle(remoteSessionTitle(session));
-    $('#chat-privacy-indicator').text('OpenCode session — replies come from your OpenCode TUI.');
+    $('#chat-privacy-indicator').text(remoteIndicatorText());
   } else {
     setChatTitle(currentSetIdentity().setName || 'Chat');
   }
@@ -1481,6 +1490,12 @@ var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.crea
   withCsrf: function (headers) { return withCsrf(headers); },
   isLoggedIn: function () { return !!(window.APP_DATA && window.APP_DATA.loggedIn); },
   appendMessage: function (text, cls) { return appendMessage(text, cls); },
+  appendAssistantMessage: function (text) {
+    var $ai = appendAiHistoryMessage(formatAiMessage(text));
+    $ai.attr('data-original', text);
+    bindMessagePlaybackSource($ai[0], { original: text, visible: '', boundSeq: null, finished: true });
+    return $ai;
+  },
   markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
   clearChatContent: clearChatContentRemote,
   createEventSource: function (url) { return new EventSource(url); },
@@ -1489,6 +1504,7 @@ var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.crea
     // persist), then the unit clears the view and loads the transcript.
     settleChatRequestForSetSwitch();
     syncRemoteChrome(session);
+    refreshPrivacyControls();
   },
   onRemoteLeft: function () {
     syncRemoteChrome(null);
@@ -1496,9 +1512,11 @@ var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.crea
   },
   onRemoteTitleChange: function (session) {
     setChatTitle(remoteSessionTitle(session));
+    $('#chat-privacy-indicator').text(remoteIndicatorText());
   },
   onRemoteClosed: function (session) {
     setChatTitle(remoteSessionTitle(session) + ' (disconnected)');
+    $('#chat-privacy-indicator').text(remoteIndicatorText());
     appendMessage('Disconnected from OpenCode. Reconnect it in OpenCode, then pick it here again.', 'system-message');
     $('#user-input').prop('disabled', true);
     $('#send-button').prop('disabled', true);
@@ -2389,7 +2407,10 @@ $(document).ready(function() {
 
   // Delegated handlers replacing inline onclicks
   $(document).on('click', '.regenerate-button', function() { window.regenerateMessage(this); });
-  $(document).on('click', '.branch-button', function() { handleForkMessage(this, false); });
+  $(document).on('click', '.branch-button', function() {
+    if (remoteSessions && remoteSessions.isRemoteActive()) return;
+    handleForkMessage(this, false);
+  });
   $(document).on('click', '.toggle-thinking', function() { window.toggleThinking(this); });
 
   // Copy code block logic

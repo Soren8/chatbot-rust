@@ -533,7 +533,9 @@
         pairIndex = deps.liveUserPairIndex($pendingUserMessage);
       } else {
         const $ghost = $('#chat-content .message.user-message').last();
-        if (CS.isGhostTurn({
+        // Remote turns are local-only too, but they are OpenCode's record,
+        // not a failed send: never drop them as a ghost.
+        if (!isRemoteSelected() && CS.isGhostTurn({
           attrLocalOnly: $ghost.attr('data-local-only'),
           computedLocalOnly: false
         })) {

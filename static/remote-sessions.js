@@ -154,7 +154,7 @@
       var $group = $selector.find('optgroup[data-remote-group]');
       // Reuse the group only when it is a real child of the selector
       // (a rebuilt selector loses the node; find() then returns a stub).
-      var isChild = !!($group && $group[0] && $selector._children && $selector._children.indexOf($group[0]) >= 0);
+      var isChild = !!($group && $group[0] && $group[0].parentNode === $selector[0]);
       if (!isChild) {
         $group = $('<optgroup label="OpenCode" data-remote-group="1">');
         // Top of the selector, above the saved chats.
@@ -170,7 +170,18 @@
       return deps.request('/remote/sessions', { method: 'GET' }).then(function (response) {
         return response.json();
       }).then(function (data) {
+        var previous = sessions.map(function (x) { return x.id; });
         sessions = (data && data.sessions) || [];
+        var joined = sessions.some(function (x) { return previous.indexOf(x.id) === -1; });
+        if (joined && codeExpiryAt) {
+          // A device just claimed the code shown: retire it and show the device.
+          codeExpiryAt = 0;
+          if (countdownTimer) deps.clearTimeout(countdownTimer);
+          countdownTimer = null;
+          $('#remote-pair').hide();
+          $('#remote-pair-string').text('');
+          loadDevices();
+        }
         // Keep the open session's latest entry (title/id) current.
         if (activeId) {
           var fresh = sessionById(activeId);
@@ -192,11 +203,16 @@
           .text(sessionLabel(session));
         $group.append(opt);
       });
-      $group.prop('hidden', !list.length);
-      if (activeId && $selector.val() === 'remote:' + activeId && !list.some(function (s) { return s.id === activeId; })) {
-        // Still open but gone from the list: it disconnected.
+      if (activeId && !list.some(function (s) { return s.id === activeId; })) {
+        // Still open but gone from the list: it disconnected. Keep it listed
+        // and selected so the selector matches the view.
         closed = true;
+        $group.append($('<option>').attr('value', 'remote:' + activeId)
+          .attr('data-name', sessionLabel(activeSession))
+          .text(sessionLabel(activeSession) + ' (disconnected)'));
       }
+      $group.prop('hidden', !$group.children().length);
+      if (activeId) $selector.val('remote:' + activeId);
     }
 
     // loadSets() rebuilds #set-selector (empty() + saved options). Re-create
@@ -272,22 +288,47 @@
       clearView();
     }
 
+    // OpenCode stores one assistant message per step; consecutive assistant
+    // messages are one reply in the chat.
+    function mergeTurns(messages) {
+      var turns = [];
+      messages.forEach(function (m) {
+        var role = m.role === 'assistant' ? 'assistant' : 'user';
+        var text = String(m.text == null ? '' : m.text).trim();
+        if (!text) return;
+        var last = turns[turns.length - 1];
+        if (role === 'assistant' && last && last.role === 'assistant') last.text += '\n\n' + text;
+        else turns.push({ role: role, text: text });
+      });
+      return turns;
+    }
+
+    function appendTurn(turn) {
+      if (turn.role === 'assistant') {
+        if (typeof deps.appendAssistantMessage === 'function') return deps.appendAssistantMessage(turn.text);
+        var $ai = deps.appendMessage(turn.text, 'ai-message');
+        return ($ai && $ai.length) ? $ai : $('.ai-message:last-child');
+      }
+      var $user = deps.appendMessage(turn.text, 'user-message');
+      return ($user && $user.length) ? $user : $('.user-message:last-child');
+    }
+
     function renderHistory(messages) {
-      var keys = messages.map(function (m) { return (m.role === 'assistant' ? 'a:' : 'u:') + bubbleKey(m.text); });
+      var turns = mergeTurns(messages);
+      var keys = turns.map(function (t) { return (t.role === 'assistant' ? 'a:' : 'u:') + bubbleKey(t.text); });
       var same = 0;
       while (same < rendered.length && same < keys.length && rendered[same].key === keys[same]) same++;
       rendered.slice(same).forEach(function (entry) { entry.$el.remove(); });
       rendered = rendered.slice(0, same);
       var lastUser = null;
       if (same > 0 && rendered[same - 1].role === 'user-message') lastUser = rendered[same - 1].$el;
-      messages.slice(same).forEach(function (message, offset) {
-        var role = message.role === 'assistant' ? 'ai-message' : 'user-message';
-        deps.appendMessage(message.text, role);
-        var $host = role === 'ai-message' ? $('.ai-message:last-child') : $('.user-message:last-child');
+      turns.slice(same).forEach(function (turn, offset) {
+        var role = turn.role === 'assistant' ? 'ai-message' : 'user-message';
+        var $host = appendTurn(turn);
         rendered.push({ role: role, key: keys[same + offset], $el: $host });
         if (role === 'user-message') {
           lastUser = $host;
-        } else if (lastUser && $host.length) {
+        } else if (lastUser && $host && $host.length) {
           if (typeof deps.markRemoteLocalOnly === 'function') deps.markRemoteLocalOnly(lastUser, $host);
           lastUser = null;
         }
