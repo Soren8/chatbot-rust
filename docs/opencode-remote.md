@@ -56,7 +56,8 @@ OpenCode → server:
 | `{"type":"permission","id":P,"request_id":R,"title":T,"kind":K,"detail":X}` | OpenCode is waiting for an approval. |
 | `{"type":"done","id":P}` | The session went idle after prompt `P`. |
 | `{"type":"error","id":P\|null,"message":M}` | The prompt failed. |
-| `{"type":"history","id":Q,"messages":[{"role":"user"\|"assistant","text":X}]}` | Answer to a `history` request, oldest first, text parts only. |
+| `{"type":"history","id":Q,"session_id":S\|null,"messages":[{"role":"user"\|"assistant","text":X}]}` | Answer to a `history` request, oldest first. Assistant text is the message's text parts with each tool call as a `› <title>` line in order; reasoning is left out. |
+| `{"type":"changed","session_id":S}` | The bound session's transcript changed through something other than a chat prompt (a turn typed in the TUI, its reply growing, a revert). Sent at most twice a second with a trailing send after the last change, and once when such a turn goes idle. Not sent for the parts of a chat-initiated prompt, which travel as `delta`/`tool`. |
 
 Server → OpenCode:
 
@@ -66,6 +67,7 @@ Server → OpenCode:
 | `{"type":"abort","id":P}` | Abort the bound session. |
 | `{"type":"permission_reply","request_id":R,"reply":"once"\|"always"\|"reject"}` | Answer a pending approval. |
 | `{"type":"history","id":Q,"limit":N}` | Return the last `N` user/assistant messages. |
+| `{"type":"new_session"}` | Create a new OpenCode session with the TUI's current agent and model, open it in the TUI, and send `session` for it. |
 
 Both sides send WebSocket pings every 20 s and close a socket silent for 60 s.
 OpenCode reconnects with exponential backoff (1 s doubling to 30 s) while
@@ -73,28 +75,47 @@ remote control is on.
 
 ## Chat side
 
+A connected OpenCode session is a conversation in the sidebar, not a model.
+
 - `GET /remote/sessions` lists the user's connected sessions:
-  `{id, title, directory, host, device_name, busy}`. `id` is the server's id
-  for the socket, not the OpenCode session id.
-- The model picker shows them in a **Remote sessions** group with value
-  `remote:<id>`. Choosing one attaches the chat; voice mode follows the picker
-  like any model.
-- Sending with a remote session selected calls
-  `POST /remote/sessions/{id}/prompt` (CSRF) with `{message}`. The response is
-  a plain-text stream in the legacy chat format: thinking wrapped in
-  `<think>…</think>`, tool lines as `\n› <title>\n`, a permission request as a
-  line naming what is being asked. It ends when OpenCode reports `done` or
-  `error`, or the socket closes. One prompt per session at a time; a second
-  gets 409.
+  `{id, opencode_session_id, title, directory, host, device_name, busy}`.
+  `id` is the server's id for the socket, not the OpenCode session id.
+- The sidebar shows them in an **OpenCode** section above the saved chats,
+  refreshed every 5 s and on focus. Each entry shows the OpenCode session
+  title (or the device name before one exists) and the device name.
+- Opening one switches the main view to that session: no saved set is
+  selected, the header shows the OpenCode title, and the transcript comes from
+  `GET /remote/sessions/{id}/history` (last 50 messages). Opening a saved chat
+  leaves the remote view.
+- While a remote session is open the browser holds
+  `GET /remote/sessions/{id}/events`, a server-sent event stream:
+  - `session` `{session_id, title, directory}`: OpenCode switched session or
+    renamed it. A changed `session_id` reloads the transcript; a new title
+    updates the header and sidebar.
+  - `changed` `{session_id}`: reload the transcript, unless a chat prompt is
+    streaming (then reload once it ends).
+  - `closed`: the socket went away; the view shows the session as
+    disconnected and the entry leaves the sidebar on the next refresh.
+- Sending calls `POST /remote/sessions/{id}/prompt` (CSRF) with `{message}`.
+  The response is a plain-text stream in the legacy chat format: thinking
+  wrapped in `<think>…</think>`, tool lines as `\n› <title>\n`, a permission
+  request as a line naming what is being asked. It ends when OpenCode reports
+  `done` or `error`, or the socket closes. One prompt per session at a time; a
+  second gets 409. A reply that ends with no text shows as an empty-reply
+  notice, never as a stuck "Thinking…". The transcript reloads after the
+  stream ends so it matches OpenCode exactly.
+- **New Chat** inside a remote view calls `POST /remote/sessions/{id}/new`
+  (CSRF), which sends `new_session`; the `session` event then loads the empty
+  transcript.
 - Stopping calls `POST /remote/sessions/{id}/abort` (CSRF).
-- Attaching calls `GET /remote/sessions/{id}/history` and shows the last 20
-  messages.
+- Voice mode works in the remote view like in any chat: replies to chat
+  prompts are spoken; transcript reloads are not.
 - Remote turns are not saved to chatbot history: the OpenCode session is the
-  record. They render as local-only turns.
-- Remote sessions are a `non_private` destination and follow the same privacy
-  gate as non-private providers. Guests cannot pair.
+  record.
+- A remote conversation is not a saved set and no saved-set content is sent
+  to it, so set privacy levels do not gate it. Guests cannot pair.
 
 ## Deployment
 
 The reverse proxy in front of the chatbot must forward WebSocket upgrades on
-`/remote/ws`.
+`/remote/ws` and must not buffer `/remote/sessions/{id}/events`.
