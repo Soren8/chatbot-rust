@@ -1,8 +1,10 @@
 'use strict';
 // OpenCode remote sessions (static/remote-sessions.js + chat-generation.js
-// remote branch + chat-privacy.js gate): picker optgroup rendering, the
-// remote send path (fetch mocked) producing rendered text + local-only
-// marking, and privacy-gate acceptance for remote:<id> values.
+// remote branch + chat-privacy.js): sidebar "OpenCode" optgroup in
+// #set-selector (not the model picker), entering/leaving the remote view,
+// the EventSource decision logic (session/changed/closed, deferred reload
+// while a prompt streams), the remote send path (no set_id, empty-reply
+// notice, prompt-settled hook), and privacy-gate decoupling.
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
@@ -27,44 +29,67 @@ function fakeEl(tag) {
     html(v) { if (v === undefined) return el._html || ''; el._html = v; return el; },
     prop(k, v) { el._props = el._props || {}; if (v === undefined) return el._props[k]; el._props[k] = v; return el; },
     append(child) { el._children.push(child); return el; },
+    prepend(child) { el._children.unshift(child); return el; },
+    appendTo(parent) { parent.append(el); return el; },
     empty() { el._children = []; return el; },
     find(sel) { return el._find ? el._find(sel) : fakeEl(el._tag + '>' + sel); },
     on(ev, fn) { el._handlers[ev] = fn; return el; },
     show() { return el; }, hide() { return el; },
+    children() { return { each() {} }; },
   };
   return el;
 }
 
-async function pickerCases() {
+class FakeEventSource {
+  constructor(url) { this.url = url; this.listeners = {}; this.closed = false; }
+  addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); }
+  emit(name, data) { (this.listeners[name] || []).forEach((fn) => fn({ data: JSON.stringify(data) })); }
+  close() { this.closed = true; }
+}
+
+async function sidebarCases() {
   const calls = [];
+  let historyCalls = 0;
+  const setSelector = fakeEl('#set-selector');
+  setSelector._val = 'set-A';
+  let group = null;
+  const createdGroups = [];
+  function freshGroup() {
+    const g = fakeEl('optgroup');
+    g._children = [];
+    return g;
+  }
+  group = freshGroup();
+  setSelector._children = [group];
+  setSelector.find = (sel) => (typeof sel === 'string' && sel.includes('optgroup')) ? group : fakeEl(sel);
   const modelSelect = fakeEl('#modelSelect');
   modelSelect._val = 'model-a';
-  const group = fakeEl('optgroup');
-  group._children = [];
-  group.find = (sel) => fakeEl('option');
-  modelSelect.find = (sel) => (typeof sel === 'string' && sel.includes('optgroup')) ? group : fakeEl(sel);
   const pairEl = fakeEl('#remote-pair-string');
   const expiryEl = fakeEl('#remote-pair-expiry');
   const pairWrap = fakeEl('#remote-pair');
   const devicesEl = fakeEl('#remote-devices');
   const selectors = {
-    '#modelSelect': modelSelect, '#remote-pair-string': pairEl,
-    '#remote-pair-expiry': expiryEl, '#remote-pair': pairWrap, '#remote-devices': devicesEl,
+    '#set-selector': setSelector, '#modelSelect': modelSelect,
+    '#remote-pair-string': pairEl, '#remote-pair-expiry': expiryEl,
+    '#remote-pair': pairWrap, '#remote-devices': devicesEl,
   };
   function $(s) {
-    if (typeof s === 'string' && s.startsWith('<option')) {
-      const el = fakeEl('option');
-      const m = s.match(/value="([^"]+)"/);
-      if (m) el._attrs.value = m[1];
-      return el;
-    }
+    if (typeof s === 'string' && s.startsWith('<option')) return fakeEl('option');
     if (typeof s === 'string' && s.startsWith('<optgroup')) {
-      const el = fakeEl('optgroup');
+      const el = freshGroup();
+      createdGroups.push(el);
       return el;
     }
     return selectors[s] || (selectors[s] = fakeEl(s));
   }
   const appended = [];
+  const marked = [];
+  const entered = [];
+  const left = [];
+  const titles = [];
+  const closedSeen = [];
+  let clears = 0;
+  let lastES = null;
   const timers = [];
   const unit = Remote.createRemoteSessions({
     $,
@@ -72,16 +97,30 @@ async function pickerCases() {
       calls.push({ url, init });
       if (url === '/remote/pair') return { ok: true, json: async () => ({ code: 'K7QP-4M2X', expires_in: 300 }) };
       if (url === '/remote/sessions') return { ok: true, json: async () => ({ sessions: [
-        { id: 's1', title: 'Proj A', device_name: 'Box', busy: false },
-        { id: 's2', title: '', device_name: 'Laptop', busy: true },
+        { id: 's1', opencode_session_id: 'oc1', title: 'Proj A', device_name: 'Box', busy: false },
+        { id: 's2', opencode_session_id: null, title: '', device_name: 'Laptop', busy: true },
       ] }) };
+      if (url === '/remote/sessions/s1/history') {
+        historyCalls++;
+        return { ok: true, json: async () => ({ session_id: 'oc1', messages: [
+          { role: 'user', text: 'hi there' },
+          { role: 'assistant', text: '› ran tests\nDone.' },
+        ] }) };
+      }
+      if (url === '/remote/sessions/s1/new') return { ok: true, json: async () => ({}) };
       if (url === '/remote/devices') return { ok: true, json: async () => ({ devices: [{ id: 'd1', device_name: 'Box', remember: true }] }) };
       return { ok: true, json: async () => ({}) };
     },
-    withCsrf: (h) => h,
+    withCsrf: (h) => Object.assign({ 'x-csrf': '1' }, h),
     isLoggedIn: () => true,
     appendMessage: (t, c) => { appended.push([t, c]); return fakeEl('m'); },
-    markRemoteLocalOnly: () => {},
+    markRemoteLocalOnly: (u, a) => { marked.push([!!u, !!a]); },
+    clearChatContent: () => { clears++; },
+    onEnterRemote: (id, session) => { entered.push([id, session && session.title]); },
+    onRemoteLeft: () => { left.push(true); },
+    onRemoteTitleChange: (session) => { titles.push(session.title); },
+    onRemoteClosed: (session) => { closedSeen.push(session.id); },
+    createEventSource: (url) => { lastES = new FakeEventSource(url); return lastES; },
     getOrigin: () => 'https://dev.chat.example.com',
     getBasePath: () => '',
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
@@ -95,36 +134,57 @@ async function pickerCases() {
   assert.equal(pairEl._text, text);
   assert.match(expiryEl._text, /Expires in 5:00/);
 
-  // Picker optgroup: remote:<id> options, busy label, title fallback.
+  // Sidebar optgroup at the top of #set-selector: title + device, busy
+  // marker, and the model picker is never touched.
   const sessions = await unit.refreshSessions();
   assert.equal(sessions.length, 2);
-  const values = group._children.map((c) => c._attrs.value);
+  const topGroup = setSelector._children[0];
+  assert.equal(topGroup._tag, 'optgroup', 'OpenCode group is first in the selector');
+  const values = topGroup._children.map((c) => c._attrs.value);
   assert.deepEqual(values, ['remote:s1', 'remote:s2']);
-  assert.match(group._children[1]._text, /\(busy\)/);
+  assert.match(topGroup._children[0]._text, /Proj A/);
+  assert.match(topGroup._children[0]._text, /Box/);
+  assert.match(topGroup._children[1]._text, /Laptop/);
+  assert.match(topGroup._children[1]._text, /busy/);
+  assert.equal(modelSelect._children.length, 0, 'model picker must not gain remote options');
+  assert.equal(modelSelect._val, 'model-a');
 
-  // Selected remote session going offline stays selected (disconnected),
-  // instead of silently switching models.
-  modelSelect._val = 'remote:s1';
+  // Empty list hides the group.
   unit.renderSessions([]);
-  assert.equal(modelSelect._val, 'remote:s1');
-  assert.ok(group._children.some((c) => c._attrs.value === 'remote:s1' && /disconnected/.test(c._text)),
-    'offline selected session renders as disconnected');
+  assert.equal(setSelector._children[0]._props.hidden, true, 'empty session list hides the OpenCode group');
+  await unit.refreshSessions();
 
-  // Privacy gate: remote is non_private — blocked under private/standard,
-  // accepted under non_private.
+  // Entering the remote view: callback, transcript as local-only turns,
+  // and an EventSource on the session's events URL.
+  setSelector._val = 'remote:s1';
+  await unit.onSetSelectorChange('remote:s1');
+  assert.equal(unit.isRemoteActive(), true);
+  assert.equal(unit.getActiveRemoteId(), 's1');
+  assert.deepEqual(entered, [['s1', 'Proj A']]);
+  assert.deepEqual(appended, [['hi there', 'user-message'], ['› ran tests\nDone.', 'ai-message']]);
+  assert.ok(marked.length >= 1, 'history turns marked local-only');
+  assert.ok(lastES, 'event source opened');
+  assert.equal(lastES.url, '/remote/sessions/s1/events');
+  const es1 = lastES;
+
+  // Privacy gate is decoupled: the loaded policy only gates saved-set
+  // models now; a normal private model passes at every level the harness
+  // loads, and nothing in the gate special-cases remote values.
   const P = units.P;
-  let selected = 'remote:s1';
-  let level = 'private';
   const gate = P.createChatPrivacy({
     $: (s) => {
       const el = fakeEl(s);
-      if (s === '#modelSelect') { el.length = 1; el.val = () => selected; }
+      if (s === '#modelSelect') { el.length = 1; el.val = () => 'model-a'; }
       if (s === '#modelSelect option') el.each = () => {};
+      if (s === '#web-search-toggle') el.hasClass = () => false;
       return el;
     },
-    getAppData: () => ({ loggedIn: true, userTier: 'free', availableModels: [] }),
+    getAppData: () => ({ loggedIn: true, userTier: 'free', availableModels: [
+      { provider_name: 'model-a', tier: 'free', privacy_level: 'private' },
+    ] }),
     currentSetId: () => 'set-A',
     isVoiceModeActive: () => false,
+    isRemoteActive: () => unit.isRemoteActive(),
     confirm: () => true,
     captureBinding: () => ({}), isLiveBinding: () => true,
     request: async () => ({ ok: true, json: async () => ({}) }),
@@ -132,29 +192,100 @@ async function pickerCases() {
     noteSetVersionFromResponse: () => {},
     stopVoiceAndTts: () => {},
   });
-  gate.setLoaded({ setId: 'set-A', level });
-  assert.match(gate.selectedModelProblem(), /unavailable for Private/, 'private chat blocks remote');
-  level = 'standard';
-  gate.setLoaded({ setId: 'set-A', level });
-  assert.match(gate.selectedModelProblem(), /unavailable for Standard/, 'standard chat blocks remote');
-  level = 'non_private';
-  gate.setLoaded({ setId: 'set-A', level });
-  assert.equal(gate.selectedModelProblem(), '', 'non_private chat accepts remote');
-  console.log('remote_sessions picker+privacy cases ran');
+  for (const level of ['private', 'standard', 'non_private']) {
+    gate.setLoaded({ setId: 'set-A', level });
+    assert.equal(gate.selectedModelProblem(), '', 'normal model unaffected at ' + level + ' while remote view active');
+  }
+  console.log('remote_sessions sidebar+privacy cases ran');
+
+  // session event, title only: header/sidebar update, no transcript reload.
+  const h0 = historyCalls;
+  es1.emit('session', { session_id: 'oc1', title: 'Proj A renamed', directory: '/work' });
+  await flush();
+  assert.equal(historyCalls, h0, 'title-only session event must not reload');
+  assert.ok(titles.includes('Proj A renamed'), 'title change reported');
+
+  // session event, new session_id: transcript reloads (cleared first).
+  const clears0 = clears;
+  es1.emit('session', { session_id: 'oc2', title: 'Fresh', directory: '/work' });
+  await flush();
+  assert.equal(historyCalls, h0 + 1, 'new session_id reloads transcript');
+  assert.ok(clears > clears0, 'reload clears the view first');
+
+  // changed while a prompt streams: deferred, then one reload on settle.
+  unit.notifyPromptStart('s1');
+  const defer = unit.handleRemoteEvent('changed', { session_id: 'oc2' });
+  assert.equal(defer.action, 'defer');
+  await flush();
+  assert.equal(historyCalls, h0 + 1, 'changed during streaming must not reload');
+  await unit.notifyPromptEnd('s1');
+  await flush();
+  assert.equal(historyCalls, h0 + 2, 'settled prompt reloads once after deferred change');
+
+  // changed while idle: immediate reload.
+  const idle = unit.handleRemoteEvent('changed', { session_id: 'oc2' });
+  assert.equal(idle.action, 'reload');
+  await flush();
+  assert.equal(historyCalls, h0 + 3);
+
+  // New Chat: POSTs /new (CSRF), and the session event does the reload.
+  const before = historyCalls;
+  await unit.requestNewSession();
+  const newCall = calls.find((c) => c.url === '/remote/sessions/s1/new');
+  assert.ok(newCall, 'new-session route called');
+  assert.equal(newCall.init.method, 'POST');
+  assert.equal(newCall.init.headers['x-csrf'], '1', 'new-session POST carries CSRF');
+  assert.equal(historyCalls, before, 'no direct reload on new; session event reloads');
+
+  // loadSets preservation: the saved-set list rebuild wipes the selector;
+  // restoreSelection re-creates the group at the top and re-selects remote.
+  setSelector.empty();
+  setSelector._val = 'set-B';
+  const wiped = setSelector._children;
+  setSelector.append(fakeEl('option'));
+  setSelector.find = (sel) => fakeEl(sel);
+  unit.restoreSelection();
+  assert.equal(setSelector._children[0]._tag, 'optgroup', 'OpenCode group restored at top');
+  assert.ok(setSelector._children[0]._children.length >= 1, 'restored group carries the sessions');
+  assert.equal(setSelector._val, 'remote:s1', 'remote selection restored across set reload');
+
+  // closed event: disconnected state, stream closed, input callback fired.
+  es1.emit('closed', {});
+  await flush();
+  assert.equal(unit.isRemoteClosed(), true);
+  assert.equal(es1.closed, true, 'event source closed on closed event');
+  assert.deepEqual(closedSeen, ['s1']);
+
+  // Leaving to a saved set closes the stream and reports the leave.
+  await unit.onSetSelectorChange('set-A');
+  assert.equal(unit.isRemoteActive(), false);
+  assert.equal(left.length, 1, 'leaving remote view reported once');
+
+  // Re-enter, then a no-op re-select of the same value does not re-enter.
+  setSelector._val = 'remote:s1';
+  await unit.onSetSelectorChange('remote:s1');
+  const enteredCount = entered.length;
+  await unit.onSetSelectorChange('remote:s1');
+  assert.equal(entered.length, enteredCount, 're-selecting the open session is a no-op');
+  await unit.leaveRemoteView();
+  console.log('remote_sessions events+view cases ran');
 }
 
 async function sendPathCases() {
   const world = harness.makeWorld(units, {});
-  const { env, gen, privacy, fetchCalls, makeStream, appended } = world;
-  // Select a remote session in the picker fake.
-  const select = world.$('#modelSelect');
-  select._val = 'remote:s1';
+  const { env, gen, fetchCalls, makeStream } = world;
+  // Remote view active (keyed off view state, not the picker). The privacy
+  // gate loaded for the retained saved set is private — remote sends must
+  // not be gated by it, and must not carry a set_id.
+  let promptStarted = null;
+  let promptEnded = null;
   const marked = [];
-  env.isRemoteSelected = () => select._val.indexOf('remote:') === 0;
+  env.getRemoteSessionId = () => 's1';
+  env.isRemoteSelected = () => true;
   env.remotePromptRequest = (url, init) => world.fetch(url, init);
   env.markRemoteLocalOnly = (u, a) => { marked.push([!!u, !!a]); };
-  // Keep the durable path out: any /chat fetch would be a bug here.
-  privacy.setLoaded({ setId: 'set-A', level: 'non_private' });
+  env.onRemotePromptStart = (id) => { promptStarted = id; };
+  env.onRemotePromptEnd = (id) => { promptEnded = id; };
   env.getAppData().loggedIn = true;
 
   world.userInput._val = 'hello remote';
@@ -163,8 +294,11 @@ async function sendPathCases() {
   const call = fetchCalls[fetchCalls.length - 1];
   assert.ok(call, 'a fetch must fire');
   assert.equal(call.url, '/remote/sessions/s1/prompt', 'remote send posts to the prompt route');
-  assert.match(call.init.body, /hello remote/);
+  const body = JSON.parse(call.init.body);
+  assert.equal(body.message, 'hello remote');
+  assert.equal(body.set_id, undefined, 'remote prompt must not include set_id');
   assert.ok(!fetchCalls.some((c) => c.url === '/chat'), 'durable /chat must not fire for remote');
+  assert.equal(promptStarted, 's1', 'prompt-start hook fired with the remote id');
 
   const stream = makeStream(call);
   call.resolve({ status: 200, ok: true, body: stream.body, headers: { get: () => null } });
@@ -180,11 +314,124 @@ async function sendPathCases() {
   assert.match(aiText, /Answer text/, 'remote reply renders as visible text');
   assert.ok(marked.length >= 1, 'turn must be marked local-only');
   assert.equal(world.loads.length, 0, 'remote turns must not reload durable sets');
-  console.log('remote_sessions send-path case ran');
+  assert.equal(promptEnded, 's1', 'prompt-end hook fires so the transcript can reload');
+
+  // Empty reply: stream ends with no visible text -> empty-reply notice,
+  // never a stuck "Thinking…".
+  world.userInput._val = 'again';
+  gen.sendMessage();
+  await flush();
+  const call2 = fetchCalls[fetchCalls.length - 1];
+  assert.equal(call2.url, '/remote/sessions/s1/prompt');
+  const stream2 = makeStream(call2);
+  call2.resolve({ status: 200, ok: true, body: stream2.body, headers: { get: () => null } });
+  await flush();
+  stream2.pending[0].resolve({ done: true, value: new TextEncoder().encode('') });
+  await flush(120);
+  assert.match(world.textFake._html || '', /empty reply/i, 'empty stream ends with an empty-reply notice');
+
+  // Abort: posts to the abort route with no set_id.
+  const stopping = gen.stopRemote();
+  await flush();
+  const abortCall = fetchCalls[fetchCalls.length - 1];
+  assert.equal(abortCall.url, '/remote/sessions/s1/abort', 'remote abort posts to the abort route');
+  const abortBody = JSON.parse(abortCall.init.body || '{}');
+  assert.equal(abortBody.set_id, undefined, 'remote abort must not include set_id');
+  abortCall.resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({}), text: async () => '' });
+  await stopping;
+  console.log('remote_sessions send-path cases ran');
+}
+
+// Transcript updates are in place, ordered and scoped to the open session:
+// overlapping reloads never duplicate or regress, a streamed reply that
+// matches OpenCode stays in the DOM (TTS keeps playing), and an answer that
+// lands after leaving the remote view is dropped.
+async function transcriptCases() {
+  const dom = [];
+  function wrap(b) {
+    return {
+      0: b, length: b ? 1 : 0,
+      remove() { b.removed = true; const i = dom.indexOf(b); if (i !== -1) dom.splice(i, 1); },
+      attr(k) { return k === 'data-original' ? b.original : undefined; },
+      text() { return b.text; },
+      hasClass(c) { return b.role === c; },
+    };
+  }
+  function $(s) {
+    if (s && typeof s === 'object') return wrap(s);
+    if (s === '.ai-message:last-child' || s === '.user-message:last-child') {
+      const last = dom[dom.length - 1];
+      return wrap(last && s.startsWith('.' + last.role) ? last : null);
+    }
+    if (s === '#chat-content') {
+      return { children() { return { each(fn) { dom.slice().forEach((b) => fn.call(b)); } }; }, empty() { dom.length = 0; } };
+    }
+    return fakeEl(s);
+  }
+  const pending = [];
+  const unit = Remote.createRemoteSessions({
+    $,
+    request: (url) => {
+      if (url === '/remote/sessions/s1/history') {
+        return new Promise((resolve) => pending.push((messages) => resolve({ ok: true, json: async () => ({ session_id: 'oc1', messages }) })));
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ sessions: [] }) });
+    },
+    withCsrf: (h) => h,
+    isLoggedIn: () => true,
+    appendMessage: (text, role) => { dom.push({ role, text, original: role === 'ai-message' ? text : undefined }); },
+    markRemoteLocalOnly: () => {},
+    clearChatContent: () => { dom.length = 0; },
+    createEventSource: (url) => new FakeEventSource(url),
+    getOrigin: () => '', getBasePath: () => '',
+    setTimeout: () => 0, clearTimeout: () => {}, isDocumentHidden: () => false,
+  });
+  const texts = () => dom.map((b) => b.role[0] + ':' + b.text);
+
+  unit.enterRemoteView('s1');
+  pending.shift()([{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'hello' }]);
+  await flush();
+  assert.deepEqual(texts(), ['u:hi', 'a:hello']);
+  const firstReply = dom[1];
+
+  // Two overlapping reloads answered out of order: the older answer is dropped.
+  unit.handleRemoteEvent('changed', { session_id: 'oc1' });
+  unit.handleRemoteEvent('changed', { session_id: 'oc1' });
+  const older = pending.shift();
+  const newer = pending.shift();
+  newer([{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'hello' }, { role: 'user', text: 'x' }, { role: 'assistant', text: 'y' }]);
+  await flush();
+  older([{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'hello' }]);
+  await flush();
+  assert.deepEqual(texts(), ['u:hi', 'a:hello', 'u:x', 'a:y'], 'no duplicate or regressed transcript');
+  assert.equal(dom[1], firstReply, 'unchanged bubbles stay in place');
+
+  // A chat prompt streams in; the post-prompt reload keeps the matching reply.
+  unit.notifyPromptStart('s1');
+  dom.push({ role: 'user-message', text: 'q' });
+  const streamed = { role: 'ai-message', text: 'answer\n text', original: 'answer\n text' };
+  dom.push(streamed);
+  unit.notifyPromptEnd('s1');
+  pending.shift()([{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'hello' }, { role: 'user', text: 'x' },
+    { role: 'assistant', text: 'y' }, { role: 'user', text: 'q' }, { role: 'assistant', text: 'answer text' }]);
+  await flush();
+  assert.equal(dom[5], streamed, 'streamed reply that matches OpenCode is kept');
+  assert.ok(!streamed.removed);
+  assert.equal(dom.length, 6);
+
+  // An answer that lands after leaving the remote view is not rendered.
+  unit.handleRemoteEvent('changed', { session_id: 'oc1' });
+  unit.leaveRemoteView();
+  dom.length = 0;
+  pending.shift()([{ role: 'user', text: 'late' }]);
+  await flush();
+  assert.deepEqual(texts(), [], 'stale transcript never lands in a saved chat');
+  console.log('remote_sessions transcript cases ran');
 }
 
 (async () => {
-  await pickerCases();
+  await sidebarCases();
+  await transcriptCases();
   await sendPathCases();
   console.log('remote_sessions: all cases ran');
   done();

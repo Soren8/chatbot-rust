@@ -1000,6 +1000,9 @@ const PRIVACY_LEVELS = ChatPrivacy.PRIVACY_LEVELS;
 var chatPrivacy = ChatPrivacy.createChatPrivacy({
   $: $,
   getAppData: function () { return window.APP_DATA; },
+  isRemoteActive: function () {
+    return !!(remoteSessions && remoteSessions.isRemoteActive());
+  },
   currentSetId: function () { return currentSetId(); },
   isVoiceModeActive: function () { return !!window.voiceModeActive; },
   confirm: function (message) { return confirm(message); },
@@ -1089,6 +1092,9 @@ function applyHistoryPage(data, mode) {
 }
 
 function loadOlderMessages() {
+  // Remote transcripts are already complete (last 50); never page the
+  // retained saved set's window from the remote view.
+  if (remoteSessions && remoteSessions.isRemoteActive()) return;
   historyView.loadOlderMessages();
 }
 
@@ -1267,11 +1273,20 @@ function captureVoiceBinding() {
 }
 
 function isLiveVoiceBinding(binding) {
+  // In the remote view the voice binding is the retained saved set purely
+  // for generation fencing (see the remote-view note above); the voice
+  // payload itself never carries a set_id while remote is active.
+  if (remoteSessions && remoteSessions.isRemoteActive()) {
+    return isLiveMemoryBinding(binding) && !!binding.setId;
+  }
   return isLiveMemoryBinding(binding)
     && (!(window.APP_DATA && window.APP_DATA.loggedIn) || !!binding.setId);
 }
 
 function appendVoiceSetId(form, binding) {
+  // Remote view: STT/TTS form posts carry no set_id (remote conversations
+  // are not saved sets and nothing may write to the retained set).
+  if (remoteSessions && remoteSessions.isRemoteActive()) return;
   if (window.APP_DATA && window.APP_DATA.loggedIn && binding.setId) form.append('set_id', binding.setId);
 }
 
@@ -1390,8 +1405,16 @@ var chatGeneration = ChatGeneration.createChatGeneration({
   finishMessagePlayback: function ($el) { finishMessagePlayback($el); },
   clearLocalOnlyTurn: function ($user, $ai) { clearLocalOnlyTurn($user, $ai); },
   isRemoteSelected: function () {
-    const v = $('#modelSelect').val();
-    return typeof v === 'string' && v.indexOf('remote:') === 0;
+    return !!(remoteSessions && remoteSessions.isRemoteActive());
+  },
+  getRemoteSessionId: function () {
+    return remoteSessions ? remoteSessions.getActiveRemoteId() : '';
+  },
+  onRemotePromptStart: function (id) {
+    if (remoteSessions) remoteSessions.notifyPromptStart(id);
+  },
+  onRemotePromptEnd: function (id) {
+    if (remoteSessions) remoteSessions.notifyPromptEnd(id);
   },
   remotePromptRequest: function (url, init) { return activitySync.request(url, init); },
   markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
@@ -1415,9 +1438,43 @@ var chatGeneration = ChatGeneration.createChatGeneration({
   console: console
 });
 
-// Remote OpenCode sessions (static/remote-sessions.js): picker optgroup,
-// pairing card and history-on-attach. Selecting a remote session loads its
-// history into a fresh unsaved view (the saved set is untouched).
+// Remote OpenCode sessions (static/remote-sessions.js): a sidebar
+// conversation in #set-selector, not a model. This block owns the remote
+// view lifecycle. The retained saved set is never mutated by a remote
+// view: currentSetId() keeps returning it (so in-flight liveness and
+// bindings stay stable), but nothing loads, versions, saves, or sends to
+// it while remote is active — the set-selector handler is gated below,
+// savePreferences keeps the retained set/name, and generation keys off
+// getRemoteSessionId() instead of any set.
+function remoteSessionTitle(session) {
+  if (!session) return 'OpenCode';
+  return session.title || session.device_name || 'OpenCode session';
+}
+function setChatTitle(title) {
+  var $title = $('#chat-title');
+  if ($title.length) $title.text(title);
+}
+function syncRemoteChrome(session) {
+  var active = !!(remoteSessions && remoteSessions.isRemoteActive());
+  var $saved = $('#saved-set-controls');
+  if ($saved.length) {
+    if (active) $saved.hide(); else $saved.show();
+  }
+  $('#user-system-prompt').prop('disabled', active);
+  $('#user-memory').prop('disabled', active);
+  $('#privacy-select').prop('disabled', active || !chatPolicyReady());
+  if (active) {
+    setChatTitle(remoteSessionTitle(session));
+    $('#chat-privacy-indicator').text('OpenCode session — replies come from your OpenCode TUI.');
+  } else {
+    setChatTitle(currentSetIdentity().setName || 'Chat');
+  }
+  $('#connect-opencode').prop('hidden', active);
+}
+function clearChatContentRemote() {
+  $('#chat-content').empty();
+  chatGeneration.finishLiveStreamSource();
+}
 var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.createRemoteSessions({
   $: $,
   request: function (url, init) { return activitySync.request(url, init); },
@@ -1425,6 +1482,27 @@ var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.crea
   isLoggedIn: function () { return !!(window.APP_DATA && window.APP_DATA.loggedIn); },
   appendMessage: function (text, cls) { return appendMessage(text, cls); },
   markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
+  clearChatContent: clearChatContentRemote,
+  createEventSource: function (url) { return new EventSource(url); },
+  onEnterRemote: function (id, session) {
+    // Settle any in-flight generation quietly (signal abort, no durable
+    // persist), then the unit clears the view and loads the transcript.
+    settleChatRequestForSetSwitch();
+    syncRemoteChrome(session);
+  },
+  onRemoteLeft: function () {
+    syncRemoteChrome(null);
+    refreshPrivacyControls();
+  },
+  onRemoteTitleChange: function (session) {
+    setChatTitle(remoteSessionTitle(session));
+  },
+  onRemoteClosed: function (session) {
+    setChatTitle(remoteSessionTitle(session) + ' (disconnected)');
+    appendMessage('Disconnected from OpenCode. Reconnect it in OpenCode, then pick it here again.', 'system-message');
+    $('#user-input').prop('disabled', true);
+    $('#send-button').prop('disabled', true);
+  },
   getOrigin: function () { return window.location.origin; },
   getBasePath: function () {
     var path = window.location.pathname || '';
@@ -1434,13 +1512,7 @@ var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.crea
   },
   setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
   clearTimeout: function (id) { clearTimeout(id); },
-  isDocumentHidden: function () { return document.hidden; },
-  onRemoteSelected: function (id) {
-    // Fresh unsaved view: clear rendered turns, then load remote history
-    // as local-only turns. The saved set is never mutated by this.
-    $('#chat-content').empty();
-    return remoteSessions.loadHistory(id).catch(function () {});
-  }
+  isDocumentHidden: function () { return document.hidden; }
 }) : null;
 
 if (remoteSessions) {
@@ -1450,10 +1522,8 @@ if (remoteSessions) {
     });
   });
   $('#remote-pair-copy').on('click', function () { remoteSessions.copyPairingString(); });
-  $('#modelSelect').on('change', function () {
-    remoteSessions.onPickerChange($(this).val());
-    refreshPrivacyControls();
-  }).on('focus', function () { remoteSessions.refreshSessions(); });
+  $('#modelSelect').on('focus', function () { remoteSessions.refreshSessions(); });
+  window.addEventListener('focus', function () { remoteSessions.onDocumentFocus(); });
   if (window.APP_DATA && window.APP_DATA.loggedIn) {
     remoteSessions.loadDevices();
     remoteSessions.refreshSessions();
@@ -1983,12 +2053,15 @@ $(document).ready(function() {
 
   function savePreferences() {
       if (!window.APP_DATA.loggedIn) return;
-      
+
       const rawModel = $('#modelSelect').val();
-      const currentModel = (typeof rawModel === 'string' && rawModel.indexOf('remote:') === 0)
-        ? (window.APP_DATA.lastModel || '')
-        : rawModel;
-      const currentSet = $('#set-selector').val();
+      const currentModel = rawModel;
+      // While the remote view is open the retained saved set stays the
+      // saved preference: never persist a remote:<id> as the last set.
+      const remoteActive = !!(remoteSessions && remoteSessions.isRemoteActive());
+      const currentSet = remoteActive
+        ? (window.APP_DATA.lastSetId || currentSetId())
+        : $('#set-selector').val();
       const renderMarkdown = $('#check-render-markdown').is(':checked');
       const autoplayTTS = $('#check-autoplay-tts').is(':checked');
 
@@ -2441,14 +2514,21 @@ $(document).ready(function() {
               console.debug('Last set not found, falling back to default');
           }
 
+          // Restore the OpenCode optgroup (wiped by empty() above) on top,
+          // and keep a selected remote session selected across the reload.
+          if (remoteSessions) remoteSessions.restoreSelection();
+
           // Sync setVersion from the selected option, but never rewind a version
           // we already observed (in-flight get_sets after delete/chat persist).
+          // Never sync a set version from a remote selection.
           const $selectedOpt = $selector.find('option:selected');
-          if ($selectedOpt.length) {
+          const selectedIsRemote = !!(remoteSessions && remoteSessions.isRemoteActive()
+            && typeof $selector.val() === 'string' && $selector.val().indexOf('remote:') === 0);
+          if ($selectedOpt.length && !selectedIsRemote) {
             applySetVersion($selectedOpt.attr('data-version'), $selectedOpt.val());
           }
 
-          if (shouldTriggerChange) {
+          if (shouldTriggerChange && !(remoteSessions && remoteSessions.isRemoteActive())) {
             $selector.trigger('change');
           }
         })
@@ -2467,6 +2547,21 @@ $(document).ready(function() {
     $('#set-selector').on('change', function() {
       const $opt = $(this).find('option:selected');
       const setId = $(this).val();
+      // A remote:<id> value is an OpenCode conversation, not a saved set:
+      // enter/leave the remote view only — no set load, version sync,
+      // history window advance, or lastSet mutation with it.
+      if (typeof setId === 'string' && setId.indexOf('remote:') === 0) {
+        if (remoteSessions) {
+          $('#user-input').prop('disabled', false);
+          remoteSessions.onSetSelectorChange(setId);
+        }
+        return;
+      }
+      if (remoteSessions && remoteSessions.isRemoteActive()) {
+        remoteSessions.onSetSelectorChange(setId);
+        $('#user-input').prop('disabled', false);
+        syncRemoteChrome(null);
+      }
       const setName = $opt.attr('data-name') || setId;
       // Rewind-safe sync: a genuine set switch adopts the new set's version;
       // same-set refreshes never rewind below a version we already observed.
@@ -2549,6 +2644,12 @@ $(document).ready(function() {
     });
 
     $('#new-set').on('click', function() {
+      // Inside a remote view "New" starts a new OpenCode session (the
+      // session event then reloads the empty transcript), not a saved set.
+      if (remoteSessions && remoteSessions.isRemoteActive()) {
+        remoteSessions.requestNewSession();
+        return;
+      }
       // One click: server assigns `New Chat` / `New Chat 2` and renames it
       // from the first message. Rename button still covers manual names.
       activitySync.request('/create_set', { method: 'POST', headers: withCsrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({}) })
@@ -2570,6 +2671,8 @@ $(document).ready(function() {
     });
 
     $('#rename-set').on('click', function() {
+      // Remote view: the selector value is a remote:<id>, not a set.
+      if (remoteSessions && remoteSessions.isRemoteActive()) return;
       const $opt = $('#set-selector option:selected');
       const setId = $('#set-selector').val();
       const oldName = $opt.attr('data-name') || setId;
@@ -2585,6 +2688,7 @@ $(document).ready(function() {
     });
 
     $('#delete-set').on('click', function() {
+      if (remoteSessions && remoteSessions.isRemoteActive()) return;
       const $opt = $('#set-selector option:selected');
       const setId = $('#set-selector').val();
       const setName = $opt.attr('data-name') || setId;
@@ -2625,6 +2729,9 @@ $(document).ready(function() {
   });
 
   $('#reset-chat').on('click', function() {
+    // Reset targets the retained set via currentSetId(); never fire it
+    // from the remote view.
+    if (remoteSessions && remoteSessions.isRemoteActive()) return;
     const setName = typeof activeSetName === 'function' ? activeSetName() : 'default';
     if (confirm(`Are you sure you want to reset the chat history for set: ${setName}?`)) {
       submitResetChat(false);
@@ -2895,8 +3002,7 @@ $(document).ready(function() {
     liveUserPairIndex: function ($user) { return liveUserPairIndex($user); },
     appendAiPlaceholder: function () { appendMessage(null, 'ai-message'); },
     performRegeneration: function (ai, text, pairIndex) {
-      const v = $('#modelSelect').val();
-      if (typeof v === 'string' && v.indexOf('remote:') === 0) {
+      if (remoteSessions && remoteSessions.isRemoteActive()) {
         // Amend-by-regenerate cannot rewrite an OpenCode turn: send the
         // amended text as a fresh prompt to the remote session.
         chatGeneration.sendMessage({ reuseLastUser: true, message: text });
