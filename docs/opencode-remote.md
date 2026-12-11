@@ -75,13 +75,13 @@ remote control is on.
 
 ## Chat side
 
-A connected OpenCode session is a conversation in the sidebar, not a model.
+A connected OpenCode session is a conversation, picked where saved chats are picked, not a model.
 
 - `GET /remote/sessions` lists the user's connected sessions:
   `{id, opencode_session_id, title, directory, host, device_name, busy}`.
   `id` is the server's id for the socket, not the OpenCode session id.
-- The sidebar shows them in an **OpenCode** section above the saved chats,
-  refreshed every 5 s and on focus. Each entry shows the OpenCode session
+- The set selector shows them in an **OpenCode** group above the saved
+  chats, refreshed every 5 s and on focus. Each entry shows the OpenCode session
   title (or the device name before one exists) and the device name.
 - Opening one switches the main view to that session: no saved set is
   selected, the header shows the OpenCode title, and the transcript comes from
@@ -91,11 +91,11 @@ A connected OpenCode session is a conversation in the sidebar, not a model.
   `GET /remote/sessions/{id}/events`, a server-sent event stream:
   - `session` `{session_id, title, directory}`: OpenCode switched session or
     renamed it. A changed `session_id` reloads the transcript; a new title
-    updates the header and sidebar.
+    updates the header and the selector entry.
   - `changed` `{session_id}`: reload the transcript, unless a chat prompt is
     streaming (then reload once it ends).
   - `closed`: the socket went away; the view shows the session as
-    disconnected and the entry leaves the sidebar on the next refresh.
+    disconnected and the entry leaves the selector on the next refresh.
 - Sending calls `POST /remote/sessions/{id}/prompt` (CSRF) with `{message}`.
   The response is a plain-text stream in the legacy chat format: thinking
   wrapped in `<think>…</think>`, tool lines as `\n› <title>\n`, a permission
@@ -104,7 +104,11 @@ A connected OpenCode session is a conversation in the sidebar, not a model.
   second gets 409. A reply that ends with no text shows as an empty-reply
   notice, never as a stuck "Thinking…". The transcript reloads after the
   stream ends so it matches OpenCode exactly.
-- **New Chat** inside a remote view calls `POST /remote/sessions/{id}/new`
+- Transcript reloads fetch first and replace only the bubbles from the first
+  difference onward; an answer older than a later fetch, or for a session no
+  longer open, is dropped. A streamed reply that matches OpenCode's text
+  stays in place, so speech in progress is not cut off.
+- **New** inside a remote view calls `POST /remote/sessions/{id}/new`
   (CSRF), which sends `new_session`; the `session` event then loads the empty
   transcript.
 - Stopping calls `POST /remote/sessions/{id}/abort` (CSRF).
