@@ -259,6 +259,12 @@
     function performRegeneration(aiMessageElement, userText, pairIndex, opts) {
       opts = opts || {};
       const privacy = deps.privacy;
+      // Regenerating a remote turn sends the text as a fresh remote prompt;
+      // it never calls /regenerate against the retained saved set.
+      if (isRemoteSelected()) {
+        sendMessage({ reuseLastUser: true, message: userText });
+        return;
+      }
       if (!privacy.canSubmitChat()) { appendMessage(privacy.selectedModelProblem() || privacy.searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
       const $target = $(aiMessageElement);
       $target.removeAttr('data-original');
@@ -455,11 +461,15 @@
       });
     }
 
-    // --- Remote OpenCode sessions (plain-text stream, local-only turns) ---
+    // --- Remote OpenCode sessions (sidebar conversations, plain-text
+    // stream, local-only turns). Keyed off the remote-view state injected
+    // by chat.js (getRemoteSessionId), never the model picker, and never a
+    // saved set: no set_id is sent and no set state is read or mutated. ---
     function remoteSessionId() {
-      var value = '';
-      try { value = $('#modelSelect').val() || ''; } catch (e) { value = ''; }
-      return (typeof value === 'string' && value.indexOf('remote:') === 0) ? value.slice(7) : '';
+      if (typeof deps.getRemoteSessionId === 'function') {
+        try { return deps.getRemoteSessionId() || ''; } catch (e) { return ''; }
+      }
+      return '';
     }
     function isRemoteSelected() {
       if (typeof deps.isRemoteSelected === 'function') return !!deps.isRemoteSelected();
@@ -488,7 +498,9 @@
     function sendMessage(opts) {
       opts = opts || {};
       const privacy = deps.privacy;
-      if (!privacy.canSubmitChat()) { appendMessage(privacy.selectedModelProblem() || privacy.searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
+      // A remote conversation is not a saved set and no set privacy level
+      // gates it, so the saved-set submit gate applies only otherwise.
+      if (!isRemoteSelected() && !privacy.canSubmitChat()) { appendMessage(privacy.selectedModelProblem() || privacy.searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
       const app = deps.getAppData();
       if (app && (app.autoplayTTS || deps.isVoiceModeActive())) {
         deps.primeDesktopTtsAudioFromGesture();
@@ -808,12 +820,14 @@
 
       function live() { return isLiveChatRequest(seq) && isLiveConversation(chatBinding); }
 
+      if (typeof deps.onRemotePromptStart === 'function') {
+        try { deps.onRemotePromptStart(remoteId); } catch (e) {}
+      }
       remoteFetch('/remote/sessions/' + encodeURIComponent(remoteId) + '/prompt', {
         method: 'POST',
         headers: deps.withCsrf({ 'Content-Type': 'application/json' }),
         signal: chatRequests.signal(),
-        body: JSON.stringify({ message: ctxRemote.message != null ? ctxRemote.message : fullMessage,
-          set_id: ctx.currentSetId ? ctx.currentSetId() : undefined })
+        body: JSON.stringify({ message: ctxRemote.message != null ? ctxRemote.message : fullMessage })
       }).then(function (response) {
         if (!live()) {
           try { if (response.body && typeof response.body.cancel === 'function') swallowCancel(response.body.cancel()); } catch (e) {}
@@ -879,12 +893,20 @@
         }
         function settleRemote() {
           frame.flush();
+          // An empty reply (stream ended with no visible text) must never
+          // leave a stuck "Thinking…": show a short empty-reply notice.
+          if (!fullVisibleText.trim()) {
+            appendVisible('(empty reply from OpenCode)');
+          }
           const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
           $targetElement.attr('data-original', finalAiOriginal);
           settleButtons($targetElement);
           markRemoteLocalOnly($pendingUserMessage, $targetElement);
           finishChatRequest(seq);
           deps.finishMessagePlayback($targetElement);
+          if (typeof deps.onRemotePromptEnd === 'function') {
+            try { deps.onRemotePromptEnd(remoteId); } catch (e) {}
+          }
         }
         function readStream() {
           return reader.read().then(function (result) {
@@ -950,7 +972,7 @@
         await requestPlain('/remote/sessions/' + encodeURIComponent(remoteId) + '/abort', {
           method: 'POST',
           headers: deps.withCsrf({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ set_id: ctx.currentSetId ? ctx.currentSetId() : undefined })
+          body: JSON.stringify({})
         });
       } catch (e) { /* abort is best-effort; the stream ends on done/error/close */ }
     }

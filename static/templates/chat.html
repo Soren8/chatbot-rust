@@ -106,6 +106,8 @@
                                 </select>
                             </div>
                         </div>
+                        <button id="connect-opencode" type="button" class="btn btn-outline-secondary btn-sm mb-2" data-bs-toggle="collapse" data-bs-target="#remote-card" aria-expanded="false" aria-controls="remote-card">Connect OpenCode</button>
+                        <div id="chat-title" class="small text-hint mb-2" role="status" aria-live="polite"></div>
                         <div class="mb-3">
                             <div class="row g-2 align-items-center mb-2">
                                 <label for="privacy-select" class="col-12 col-md-3 col-form-label">Chat privacy</label>
@@ -179,12 +181,12 @@
                     </div>
 
                     {% if logged_in %}
-                    <div id="remote-card" class="card mb-3">
+                    <div id="remote-card" class="card mb-3 collapse">
                         <div class="card-header">
                             <h6 class="mb-0">Connect OpenCode</h6>
                         </div>
                         <div class="card-body d-flex flex-column gap-2">
-                            <p class="small mb-0 text-hint">Attach a running OpenCode session: open it in OpenCode, run <code>/remote-control</code>, and enter the pairing string below. Choosing <em>Remote sessions</em> in the model picker then chats with it here.</p>
+                            <p class="small mb-0 text-hint">Attach a running OpenCode session: open it in OpenCode, run <code>/remote-control</code>, and enter the pairing string below. Connected sessions appear under <em>OpenCode</em> at the top of the Set list above; picking one chats with it here.</p>
                             <button id="remote-pair-btn" type="button" class="btn btn-outline-primary btn-sm">Pair with a code</button>
                             <div id="remote-pair" style="display: none;">
                                 <div class="d-flex align-items-center gap-2">
