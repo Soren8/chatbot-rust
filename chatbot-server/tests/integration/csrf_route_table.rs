@@ -133,6 +133,7 @@ fn routes() -> Vec<Route> {
         Route { method: "POST", path: "/remote/sessions/csrf-table-session/prompt", transport: Transport::Json,
             body: |_| json!({"message": "planted remote prompt"}).to_string(), rejection: CSRF_401 },
         Route { method: "POST", path: "/remote/sessions/csrf-table-session/abort", transport: Transport::Json, body: empty, rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/sessions/csrf-table-session/new", transport: Transport::Json, body: empty, rejection: CSRF_401 },
     ]
 }
 

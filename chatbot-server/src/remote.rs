@@ -37,7 +37,10 @@ use axum::{
     body::Body,
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Path},
     http::{header, Request, StatusCode},
-    response::Response,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
 use bytes::Bytes;
@@ -50,7 +53,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use crate::{
@@ -65,8 +68,10 @@ const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const SOCKET_QUEUE: usize = 64;
 const PROMPT_QUEUE: usize = 256;
 const MAX_PROMPT_TEXT: usize = 64 * 1024;
-const HISTORY_LIMIT: u32 = 20;
+const HISTORY_LIMIT: u32 = 50;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(10);
+const EVENTS_QUEUE: usize = 64;
+const EVENTS_KEEPALIVE: Duration = Duration::from_secs(20);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 const CLAIM_PER_IP_LIMIT: u32 = 10;
@@ -142,8 +147,24 @@ struct LiveSession {
     busy_prompt: Option<String>,
     /// Socket writer: frames from HTTP handlers to the socket task.
     out: mpsc::Sender<String>,
+    /// Fan-out for this session's SSE stream (`session`/`changed` events);
+    /// dropping the sender when the socket ends ends every stream.
+    events: broadcast::Sender<SseMsg>,
     /// Closes the socket task (revoke / replacement).
     closer: oneshot::Sender<CloseRequest>,
+}
+
+/// One fan-out message for `GET /remote/sessions/{id}/events`.
+#[derive(Debug, Clone)]
+enum SseMsg {
+    Session {
+        session_id: Option<String>,
+        title: String,
+        directory: String,
+    },
+    Changed {
+        session_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,7 +183,7 @@ struct State {
     /// server prompt id -> reply channel (owned by the prompt HTTP stream)
     prompts: HashMap<String, PromptSlot>,
     /// history request id -> reply channel
-    histories: HashMap<String, oneshot::Sender<Vec<Value>>>,
+    histories: HashMap<String, oneshot::Sender<(Option<String>, Vec<Value>)>>,
     /// device id -> server session id (one live socket per device)
     by_device: HashMap<String, String>,
 }
@@ -390,6 +411,7 @@ impl RemoteRegistry {
 #[derive(Serialize)]
 struct SessionSummary {
     id: String,
+    opencode_session_id: Option<String>,
     title: String,
     directory: String,
     host: String,
@@ -611,6 +633,7 @@ pub async fn handle_delete_device(
 fn session_summary(session: &LiveSession) -> Value {
     json!({
         "id": session.id,
+        "opencode_session_id": session.opencode_session_id,
         "title": session.title,
         "directory": session.directory,
         "host": session.host,
@@ -799,6 +822,101 @@ pub async fn handle_abort(
         .map_err(|e| map_response_build_err(e, "remote::abort"))?)
 }
 
+pub async fn handle_new(
+    Path(session_id): Path<String>,
+    request: Request<Body>,
+) -> Result<Response<Body>, HttpError> {
+    let (parts, _body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let identity = services.identity().clone();
+    let user = browser_user(&parts.headers, &identity, services.chat(), "remote::new")?;
+    let registry = services.remote();
+    let out = {
+        let st = registry.lock();
+        let session = st.sessions.get(&session_id).ok_or_else(not_found)?;
+        if session.owner != user.username {
+            return Err(not_found());
+        }
+        session.out.clone()
+    };
+    if out.try_send(json!({"type":"new_session"}).to_string()).is_err() {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "remote session unavailable"));
+    }
+    Ok(Response::builder()
+        .status(StatusCode::ACCEPTED)
+        .body(Body::empty())
+        .map_err(|e| map_response_build_err(e, "remote::new"))?)
+}
+
+pub async fn handle_events(
+    Path(session_id): Path<String>,
+    request: Request<Body>,
+) -> Result<Response<Body>, HttpError> {
+    let (parts, _body) = request.into_parts();
+    let services = AppServices::from_extensions(&parts.extensions);
+    let identity = services.identity().clone();
+    let user = browser_user_readonly(&parts.headers, &identity, services.chat(), "remote::events")?;
+    let registry = services.remote();
+    let (mut rx, initial) = {
+        let st = registry.lock();
+        let session = st.sessions.get(&session_id).ok_or_else(not_found)?;
+        if session.owner != user.username {
+            return Err(not_found());
+        }
+        (
+            session.events.subscribe(),
+            SseMsg::Session {
+                session_id: session.opencode_session_id.clone(),
+                title: session.title.clone(),
+                directory: session.directory.clone(),
+            },
+        )
+    };
+    let stream = async_stream::stream! {
+        yield Ok::<Event, std::convert::Infallible>(sse_event(&initial));
+        loop {
+            match rx.recv().await {
+                Ok(msg) => yield Ok(sse_event(&msg)),
+                // A lagged receiver just needs a reload signal.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    yield Ok(sse_event(&SseMsg::Changed { session_id: None }));
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    yield Ok(sse_event_closed());
+                    break;
+                }
+            }
+        }
+    };
+    let mut response = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE).text("keep-alive"))
+        .into_response();
+    response.headers_mut().insert("X-Accel-Buffering", header::HeaderValue::from_static("no"));
+    response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+    Ok(response.map(Body::new))
+}
+
+fn sse_event(msg: &SseMsg) -> Event {
+    match msg {
+        SseMsg::Session { session_id, title, directory } => Event::default()
+            .event("session")
+            .json_data(json!({
+                "session_id": session_id,
+                "title": title,
+                "directory": directory,
+            }))
+            .unwrap_or_else(|_| Event::default().event("session").data("{}")),
+        SseMsg::Changed { session_id } => Event::default()
+            .event("changed")
+            .json_data(json!({"session_id": session_id}))
+            .unwrap_or_else(|_| Event::default().event("changed").data("{}")),
+    }
+}
+
+fn sse_event_closed() -> Event {
+    Event::default().event("closed").data("{}")
+}
+
 pub async fn handle_history(
     Path(session_id): Path<String>,
     request: Request<Body>,
@@ -809,7 +927,7 @@ pub async fn handle_history(
     let user = browser_user_readonly(&parts.headers, &identity, services.chat(), "remote::history")?;
     let registry = services.remote();
     let query_id = gen_id(16);
-    let (tx, rx) = oneshot::channel::<Vec<Value>>();
+    let (tx, rx) = oneshot::channel::<(Option<String>, Vec<Value>)>();
     let out = {
         let mut st = registry.lock();
         let out = {
@@ -828,8 +946,8 @@ pub async fn handle_history(
         return Err(err(StatusCode::SERVICE_UNAVAILABLE, "remote session unavailable"));
     }
     match tokio::time::timeout(HISTORY_TIMEOUT, rx).await {
-        Ok(Ok(messages)) => {
-            let body = serde_json::to_vec(&json!({"messages": messages}))
+        Ok(Ok((history_session_id, messages))) => {
+            let body = serde_json::to_vec(&json!({"session_id": history_session_id, "messages": messages}))
                 .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
             Response::builder()
                 .status(StatusCode::OK)
@@ -868,6 +986,7 @@ pub async fn handle_ws(
 async fn handle_socket(socket: WebSocket, registry: RemoteRegistry, record: DeviceRecord) {
     let (mut sender, mut receiver) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(SOCKET_QUEUE);
+    let (events_tx, _events_rx) = broadcast::channel::<SseMsg>(EVENTS_QUEUE);
     let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
     let session_id = gen_id(16);
 
@@ -896,6 +1015,7 @@ async fn handle_socket(socket: WebSocket, registry: RemoteRegistry, record: Devi
                 version: String::new(),
                 busy_prompt: None,
                 out: out_tx.clone(),
+                events: events_tx.clone(),
                 closer: close_tx,
             },
         );
@@ -976,6 +1096,8 @@ async fn handle_socket(socket: WebSocket, registry: RemoteRegistry, record: Devi
             let _ = tx.try_send(String::new());
         }
     }
+    // No senders left: every events stream sees Closed, emits `closed`, ends.
+    drop(events_tx);
 }
 
 fn cap_text(s: &str, max: usize) -> String {
@@ -994,6 +1116,7 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
     let mut st = registry.lock();
     match kind {
         "hello" | "session" => {
+            let mut fanout = None;
             if let Some(session) = st.sessions.get_mut(session_id) {
                 if kind == "hello" {
                     session.opencode_session_id = value
@@ -1010,6 +1133,34 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
                 if let Some(d) = value.get("directory").and_then(|v| v.as_str()) {
                     session.directory = cap_text(d, 1000);
                 }
+                fanout = Some((
+                    session.events.clone(),
+                    SseMsg::Session {
+                        session_id: session.opencode_session_id.clone(),
+                        title: session.title.clone(),
+                        directory: session.directory.clone(),
+                    },
+                ));
+            }
+            drop(st);
+            if let Some((tx, msg)) = fanout {
+                let _ = tx.send(msg);
+            }
+        }
+        "changed" => {
+            let fanout = st.sessions.get(session_id).map(|s| {
+                (
+                    s.events.clone(),
+                    SseMsg::Changed {
+                        session_id: value
+                            .get("session_id")
+                            .and_then(|v| v.as_str().map(str::to_string)),
+                    },
+                )
+            });
+            drop(st);
+            if let Some((tx, msg)) = fanout {
+                let _ = tx.send(msg);
             }
         }
         "delta" | "tool" | "permission" | "done" | "error" => {
@@ -1054,8 +1205,11 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            let history_session_id = value
+                .get("session_id")
+                .and_then(|v| v.as_str().map(str::to_string));
             drop(st);
-            let _ = tx.send(messages);
+            let _ = tx.send((history_session_id, messages));
         }
         _ => {}
     }

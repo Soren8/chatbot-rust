@@ -400,6 +400,8 @@ pub fn build_router_with_services(
         .route("/remote/sessions", get(remote::handle_list_sessions))
         .route("/remote/sessions/{id}/prompt", post(remote::handle_prompt))
         .route("/remote/sessions/{id}/abort", post(remote::handle_abort))
+        .route("/remote/sessions/{id}/new", post(remote::handle_new))
+        .route("/remote/sessions/{id}/events", get(remote::handle_events))
         .route("/remote/sessions/{id}/history", get(remote::handle_history))
         .route("/", get(home::handle_home))
         .route("/logout", get(logout::handle_logout))

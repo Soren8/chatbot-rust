@@ -399,11 +399,13 @@ async fn prompt_round_trip_and_history_and_abort_and_409() {
     };
     let hframe = recv_json(&mut ws).await;
     assert_eq!(hframe["type"], "history");
-    ws.send(Message::Text(json!({"type":"history","id":hframe["id"],"messages":[{"role":"user","text":"q"},{"role":"assistant","text":"a"}]}).to_string().into())).await.unwrap();
+    assert_eq!(hframe["limit"], 50, "history requests the last 50 messages");
+    ws.send(Message::Text(json!({"type":"history","id":hframe["id"],"session_id":"oc-1","messages":[{"role":"user","text":"q"},{"role":"assistant","text":"a"}]}).to_string().into())).await.unwrap();
     let hresp = tokio::time::timeout(std::time::Duration::from_secs(5), hist_task).await.unwrap().unwrap();
     assert_eq!(hresp.status(), StatusCode::OK);
     let hbytes = to_bytes(hresp.into_body(), 1024 * 1024).await.unwrap();
     let hval: Value = serde_json::from_slice(&hbytes).unwrap();
+    assert_eq!(hval["session_id"], "oc-1", "history passes OpenCode's session_id through");
     assert_eq!(hval["messages"].as_array().unwrap().len(), 2);
 
     // Abort forwarded.
@@ -433,6 +435,9 @@ async fn hello_home_screen_null_session_and_empty_title_lists() {
     ws.send(Message::Text(json!({"type":"hello","session_id":null,"title":"","directory":"/home/u/proj","host":"myhost","version":"2.0"}).to_string().into())).await.unwrap();
     let sid = listed_session_id(&router, &alice).await;
     assert!(!sid.is_empty());
+    // `opencode_session_id` is null while on the home screen.
+    let (_, value) = get_json(&router, "GET", "/remote/sessions", &alice).await;
+    assert!(value["sessions"][0]["opencode_session_id"].is_null(), "home screen has no OpenCode session: {value}");
     // Hello may land after the first listing poll; wait for host metadata.
     let mut host = String::new();
     for _ in 0..50 {
@@ -538,4 +543,136 @@ fn control_markers_neutralised() {
     assert_eq!(neutralise("<think>x</think>"), "<\u{200b}think>x</\u{200b}think>");
     assert_eq!(neutralise("[Error] boom"), "[ Error] boom");
     assert_eq!(neutralise("plain text"), "plain text");
+}
+
+async fn wait_opencode_session_id(router: &OwnedRouter, sess: &Sess, expected: &str) -> Value {
+    for _ in 0..50 {
+        let (status, value) = get_json(router, "GET", "/remote/sessions", sess).await;
+        assert_eq!(status, StatusCode::OK);
+        if value["sessions"][0]["opencode_session_id"] == expected {
+            return value;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("opencode_session_id never became {expected}");
+}
+
+fn sse_request(addr: std::net::SocketAddr, uri: &str, sess: &Sess) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .get(format!("http://{addr}{uri}"))
+        .header(header::COOKIE, &sess.cookie)
+        .header("X-Enc-Key", KEY)
+}
+
+async fn read_sse_until<S>(stream: &mut S, needle: &str) -> String
+where
+    S: StreamExt<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+{
+    let mut acc = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !acc.contains(needle) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, stream.next()).await {
+            Ok(Some(Ok(chunk))) => acc.push_str(&String::from_utf8_lossy(&chunk)),
+            other => panic!("SSE stream ended before {needle:?}; got {acc:?}: {other:?}"),
+        }
+    }
+    acc
+}
+
+#[tokio::test]
+async fn events_stream_session_changed_closed_and_owner_gate() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let bob = make_user(&router, "bob");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, _device) = claim(&router, &code, true).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "My Project").await;
+    let _ = wait_opencode_session_id(&router, &alice, "oc-1").await;
+    let session_id = listed_session_id(&router, &alice).await;
+
+    // Foreign user: 404, never a stream.
+    let foreign = sse_request(addr, &format!("/remote/sessions/{session_id}/events"), &bob).send().await.unwrap();
+    assert_eq!(foreign.status(), 404, "foreign events access must be 404");
+
+    let resp = sse_request(addr, &format!("/remote/sessions/{session_id}/events"), &alice)
+        .send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "events status");
+    let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(ct.contains("text/event-stream"), "content-type: {ct}");
+    let accel = resp.headers().get("x-accel-buffering").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert_eq!(accel, "no", "proxies must not buffer the events stream");
+    let mut stream = resp.bytes_stream();
+
+    // Current session is sent immediately on connect.
+    let first = read_sse_until(&mut stream, "event: session").await;
+    assert!(first.contains("\"session_id\":\"oc-1\""), "initial session event: {first}");
+    assert!(first.contains("\"title\":\"My Project\""), "initial session event: {first}");
+    assert!(first.contains("/tmp/proj"), "initial session event: {first}");
+
+    // A `session` frame is fanned out.
+    ws.send(Message::Text(json!({"type":"session","session_id":"oc-2","title":"Renamed","directory":"/tmp/other"}).to_string().into())).await.unwrap();
+    let second = read_sse_until(&mut stream, "\"session_id\":\"oc-2\"").await;
+    assert!(second.contains("Renamed"), "session switch event: {second}");
+
+    // A `changed` frame is fanned out as a reload signal.
+    ws.send(Message::Text(json!({"type":"changed","session_id":"oc-2"}).to_string().into())).await.unwrap();
+    let changed = read_sse_until(&mut stream, "event: changed").await;
+    assert!(changed.contains("\"session_id\":\"oc-2\""), "changed event: {changed}");
+
+    // Unknown frames are still ignored (no crash, no bogus fan-out).
+    ws.send(Message::Text(json!({"type":"bogus","session_id":"oc-2"}).to_string().into())).await.unwrap();
+
+    // Socket going away emits `closed` and then ends the stream.
+    let _ = ws.close(None).await;
+    drop(ws);
+    let closed = read_sse_until(&mut stream, "event: closed").await;
+    assert!(closed.contains("{}") || closed.contains("data:"), "closed event: {closed}");
+    let tail = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await;
+    match tail {
+        Ok(None) => {}
+        Ok(Some(Ok(chunk))) => panic!("events stream must end after closed, extra: {:?}", String::from_utf8_lossy(&chunk)),
+        other => panic!("events stream must end after closed: {other:?}"),
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn new_session_route_sends_frame_and_enforces_owner_and_csrf() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let bob = make_user(&router, "bob");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, _device) = claim(&router, &code, true).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "Newable").await;
+    let _ = wait_opencode_session_id(&router, &alice, "oc-1").await;
+    let session_id = listed_session_id(&router, &alice).await;
+    let uri = format!("/remote/sessions/{session_id}/new");
+
+    // Missing CSRF token -> 401 (same shape as abort).
+    let no_csrf = router.app.clone().oneshot(
+        Request::builder().method("POST").uri(&uri)
+            .header(header::COOKIE, &alice.cookie).header("X-Enc-Key", KEY)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}")).unwrap()).await.unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::UNAUTHORIZED, "missing CSRF must be rejected");
+
+    // Foreign user -> 404.
+    let (status, _, _) = req(&router, "POST", &uri, Some(&bob), None, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "foreign new must be 404");
+
+    // Unknown session -> 404.
+    let (status, _, _) = req(&router, "POST", "/remote/sessions/nope/new", Some(&alice), None, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unknown new must be 404");
+
+    // Owner with CSRF -> 202 and the exact frame reaches OpenCode.
+    let (status, _, _) = req(&router, "POST", &uri, Some(&alice), None, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "new session must be 202");
+    let frame = recv_json(&mut ws).await;
+    assert_eq!(frame, json!({"type":"new_session"}));
+
+    let _ = ws.close(None).await;
+    handle.abort();
 }
