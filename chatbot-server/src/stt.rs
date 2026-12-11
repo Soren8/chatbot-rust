@@ -62,6 +62,7 @@ pub async fn handle_stt(request: Request<Body>) -> Result<Response<Body>, HttpEr
     let mut audio_content_type = String::from("audio/webm");
     let mut audio_file_name = String::from("audio.webm");
     let mut set_id_raw: Option<String> = None;
+    let mut remote_session_raw: Option<String> = None;
 
     while let Some(field) = multipart.next_field().await.map_err(|err| {
         log_and_api_error(
@@ -93,6 +94,20 @@ pub async fn handle_stt(request: Request<Body>) -> Result<Response<Body>, HttpEr
             }
             audio_data = Some(data);
             // Do not break: a set_id metadata field may follow the audio.
+        } else if name.as_deref() == Some("remote_session_id") {
+            if remote_session_raw.is_none() {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|err| map_body_read_err(err, "stt::post::remote_session_id"))?;
+                if text.len() > 512 {
+                    return Err(api_error(StatusCode::BAD_REQUEST, "remote_session_id too large"));
+                }
+                let trimmed = text.trim().to_owned();
+                if !trimmed.is_empty() {
+                    remote_session_raw = Some(trimmed);
+                }
+            }
         } else if name.as_deref() == Some("set_id") {
             if set_id_raw.is_none() {
                 let text = field
@@ -146,9 +161,31 @@ pub async fn handle_stt(request: Request<Body>) -> Result<Response<Body>, HttpEr
         .unwrap_or(chatbot_core::config::PrivacyLevel::NonPrivate);
     // Shared set permits are held across the single outbound voice-service
     // call so a mode change cannot slip between authorization and dispatch.
+    if set_id_raw.is_some() && remote_session_raw.is_some() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "set_id and remote_session_id are exclusive"));
+    }
     let _stt_permit = match session_context.username.as_deref() {
         Some(user) => {
-            if let Some(raw) = set_id_raw.as_deref() {
+            if let Some(remote_session) = remote_session_raw.as_deref() {
+                // The remote view's audio feeds an owned live OpenCode
+                // session, a `non_private` destination
+                // (docs/opencode-remote.md); ownership is checked here.
+                chat.validate_encryption_key_for_user(user, encryption_key.as_ref())
+                    .map_err(map_encryption_key_validation_err)?;
+                if !services.remote().owns_session(user, remote_session) {
+                    return Err(api_error(StatusCode::NOT_FOUND, "not found"));
+                }
+                if !chatbot_core::config::destination_is_eligible(
+                    chatbot_core::config::PrivacyLevel::NonPrivate,
+                    stt_level,
+                ) {
+                    return Err(api_error_json(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({"error":"privacy_restricted","destination":"stt"}),
+                    ));
+                }
+                None
+            } else if let Some(raw) = set_id_raw.as_deref() {
                 // Bound requests read the authoritative stored mode, which
                 // requires the valid per-request user key.
                 let key = encryption_key.as_ref().ok_or_else(|| {
@@ -192,6 +229,9 @@ pub async fn handle_stt(request: Request<Body>) -> Result<Response<Body>, HttpEr
             if set_id_raw.is_some() {
                 return Err(api_error(StatusCode::BAD_REQUEST, "set_id requires login"));
             }
+            if remote_session_raw.is_some() {
+                return Err(api_error(StatusCode::BAD_REQUEST, "remote_session_id requires login"));
+            }
             None
         }
     };
@@ -206,7 +246,7 @@ pub async fn handle_stt(request: Request<Body>) -> Result<Response<Body>, HttpEr
         crate::idempotency::operation_request(
             &headers,
             "/stt",
-            &serde_json::json!({"audio_hash": audio_hash, "content_type": audio_content_type, "set_id": set_id_raw}),
+            &serde_json::json!({"audio_hash": audio_hash, "content_type": audio_content_type, "set_id": set_id_raw, "remote_session_id": remote_session_raw}),
         )?
     } else {
         None

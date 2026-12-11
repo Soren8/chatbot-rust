@@ -235,6 +235,13 @@ impl RemoteRegistry {
         Self::new(Some(root))
     }
 
+    /// True when `owner` holds the live remote session `session_id`. Voice
+    /// requests from the remote view bind it to authorize at its
+    /// `non_private` destination level.
+    pub fn owns_session(&self, owner: &str, session_id: &str) -> bool {
+        self.lock().sessions.get(session_id).is_some_and(|session| session.owner == owner)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
     }

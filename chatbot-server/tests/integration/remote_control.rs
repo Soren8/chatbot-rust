@@ -676,3 +676,101 @@ async fn new_session_route_sends_frame_and_enforces_owner_and_csrf() {
     let _ = ws.close(None).await;
     handle.abort();
 }
+
+/// STT stub (OpenAI shape under `/v1`) counting transcription requests.
+async fn stt_stub() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().route("/v1/audio/transcriptions", axum::routing::post(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            axum::Json(json!({"text":"stub transcript"}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, hits, handle)
+}
+
+/// Remote router whose STT goes to `stt` and is a `non_private` destination.
+fn owned_with_remote_and_stt(stt: std::net::SocketAddr) -> OwnedRouter {
+    use chatbot_core::config::{PrivacyLevel, SearchProvidersConfig, SttConfig};
+    use chatbot_core::config_source::DestinationPolicy;
+    common::owned_router_with(
+        resolve_static_root(),
+        |g| g,
+        |services: AppServices| {
+            let root = std::env::temp_dir().join(format!("remote-it-{}", remote_devices::generate_device_id()));
+            let config = services
+                .config_source()
+                .with_stt(SttConfig { base_url: format!("http://{stt}/v1"), ..SttConfig::default() })
+                .with_destination_policy(DestinationPolicy::from_providers(
+                    &[],
+                    &SearchProvidersConfig::default(),
+                    PrivacyLevel::NonPrivate,
+                    PrivacyLevel::Private,
+                ));
+            services
+                .with_config_source(config)
+                .with_remote_registry(RemoteRegistry::with_root(root))
+        },
+    )
+}
+
+async fn post_stt(router: &OwnedRouter, sess: &Sess, fields: &[(&str, &str)]) -> (StatusCode, Value) {
+    let mut body = String::from("--rs\r\ncontent-disposition: form-data; name=\"audio\"; filename=\"a.webm\"\r\ncontent-type: audio/webm\r\n\r\nfakeaudio\r\n");
+    for (name, value) in fields {
+        body.push_str(&format!("--rs\r\ncontent-disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"));
+    }
+    body.push_str("--rs--\r\n");
+    let resp = router.app.clone().oneshot(Request::builder().method("POST").uri("/stt")
+        .header(header::COOKIE, &sess.cookie).header("X-CSRF-Token", &sess.csrf).header("X-Enc-Key", KEY)
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=rs")
+        .body(Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn remote_view_stt_is_authorized_by_an_owned_live_session() {
+    use std::sync::atomic::Ordering;
+    let (stt_addr, hits, stt_handle) = stt_stub().await;
+    let router = owned_with_remote_and_stt(stt_addr);
+    let alice = make_user(&router, "alice");
+    let bob = make_user(&router, "bob");
+    let (token, _) = claim(&router, &pair(&router, &alice).await, false).await;
+    let (addr, handle) = serve(&router).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "Remote").await;
+    let session_id = listed_session_id(&router, &alice).await;
+
+    // Unbound voice stays an immutable Private context.
+    let (status, denied) = post_stt(&router, &alice, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["hint"], "bind_set_id");
+
+    // The remote view binds its live session: a non_private destination.
+    let (status, body) = post_stt(&router, &alice, &[("remote_session_id", &session_id)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["text"], "stub transcript");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Another user's or an unknown session authorizes nothing.
+    let (status, body) = post_stt(&router, &bob, &[("remote_session_id", &session_id)]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = post_stt(&router, &alice, &[("remote_session_id", "nope")]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // A set binding and a remote binding are exclusive.
+    let (status, body) = post_stt(&router, &alice, &[("remote_session_id", &session_id), ("set_id", "1")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let _ = ws.close(None).await;
+    handle.abort();
+    stt_handle.abort();
+}

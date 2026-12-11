@@ -1285,9 +1285,13 @@ function isLiveVoiceBinding(binding) {
 }
 
 function appendVoiceSetId(form, binding) {
-  // Remote view: STT/TTS form posts carry no set_id (remote conversations
-  // are not saved sets and nothing may write to the retained set).
-  if (remoteSessions && remoteSessions.isRemoteActive()) return;
+  // Remote view: STT form posts carry no set_id (remote conversations are
+  // not saved sets and nothing may write to the retained set); they bind the
+  // live remote session instead, which the server checks for ownership.
+  if (remoteSessions && remoteSessions.isRemoteActive()) {
+    form.append('remote_session_id', remoteSessions.getActiveRemoteId());
+    return;
+  }
   if (window.APP_DATA && window.APP_DATA.loggedIn && binding.setId) form.append('set_id', binding.setId);
 }
 
