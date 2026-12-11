@@ -1006,9 +1006,3 @@ body.remote-view #chat-content .user-message .regenerate-container,
 body.remote-view #chat-content .ai-message .regenerate-button {
     display: none;
 }
-body.remote-view #rename-set,
-body.remote-view #delete-set,
-body.remote-view #reset-chat,
-body.remote-view #privacy-row {
-    display: none;
-}

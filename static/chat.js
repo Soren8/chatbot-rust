@@ -1469,16 +1469,12 @@ function syncRemoteChrome(session) {
   if ($saved.length) {
     if (active) $saved.hide(); else $saved.show();
   }
-  $('#user-system-prompt').prop('disabled', active);
-  $('#user-memory').prop('disabled', active);
-  $('#privacy-select').prop('disabled', active || !chatPolicyReady());
   if (active) {
     setChatTitle(remoteSessionTitle(session));
     $('#chat-privacy-indicator').text(remoteIndicatorText());
   } else {
     setChatTitle(currentSetIdentity().setName || 'Chat');
   }
-  $('#connect-opencode').prop('hidden', active);
 }
 function clearChatContentRemote() {
   $('#chat-content').empty();
@@ -2481,6 +2477,8 @@ $(document).ready(function() {
   if (window.APP_DATA.loggedIn) {
     // A mode write is never replayed after a switch, including across 401s.
     $('#privacy-select').on('change', function() {
+      // A remote session is not a saved set: put the shown level back.
+      if (remoteSessions && remoteSessions.isRemoteActive()) { refreshPrivacyControls(); return; }
       return chatPrivacy.changePrivacy(this);
     });
     function loadSets(shouldTriggerChange = true) {
@@ -2728,10 +2726,12 @@ $(document).ready(function() {
   }
 
   $('#save-system-prompt').on('click', function() {
+    if (remoteSessions && remoteSessions.isRemoteActive()) return;
     conversationMutations.saveSystemPromptNow($('#user-system-prompt').val(), false);
   });
 
   $('#save-memory').on('click', function() {
+    if (remoteSessions && remoteSessions.isRemoteActive()) return;
     conversationMutations.saveMemoryNow($('#user-memory').val(), false);
   });
 

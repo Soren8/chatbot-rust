@@ -90,7 +90,7 @@
         : saved
           ? (currentPolicy ? privacyLabel(loadedPrivacy.level) : 'Loading chat privacy…')
           : 'Temporary in this app — providers may retain your requests independently.');
-      $('#privacy-select').prop('disabled', remoteActive || !ready).val(saved && ready && loadedPrivacy ? loadedPrivacy.level : '');
+      $('#privacy-select').prop('disabled', !ready).val(saved && ready && loadedPrivacy ? loadedPrivacy.level : '');
       $('#modelSelect option').each(function() {
         const model = (app().availableModels || []).find(m => m.provider_name === this.value);
         const reason = !model ? 'Unavailable' : model.tier === 'premium' && app().userTier !== 'premium'
