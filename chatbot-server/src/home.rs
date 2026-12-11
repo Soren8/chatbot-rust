@@ -469,7 +469,6 @@ mod tests {
                 tts: VoiceCapability { privacy_level: PrivacyLevel::NonPrivate },
                 tts_access: "anyone",
             },
-            false,
         )
         .expect("render template");
 
