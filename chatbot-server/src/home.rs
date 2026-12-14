@@ -45,6 +45,8 @@ struct RestoredSession {
     remember_set_cookie: String,
     /// Full Set-Cookie value for the rotated per-account remember token.
     account_set_cookie: String,
+    /// Verified enc-key cookies re-issued with the remember lifetime.
+    enc_key_set_cookies: Vec<String>,
 }
 
 /// Silent resume of a remembered session on app entry (`GET /`). After a
@@ -57,6 +59,7 @@ fn try_auto_restore(
     identity: &RequestIdentity,
     accounts: &AccountService,
     config: &chatbot_core::config_source::ConfigSource,
+    headers: &axum::http::HeaderMap,
     cookie_header: Option<&str>,
     ip: &str,
 ) -> Option<RestoredSession> {
@@ -100,6 +103,13 @@ fn try_auto_restore(
                     &replacement_token,
                     config.csrf(),
                 ),
+                enc_key_set_cookies: crate::login::remembered_enc_key_set_cookies(
+                    headers,
+                    &username,
+                    cookie_header,
+                    accounts,
+                    config,
+                ),
             })
         }
         Ok(remember_store::ResumeOutcome::Invalid) => {
@@ -126,23 +136,27 @@ pub async fn handle_home(request: Request<Body>) -> Result<Response<Body>, HttpE
     let request_cookies = cookie_header.clone();
     let mut restored_cookies: Vec<String> = Vec::new();
     let mut cookie_header = cookie_header;
+    let mut restored_enc_keys = false;
     if let Some(restored) = try_auto_restore(
         &identity,
         &accounts,
         &services.config_source(),
+        headers,
         cookie_header.as_deref(),
         &ip,
     ) {
         cookie_header = Some(restored.session_cookie);
         restored_cookies.push(restored.remember_set_cookie);
         restored_cookies.push(restored.account_set_cookie);
+        restored_enc_keys = !restored.enc_key_set_cookies.is_empty();
+        restored_cookies.extend(restored.enc_key_set_cookies);
     }
 
     let bootstrap = identity
         .prepare_home_context(cookie_header.as_deref())
         .map_err(|err| map_session_err(err, "home::get"))?;
 
-    if let Some(username) = bootstrap.username.as_deref() {
+    if let Some(username) = bootstrap.username.as_deref().filter(|_| !restored_enc_keys) {
         restored_cookies.extend(
             crate::chat_utils::promote_enc_key_cookies_with_accounts_and_config(
                 request_cookies.as_deref(),
@@ -151,6 +165,12 @@ pub async fn handle_home(request: Request<Body>) -> Result<Response<Body>, HttpE
                 &services.config_source(),
             ),
         );
+        restored_cookies.extend(crate::enc_key_cookies::slide_session_enc_key_cookie(
+            request_cookies.as_deref(),
+            username,
+            &accounts,
+            &services.config_source(),
+        ));
     }
 
     let logged_in = bootstrap.username.is_some();
@@ -182,12 +202,6 @@ pub async fn handle_home(request: Request<Body>) -> Result<Response<Body>, HttpE
         tts_access,
     };
 
-    let agent_connections_enabled = bootstrap.username.as_deref().is_some_and(|username| {
-        if services.connections().is_none() { return false; }
-        let policy = chatbot_core::config::app_config().external_connections.clone();
-        policy.enabled && policy.allowed_users.iter().any(|user| user == username)
-            && accounts.users().and_then(|users| users.has_key_verifier(username)).unwrap_or(false)
-    });
     let html = render_template(
         logged_in,
         &user_details,
@@ -197,7 +211,6 @@ pub async fn handle_home(request: Request<Body>) -> Result<Response<Body>, HttpE
         save_thoughts,
         send_thoughts,
         &voice_capabilities,
-        agent_connections_enabled,
     )
     .map_err(|err| {
         log_and_api_error(
@@ -314,13 +327,11 @@ fn render_template(
     save_thoughts: bool,
     send_thoughts: bool,
     voice_capabilities: &VoiceCapabilities,
-    agent_connections_enabled: bool,
 ) -> Result<String, minijinja::Error> {
     let env = template_env();
     let template = env.get_template("chat.html")?;
     let rendered = template.render(context! {
         logged_in => logged_in,
-        agent_connections_enabled => agent_connections_enabled,
         username => &user_details.username,
         user_tier => &user_details.tier,
         last_set => &user_details.last_set,
@@ -458,7 +469,6 @@ mod tests {
                 tts: VoiceCapability { privacy_level: PrivacyLevel::NonPrivate },
                 tts_access: "anyone",
             },
-            false,
         )
         .expect("render template");
 

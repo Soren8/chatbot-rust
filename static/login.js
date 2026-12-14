@@ -346,54 +346,10 @@ $(function() {
       return;
     }
 
-    const isNative = window.NativeBridge && window.NativeBridge.isNativePlatform();
-
-    try {
-      const resp = await fetch(`/auth/salt/${encodeURIComponent(username)}`);
-      if (!resp.ok) {
-        if (isNative) {
-          alert('Could not fetch encryption salt. Login cannot continue.');
-          return;
-        }
-        console.warn('Could not fetch salt, falling back to server derivation');
-        await postLogin(form);
-        return;
-      }
-
-      const data = await resp.json();
-      try {
-        derivedKey = await deriveKeyForLogin(password, data.salt);
-      } catch (deriveErr) {
-        console.error('Native derivation failed', deriveErr);
-        alert('Could not derive encryption key on this device. Login cannot continue.');
-        return;
-      }
-
-      if (!derivedKey) {
-        if (isNative) {
-          alert('Could not derive encryption key on this device. Login cannot continue.');
-          return;
-        }
-        console.log('Web Crypto unavailable. Using server-side derivation.');
-        await postLogin(form);
-        return;
-      }
-
-      $('<input>').attr({
-        type: 'hidden',
-        name: 'storage_key',
-        value: derivedKey,
-      }).appendTo(form);
-    } catch (err) {
-      console.error('Client side derivation process failed', err);
-      alert('Encryption setup failed. Login cannot continue.');
-      return;
-    }
-
     // Record the username in the dropdown only after the server has verified
     // the login. `remember_me` decides whether that slot stays listed.
-    await postLogin(form, async function () {
-      if (!derivedKey || !window.EncKey || !window.EncKey.storeFromLogin) {
+    const recordLogin = async function () {
+      if (!window.EncKey || !window.EncKey.storeFromLogin) {
         return;
       }
       const rememberChecked = $('#remember_me').is(':checked');
@@ -426,6 +382,52 @@ $(function() {
         console.error('Failed to store encryption key locally', storeErr);
         throw storeErr;
       }
-    });
+    };
+
+    const isNative = window.NativeBridge && window.NativeBridge.isNativePlatform();
+
+    try {
+      const resp = await fetch(`/auth/salt/${encodeURIComponent(username)}`);
+      if (!resp.ok) {
+        if (isNative) {
+          alert('Could not fetch encryption salt. Login cannot continue.');
+          return;
+        }
+        console.warn('Could not fetch salt, falling back to server derivation');
+        await postLogin(form, recordLogin);
+        return;
+      }
+
+      const data = await resp.json();
+      try {
+        derivedKey = await deriveKeyForLogin(password, data.salt);
+      } catch (deriveErr) {
+        console.error('Native derivation failed', deriveErr);
+        alert('Could not derive encryption key on this device. Login cannot continue.');
+        return;
+      }
+
+      if (!derivedKey) {
+        if (isNative) {
+          alert('Could not derive encryption key on this device. Login cannot continue.');
+          return;
+        }
+        console.log('Web Crypto unavailable. Using server-side derivation.');
+        await postLogin(form, recordLogin);
+        return;
+      }
+
+      $('<input>').attr({
+        type: 'hidden',
+        name: 'storage_key',
+        value: derivedKey,
+      }).appendTo(form);
+    } catch (err) {
+      console.error('Client side derivation process failed', err);
+      alert('Encryption setup failed. Login cannot continue.');
+      return;
+    }
+
+    await postLogin(form, recordLogin);
   });
 });

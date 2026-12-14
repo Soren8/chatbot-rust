@@ -2,7 +2,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
-use chatbot_server::{build_router, resolve_static_root};
+use chatbot_server::resolve_static_root;
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -12,8 +12,8 @@ use crate::common;
 async fn health_route_returns_status_payload() {
     common::init_tracing();
 
-    let static_root = resolve_static_root();
-    let app = build_router(static_root);
+    let router = common::owned_router(resolve_static_root());
+    let app = router.app.clone();
 
     let response = app
         .oneshot(
@@ -40,8 +40,8 @@ async fn health_route_returns_status_payload() {
 async fn deep_health_route_includes_dependency_checks() {
     common::init_tracing();
 
-    let static_root = resolve_static_root();
-    let app = build_router(static_root);
+    let router = common::owned_router(resolve_static_root());
+    let app = router.app.clone();
 
     let response = app
         .oneshot(
@@ -60,28 +60,14 @@ async fn deep_health_route_includes_dependency_checks() {
     let payload: serde_json::Value =
         serde_json::from_slice(&body).expect("deep health response JSON payload");
 
-    assert!(
-        payload.get("checks").is_some(),
-        "deep health should include checks object: {payload}"
+    // The owned config has no voice health URL, so nothing is probed and the
+    // voice component reports ok; history opens under the temporary root.
+    assert_eq!(
+        payload,
+        json!({
+            "status": "healthy",
+            "checks": { "history": "ok", "voice_service": "ok" }
+        })
     );
-    assert!(
-        payload["checks"]["history"].is_string(),
-        "history check should be present: {payload}"
-    );
-    assert!(
-        payload["checks"]["voice_service"].is_string(),
-        "voice_service check should be present: {payload}"
-    );
-
-    let status = payload["status"].as_str().unwrap_or("");
-    assert!(
-        status == "healthy" || status == "degraded",
-        "unexpected status: {status}"
-    );
-    let expected_code = if status == "healthy" {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    assert_eq!(http_status, expected_code);
+    assert_eq!(http_status, StatusCode::OK);
 }

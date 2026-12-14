@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('session_client_test');
 // Behavior contract for static/session-client.js: owned HTTP/session client.
 // Covers headers/CSRF refresh, single bootstrap sharing/error recovery,
 // retryable voice statuses, 401 classification and independent instances
@@ -424,4 +425,4 @@ const cases = [
   } else {
     console.error('session client: retry/header/abort/sharing contract holds');
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})().then(done).catch((error) => { console.error(error); process.exitCode = 1; });

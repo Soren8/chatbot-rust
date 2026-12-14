@@ -33,8 +33,9 @@ public class NativeSecureKeyUnlockTest {
             Map.entry("Context.java", """
                     package android.content;
                     public abstract class Context {
-                     public static final int MODE_PRIVATE=0;
+                     public static final int MODE_PRIVATE=0; public static final String KEYGUARD_SERVICE="keyguard";
                      public Context getApplicationContext(){return this;}
+                     public Object getSystemService(String name){return null;}
                      public abstract String getString(int id);
                      public abstract SharedPreferences getSharedPreferences(String name,int mode);
                     }
@@ -46,6 +47,9 @@ public class NativeSecureKeyUnlockTest {
                      String getString(String key,String fallback); Map<String,?> getAll(); Editor edit();
                      interface Editor { Editor putString(String key,String value); Editor remove(String key); Editor clear(); void apply(); boolean commit(); }
                     }
+                    """),
+            Map.entry("KeyguardManager.java", """
+                    package android.app; public class KeyguardManager { public boolean isDeviceSecure(){return false;} }
                     """),
             Map.entry("Handler.java", """
                     package android.os;

@@ -158,4 +158,16 @@ public final class TtsClipFetcherTest {
                 }, () -> true, clip -> true, diagnostics));
         assertSame(interrupted, thrown);
     }
+
+    @Test
+    public void decodedPcmPerClipIsCapped() throws IOException {
+        assertTrue("a five-minute 24 kHz mono clip fits",
+                TtsClipFetcher.MAX_DECODED_PCM_BYTES >= 5L * 60 * 24000 * 2);
+        assertTrue("the cap stays far below what 8 MiB of low-bitrate Opus decodes to",
+                TtsClipFetcher.MAX_DECODED_PCM_BYTES <= 32L * 1024 * 1024);
+        TtsClipFetcher.checkDecodedPcm(0);
+        TtsClipFetcher.checkDecodedPcm(TtsClipFetcher.MAX_DECODED_PCM_BYTES);
+        assertThrows(IOException.class,
+                () -> TtsClipFetcher.checkDecodedPcm(TtsClipFetcher.MAX_DECODED_PCM_BYTES + 1));
+    }
 }

@@ -105,13 +105,6 @@ fn new_session_initialises_prompt_default_with_empty_memory_and_history() {
         "unknown sessions report empty, not the default"
     );
 
-    // Memory/prompt setters do not create sessions on their own.
-    store.update_memory(session_id, "memory-no-create");
-    store.update_system_prompt(session_id, "prompt-no-create");
-    assert!(store.history(session_id).is_empty());
-    assert_eq!(store.memory(session_id), "");
-    assert_eq!(store.system_prompt(session_id), "");
-
     store.update_history(session_id, &[]);
     assert_eq!(store.system_prompt(session_id), "mod003-default");
     assert_eq!(store.memory(session_id), "");

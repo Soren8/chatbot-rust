@@ -331,7 +331,7 @@ fn mirror_failure_after_durable_success_still_persists() {
     assert!(
         matches!(
             init,
-            Err(SessionOperationError::HistoryUnavailable)
+            Err(SessionOperationError::InvalidEncryptionKey)
         ),
         "short key must fail the session seal, got {init:?}"
     );

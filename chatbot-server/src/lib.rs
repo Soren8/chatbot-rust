@@ -14,7 +14,6 @@ use tower_http::services::ServeDir;
 use tracing::{error, info};
 
 mod background;
-mod agent_connections;
 pub use background::{
     spawn_session_purge_task_with_identity, spawn_session_purge_task_with_services,
 };
@@ -25,6 +24,7 @@ pub mod client_logs;
 pub mod enc_key_cookies;
 pub mod generation_deps;
 pub mod generations;
+pub mod remote;
 mod health;
 pub mod http_error;
 pub mod identity;
@@ -103,11 +103,10 @@ pub fn compose_services(
     );
     Ok(services::AppServices::with_owned_stores(identity)
         .with_chat_service(chat)
-        .with_account_service(accounts.clone())
-        .with_connection_service(chatbot_core::agent_connections::ConnectionService::open(
-            &app_config.host_data_dir,
-            accounts,
-        ).map_err(|err| anyhow::anyhow!("Unable to open connection storage: {err}"))?))
+        .with_account_service(accounts)
+        .with_remote_registry(crate::remote::RemoteRegistry::with_root(
+            app_config.host_data_dir.clone(),
+        )))
 }
 
 async fn set_cross_origin_isolation_headers(
@@ -367,6 +366,7 @@ pub fn build_router_with_services(
             "/login/forget",
             post(login::handle_login_forget_post),
         )
+        .route("/auth/salt/{username}", get(login::handle_get_salt))
         .route("/chat", post(chat::handle_chat))
         .route("/tts", post(tts::handle_tts))
         .route(
@@ -391,14 +391,22 @@ pub fn build_router_with_services(
         .route("/generations/{id}/events", get(generations::events))
         .route("/generations/{id}/stop", post(generations::stop))
         .route("/activity", get(generations::activity))
+        .route("/remote/pair", post(remote::handle_pair))
+        .route("/remote/claim", post(remote::handle_claim))
+        .route("/remote/token", get(remote::handle_token))
+        .route("/remote/ws", get(remote::handle_ws))
+        .route("/remote/devices", get(remote::handle_list_devices))
+        .route("/remote/devices/{id}", axum::routing::delete(remote::handle_delete_device))
+        .route("/remote/sessions", get(remote::handle_list_sessions))
+        .route("/remote/sessions/{id}/prompt", post(remote::handle_prompt))
+        .route("/remote/sessions/{id}/abort", post(remote::handle_abort))
+        .route("/remote/sessions/{id}/new", post(remote::handle_new))
+        .route("/remote/sessions/{id}/events", get(remote::handle_events))
+        .route("/remote/sessions/{id}/history", get(remote::handle_history))
         .route("/", get(home::handle_home))
-        .route("/auth/salt/{username}", get(login::handle_get_salt))
         .route("/logout", get(logout::handle_logout))
         .route("/reset_chat", post(reset_chat::handle_reset_chat))
         .route("/get_sets", get(sets::handle_get_sets))
-        .route("/agent_connections", get(agent_connections::list).post(agent_connections::create))
-        .route("/agent_connections/{id}", axum::routing::patch(agent_connections::update).delete(agent_connections::delete))
-        .route("/agent_connections/{id}/check", post(agent_connections::check))
         .route("/create_set", post(sets::handle_create_set))
         .route("/fork_set", post(sets::handle_fork_set))
         .route("/set_privacy", post(sets::handle_set_privacy))

@@ -1,6 +1,8 @@
 package com.chatbot.app.car;
 
-/** Pure capture, turn-queue and playback-drain decisions for the car voice screen. */
+import java.io.IOException;
+
+/** Pure capture, turn-queue, playback-drain and session-stop decisions for the car voice screen. */
 public final class CarVoicePolicy {
     private CarVoicePolicy() {}
 
@@ -50,5 +52,23 @@ public final class CarVoicePolicy {
     public static long drainMs(long bytesWritten, int bufferBytes, int sampleRate) {
         long buffered = Math.min(bytesWritten, bufferBytes);
         return (buffered / 2 * 1000L) / sampleRate; // 16-bit mono
+    }
+
+    /** Ends every step of an in-flight turn once the user exits or the car disconnects. */
+    public static final class SessionStopped extends IOException {
+        public SessionStopped() { super("Voice session stopped"); }
+    }
+
+    /** One-way stop flag consulted before each turn step and inside the read and write loops. */
+    public static final class SessionGate {
+        private volatile boolean stopped;
+
+        public void stop() { stopped = true; }
+
+        public boolean stopped() { return stopped; }
+
+        public void check() throws SessionStopped {
+            if (stopped) throw new SessionStopped();
+        }
     }
 }

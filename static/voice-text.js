@@ -200,9 +200,11 @@
     // consume the tag's closing bracket (https?://[^\s)]+ eats ">"), leaving
     // a "<a href="" fragment the later tag strip can no longer match.
     let cleaned = stripHtmlTags(String(text || '')
-      // Strip code fences: ```lang ... ``` or standalone ```
+      // Strip closed code fences: ```lang ... ```
       .replace(/```[\s\S]*?```/g, '')
-      .replace(/```[a-zA-Z0-9_-]*/g, ''));
+      // An unclosed fence (still streaming) runs to the end of the text, as
+      // in Markdown: nothing inside it is speakable yet.
+      .replace(/```[\s\S]*$/, ''));
     cleaned = cleaned
       // Strip URLs (must come before citation removal)
       .replace(/https?:\/\/[^\s)]+|www\.[^\s)]+/g, '')

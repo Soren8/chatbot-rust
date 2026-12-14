@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('voice_capture_test');
 // static/voice-capture.js on the real native-audio and voice-lifecycle units.
 // Native capture is driven with the 20 ms PCM events and sparse 32 ms Silero
 // metadata NativeMic emits; desktop capture runs the real vad-web
@@ -99,7 +100,7 @@ function readyVad(tts, hooks) {
 // segmenter events are dispatched too, as MicVAD.handleFrameProcessorEvent does.
 async function desktopVad(tts, hooks) {
   hooks = hooks || {};
-  const lifecycle = makeLifecycle(tts);
+  const lifecycle = makeLifecycle(tts, hooks.now);
   const host = makeHost(lifecycle, hooks);
   let probability = 0;
   let options;
@@ -435,6 +436,26 @@ const groups = {
       assert.equal(barges, 1, 'third likely-speech frame interrupts');
     }],
 
+    ['desktop post-playback cooldown ignores speech while no TTS session is active, like native', async () => {
+      let now = 50000;
+      const ended = [];
+      const d = await desktopVad(false, { now: () => now, onSpeechEnd: (audio) => ended.push(audio) });
+      d.lifecycle.armListenCooldown();
+      await d.feed(0.9, 20);
+      await d.feed(0, 50);
+      assert.equal(ended.length, 0, 'echo tail during cooldown never starts capture');
+      now += 1000;
+      await d.feed(0.9, 20);
+      await d.feed(0, 50);
+      assert.equal(ended.length, 1, 'speech after the cooldown is captured');
+
+      let barges = 0;
+      const talk = await desktopVad(true, { now: () => now, onBargeIn: () => { barges++; } });
+      talk.lifecycle.armListenCooldown();
+      await talk.feed(0.6, 3);
+      assert.equal(barges, 1, 'the cooldown never delays barge-in while TTS is active');
+    }],
+
     ['desktop VAD construction failure rejects with the original error', async () => {
       const host = makeHost(makeLifecycle(false));
       host.vadLib = { MicVAD: { new: async () => { throw new Error('onnx runtime missing'); } } };
@@ -460,4 +481,4 @@ const groups = {
     return;
   }
   console.log('voice capture (' + group + '): ' + cases.length + ' cases passed');
-})().catch((e) => { console.error(e); process.exitCode = 1; });
+})().then(done).catch((e) => { console.error(e); process.exitCode = 1; });

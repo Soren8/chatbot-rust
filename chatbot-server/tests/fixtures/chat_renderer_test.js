@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('chat_renderer_test');
 // Security-protocol output of the REAL owned renderer
 // (static/tts-playback.js is not involved; static/chat-renderer.js is
 // required with a fake DOM leaf, the real stream decoder, and scripted
@@ -15,12 +16,32 @@ const assert = require('node:assert/strict');
 
 const rendererPath = process.argv[2];
 const streamDecoderPath = process.argv[3];
+const markedPath = process.argv[4];
 assert(
-  rendererPath && streamDecoderPath,
-  'usage: node chat_renderer_test.js <static/chat-renderer.js> <static/stream-decoder.js>'
+  rendererPath && streamDecoderPath && markedPath,
+  'usage: node chat_renderer_test.js <static/chat-renderer.js> <static/stream-decoder.js> <static/deps/marked/marked.min.js>'
 );
 const Renderer = require(rendererPath);
 const streamDecoder = require(streamDecoderPath);
+const vendoredMarked = require(markedPath);
+
+// A private instance of the vendored marked, shaped like the page global the
+// renderer configures (Renderer class, use, parse), so configureMarked's
+// options do not leak between checks.
+function makeRealMarked() {
+  const instance = new vendoredMarked.Marked();
+  return {
+    Renderer: vendoredMarked.Renderer,
+    use: instance.use.bind(instance),
+    parse: instance.parse.bind(instance),
+  };
+}
+
+function realMarkdownRenderer() {
+  const made = makeRenderer({ marked: makeRealMarked() });
+  made.renderer.configureMarked();
+  return made.renderer;
+}
 
 function makeNode(tag) {
   return {
@@ -426,10 +447,51 @@ function makeRenderer(overrides) {
     assert(!plain.includes('AUTO:'), 'an unloaded highlighter falls back to escaped text, not the cache');
   });
 
+  check('model markdown images render no <img> and fire no request', () => {
+    const renderer = realMarkdownRenderer();
+    const out = renderer.renderMarkdown('before ![a<b "x"](/logout) after');
+    assert(!/<img/i.test(out), 'markdown images must not emit <img>, got: ' + out);
+    assert(!out.includes('/logout'), 'the image URL must not reach the output, got: ' + out);
+    assert(out.includes('a&lt;b &quot;x&quot;'), 'alt text is shown escaped once, got: ' + out);
+    const ref = renderer.renderMarkdown('![pic][r]\n\n[r]: https://evil.example/track.png');
+    assert(!/<img/i.test(ref), 'reference images must not emit <img>, got: ' + ref);
+  });
+
+  check('model markdown links keep only http, https and mailto hrefs', () => {
+    const renderer = realMarkdownRenderer();
+    const hrefs = (html) => Array.from(html.matchAll(/href="([^"]*)"/g), (m) => m[1]);
+    const js = renderer.renderMarkdown('[click](javascript:alert(1))');
+    assert.deepEqual(hrefs(js), [], 'javascript: link must lose its href, got: ' + js);
+    assert(js.includes('click'), 'link text survives, got: ' + js);
+    assert.deepEqual(hrefs(renderer.renderMarkdown('[bye](/logout)')), [], 'relative links lose their href');
+    assert.deepEqual(hrefs(renderer.renderMarkdown('[d](data:text/html;base64,PGI+)')), []);
+    assert.deepEqual(hrefs(renderer.renderMarkdown('[v](vbscript:x)')), []);
+    assert.deepEqual(hrefs(renderer.renderMarkdown('[x](JaVaScRiPt:alert(1))')), []);
+    assert.deepEqual(hrefs(renderer.renderMarkdown('[docs](https://example.com/a?b=1&c=2)')),
+      ['https://example.com/a?b=1&amp;c=2'], 'https links keep their href');
+    assert.deepEqual(hrefs(renderer.renderMarkdown('[site](http://example.com/)')), ['http://example.com/']);
+    assert.deepEqual(hrefs(renderer.renderMarkdown('[mail](mailto:a@example.com)')), ['mailto:a@example.com']);
+    assert.deepEqual(hrefs(renderer.renderMarkdown('see https://example.com/x')), ['https://example.com/x'],
+      'GFM autolinks keep working');
+    const nested = renderer.renderMarkdown('[**bold** text](javascript:x)');
+    assert(nested.includes('<strong>bold</strong> text') && !nested.includes('<a'),
+      'inline formatting of dropped links still renders, got: ' + nested);
+  });
+
+  check('inline code shows markup characters escaped exactly once', () => {
+    const renderer = realMarkdownRenderer();
+    const out = renderer.renderMarkdown('use `Vec<T>` and `a && "b"`');
+    assert(out.includes('<code>Vec&lt;T&gt;</code>'), 'inline code must not double-escape, got: ' + out);
+    assert(out.includes('<code>a &amp;&amp; &quot;b&quot;</code>'), 'got: ' + out);
+    assert(!out.includes('&amp;lt;'), 'no double escaping, got: ' + out);
+    const evil = renderer.renderMarkdown('`<img src=x onerror=alert(1)>`');
+    assert(!evil.includes('<img'), 'inline code stays text, got: ' + evil);
+  });
+
   if (failures.length) {
     console.error('chat renderer FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
     return;
   }
   console.error('chat renderer: untrusted text stays text, history HTML stays wrapped, sources stay allowlisted');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().then(done).catch(error => { console.error(error); process.exitCode = 1; });

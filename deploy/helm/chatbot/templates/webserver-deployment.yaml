@@ -7,6 +7,10 @@ metadata:
     app.kubernetes.io/component: webserver
 spec:
   replicas: {{ .Values.webserver.replicaCount }}
+  # hostNetwork (port 80) and the ReadWriteOnce data PVC cannot be shared by
+  # an old and a new pod, and two pods must never open the same redb files.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "chatbot.labels" . | nindent 6 }}

@@ -295,15 +295,14 @@ Two modes:
 - **Runner-local** (default): `opencode serve --hostname 127.0.0.1 --port <ephemeral>`
   inside the runner with `OPENCODE_SERVER_PASSWORD` set to a per-boot secret.
   Only the adapter talks to it.
-- **Remote connection**: an existing `agent_connections` record (the current
-  OpenCode connector). The control plane talks to it through the existing
-  egress validator (DNS pinning, no redirects, no proxy), extended to streaming
-  bodies with the validation held for the stream's lifetime. Remote OpenCode
-  works on the remote host's files, not a workspace; such threads have no
-  workspace binding and are `non_private`.
+- **Remote connection**: a per-user OpenCode connection record. The control
+  plane talks to it through an egress validator (DNS pinning, no redirects,
+  no proxy) held for the stream's lifetime. Remote OpenCode works on the
+  remote host's files, not a workspace; such threads have no workspace
+  binding and are `non_private`.
 
-The current health-check-only connection gains: session create/list, async
-prompt, abort, event subscription and permission answers.
+The remote connection supports: session create/list, async prompt, abort,
+event subscription and permission answers.
 
 ### 5.2 API subset
 

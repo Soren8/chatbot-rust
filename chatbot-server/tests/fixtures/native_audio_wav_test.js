@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('native_audio_wav_test');
 // static/native-audio.js in a fresh vm context per case.
 // Groups: wav (PCM16/Float32 WAV encoding, sample conversion, chunk merge,
 // ADTS header) and stt-codec (encodeAudioForStt codec choice and fallbacks,
@@ -132,6 +133,6 @@ const groups = { wav: checkWav, 'stt-codec': checkSttCodec };
 const run = groups[group];
 assert(run, 'unknown group: ' + group);
 run().then(
-  () => { console.log('native-audio.js ' + group + ' ok'); },
+  () => { console.log('native-audio.js ' + group + ' ok'); done(); },
   (error) => { console.error(error); process.exitCode = 1; }
 );

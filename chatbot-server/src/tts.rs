@@ -75,7 +75,7 @@ pub async fn handle_tts(request: Request<Body>) -> Result<Response<Body>, HttpEr
     )?;
     let ip = crate::request_context::get_ip(&headers, &parts.extensions);
 
-    tracing::info!(username = %username, ip = %ip, "TTS token request");
+    debug!(username = %username, ip = %ip, "TTS token request");
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -240,7 +240,7 @@ pub async fn handle_tts(request: Request<Body>) -> Result<Response<Body>, HttpEr
     debug!(target: "tts::admission", "TTS token admission complete; inserting token");
     let inserted = services
         .pending_tts()
-        .insert_bound(token.clone(), cleaned, binding, destination);
+        .insert_bound(token.clone(), owner.clone(), cleaned, binding, destination);
     // Queued tokens need no permit once they are visible to mode-change invalidation.
     drop(admission_permit);
     if !inserted {
@@ -398,11 +398,16 @@ pub async fn handle_tts_stream(
     let result = backend::synthesize_pcm(cleaned.clone(), &owned_policy).await;
     match result {
         Ok(clip) => {
-            let audio = match encode_tts_wire_audio(
-                &clip.pcm,
-                clip.sample_rate,
-                &admitted_destination.codec,
-            ) {
+            let codec = admitted_destination.codec.clone();
+            let encoded = tokio::task::spawn_blocking(move || {
+                encode_tts_wire_audio(&clip.pcm, clip.sample_rate, &codec)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                error!(?err, "TTS encoding task failed");
+                Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "TTS encoding failed"))
+            });
+            let audio = match encoded {
                 Ok(audio) => audio,
                 Err(err) => {
                     lease.fail();

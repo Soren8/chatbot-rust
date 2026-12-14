@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('activity_sync_test');
 const assert = require('assert');
 const fs = require('fs');
 const vm = require('vm');
@@ -118,6 +119,24 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   await h.sync.request('/get_sets'); assert.deepEqual(h.waits.slice(0, 3), [250, 500, 1000]); assert.equal(h.waits.at(-1), 15000);
   console.log('PASS full jitter exponential capped delay');
 
+  // A deterministic 5xx on an ordered write resolves to its caller after a few
+  // attempts, so later writes are not blocked behind it until reload; network
+  // errors keep retrying.
+  const writes = [];
+  h = harness(async url => { writes.push(url); return url === '/delete_message' ? response(500, { error: 'boom' }) : response(200, { ok: true }); },
+    { sleep: () => (writes.length > 50 ? new Promise(() => {}) : Promise.resolve()) });
+  const failedWrite = h.sync.request('/delete_message', { method: 'POST', body: '{}' });
+  const laterWrite = h.sync.request('/rename_set', { method: 'POST', body: '{}' });
+  for (let i = 0; i < 20 && !writes.includes('/rename_set'); i++) await tick();
+  assert.equal(writes.filter(u => u === '/delete_message').length, 4, 'a persistent 5xx write is attempted four times, got ' + writes.join(','));
+  assert.equal((await failedWrite).status, 500, 'the 5xx reaches the caller as an error response');
+  assert.equal((await laterWrite).status, 200, 'a later write proceeds after the failed one');
+  n = 0;
+  h = harness(async () => { if (++n < 8) throw new TypeError('offline'); return response(200, {}); });
+  assert.equal((await h.sync.request('/set_memory', { method: 'POST', body: '{}' })).status, 200, 'network errors still retry until delivered');
+  assert.equal(n, 8);
+  console.log('PASS persistent 5xx write is capped and unblocks later writes');
+
   keys = []; let refreshes = 0; n = 0;
   h = harness(async (url, init) => { keys.push(init.headers['Idempotency-Key']); return response(++n === 1 ? 401 : 200, {}); }, { refreshSession: async () => { refreshes++; return true; } });
   await h.sync.request('/fork_set', { method: 'POST', body: '{}' }); assert.equal(keys[0], keys[1]); assert.equal(refreshes, 1);
@@ -227,11 +246,11 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   await h.sync.request('/history_image/s/1/0/0?size=thumb'); assert.equal(imageAttempts, 2);
   console.log('PASS image read retry');
 
-  let connectionKey;
-  h = harness(async (url, init) => { connectionKey = init.headers['Idempotency-Key']; return response(200, {}); });
-  await h.sync.request('/agent_connections', { method: 'POST', body: '{}' });
-  assert.ok(connectionKey, 'connection create is a mutation');
-  console.log('PASS connection create operation identity');
+  let mutationKey;
+  h = harness(async (url, init) => { mutationKey = init.headers['Idempotency-Key']; return response(200, {}); });
+  await h.sync.request('/create_set', { method: 'POST', body: '{}' });
+  assert.ok(mutationKey, 'create_set is a mutation');
+  console.log('PASS create_set operation identity');
 
   let admitted;
   h = harness(url => url === '/chat' ? new Promise(resolve => { admitted = resolve; }) : response(200, null, frames([{ seq: 1, type: 'saved' }])));
@@ -402,4 +421,4 @@ const delta = (seq, text) => ({ seq, type: 'delta', text });
   assert.equal(c.ch.events.map(e => e.seq).join(','), '1,2,3,4');
   assert.ok(c.ops.sets > setsAtReconcile, 'a line after the reconcile await re-arms the stall timer');
   console.log('PASS stall timer re-armed after reconcile await within a chunk');
-})().catch(e => { console.error(e); process.exitCode = 1; });
+})().then(done).catch(e => { console.error(e); process.exitCode = 1; });

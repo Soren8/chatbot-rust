@@ -183,7 +183,10 @@ pub async fn dispatch_stream(
             // fails on HTTP client setup, and search errors surface when the
             // returned stream is polled, not here. The fallback decision
             // itself is pinned by the helper tests below.
-            let openai_provider = match generation.openai_provider(provider_config) {
+            let mut brave_config = provider_config.clone();
+            brave_config.base_url = xai_provider.resolved_base_url().to_owned();
+            brave_config.api_key = Some(xai_provider.resolve_api_key());
+            let openai_provider = match generation.openai_provider(&brave_config) {
                 Ok(provider) => provider,
                 Err(err) => {
                     warn!(?err, "failed to build OpenAI provider for XAI Brave search");
@@ -278,6 +281,73 @@ mod tests {
             .xai_provider(&config)
             .expect("xai provider builds");
         (config, generation, GenerationProvider::Xai(provider))
+    }
+
+    #[tokio::test]
+    async fn audit_generation_xai_brave_branch_uses_xai_key_fallback() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{http::HeaderMap, routing::post, Router};
+        use futures_util::StreamExt;
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = seen.clone();
+        let mock = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let mut config = xai_config_without_native_search();
+        config.base_url = format!("http://{address}/v1");
+        let generation = GenerationDeps::new(
+            HashMap::new(),
+            "xai".to_owned(),
+            false,
+            false,
+            Some("brave-key".to_owned()),
+        )
+        .with_fake_brave_results("results".to_owned())
+        .with_fake_xai_key("xai-fallback-key".to_owned());
+        let provider = generation.xai_provider(&config).expect("xai provider builds");
+        let mut stream = dispatch_stream(
+            &GenerationProvider::Xai(provider),
+            &config,
+            vec![ChatMessagePayload::user("hi".into())],
+            true,
+            true,
+            &generation,
+        )
+        .await
+        .expect("brave search stream");
+        let mut output = String::new();
+        while let Some(chunk) = stream.next().await {
+            output.push_str(&chunk.expect("stream chunk"));
+        }
+        assert_eq!(output, "ok");
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "the OpenAI-compatible endpoint was called");
+        assert!(
+            seen.iter().all(|auth| auth == "Bearer xai-fallback-key"),
+            "the Brave branch must use the xAI key fallback: {seen:?}"
+        );
     }
 
     #[test]

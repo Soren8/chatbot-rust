@@ -94,6 +94,12 @@ pub enum EncryptionMode<'a> {
     Fernet(&'a [u8]),
 }
 
+struct NormalisedSets {
+    sets: HashMap<String, SetMetadata>,
+    needs_write: bool,
+    folded_files: Vec<PathBuf>,
+}
+
 pub struct LegacySetsStore {
     sets_dir: PathBuf,
     default_system_prompt: String,
@@ -152,25 +158,41 @@ impl LegacySetsStore {
         Ok(user_dir.join("sets.json"))
     }
 
+    /// Read path for the write APIs: persists the normalised view and removes
+    /// split files that were folded into it.
     fn read_sets(
         &self,
         username: &str,
         encryption: Option<EncryptionMode<'_>>,
     ) -> Result<HashMap<String, SetMetadata>, PersistenceError> {
-        let path = self.sets_file(username)?;
-        if !path.exists() {
-            let mut map = HashMap::new();
-            map.insert(DEFAULT_SET_NAME.to_string(), SetMetadata::new(false));
-            self.write_sets(username, &map, encryption)?;
-            return Ok(map);
+        let normalised = self.normalised_sets(username, encryption)?;
+        if normalised.needs_write {
+            self.write_sets(username, &normalised.sets, encryption)?;
+            for file in normalised.folded_files {
+                let _ = fs::remove_file(file);
+            }
         }
+        Ok(normalised.sets)
+    }
 
-        let bytes = fs::read(&path)?;
+    /// Compute the normalised view (split files folded in, default set added)
+    /// without touching the legacy files. Migration reads through this so the
+    /// source stays intact until the redb import has committed.
+    fn normalised_sets(
+        &self,
+        username: &str,
+        encryption: Option<EncryptionMode<'_>>,
+    ) -> Result<NormalisedSets, PersistenceError> {
+        let path = self.sets_file(username)?;
+        let bytes = if path.exists() { fs::read(&path)? } else { Vec::new() };
         if bytes.is_empty() {
             let mut map = HashMap::new();
             map.insert(DEFAULT_SET_NAME.to_string(), SetMetadata::new(false));
-            self.write_sets(username, &map, encryption)?;
-            return Ok(map);
+            return Ok(NormalisedSets {
+                sets: map,
+                needs_write: true,
+                folded_files: Vec::new(),
+            });
         }
 
         let mut is_plaintext = false;
@@ -202,12 +224,15 @@ impl LegacySetsStore {
         for (name, mut meta) in raw.into_iter() {
             if let Ok(valid) = LegacySetsStore::normalise_set_name(Some(&name)) {
                 if meta.data.is_none() {
-                    if let Ok((data, files)) =
-                        self.migrate_set_data(username, &valid, encryption.as_ref())
-                    {
-                        meta.data = Some(data);
-                        migrated_files.extend(files);
-                        needs_migration = true;
+                    match self.migrate_set_data(username, &valid, encryption.as_ref()) {
+                        Ok((data, files)) => {
+                            meta.data = Some(data);
+                            migrated_files.extend(files);
+                            needs_migration = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "legacy split set files unreadable");
+                        }
                     }
                 }
                 sanitised.insert(valid, meta);
@@ -219,14 +244,11 @@ impl LegacySetsStore {
             needs_migration = true;
         }
 
-        if needs_migration {
-            self.write_sets(username, &sanitised, encryption)?;
-            for file in migrated_files {
-                let _ = fs::remove_file(file);
-            }
-        }
-
-        Ok(sanitised)
+        Ok(NormalisedSets {
+            sets: sanitised,
+            needs_write: needs_migration,
+            folded_files: migrated_files,
+        })
     }
 
     fn migrate_set_data(
@@ -378,7 +400,7 @@ impl LegacySetsStore {
         username: &str,
         encryption: Option<EncryptionMode<'_>>,
     ) -> Result<HashMap<String, SetMetadata>, PersistenceError> {
-        let mut sets = self.read_sets(username, encryption)?;
+        let mut sets = self.normalised_sets(username, encryption)?.sets;
         // Strip data before returning metadata
         for meta in sets.values_mut() {
             meta.data = None;
@@ -538,7 +560,7 @@ impl LegacySetsStore {
     ) -> Result<LoadedSet, PersistenceError> {
         let username = LegacySetsStore::normalise_username(username)?;
         let set_name = LegacySetsStore::normalise_set_name(Some(set_name))?;
-        let sets = self.read_sets(&username, encryption)?;
+        let sets = self.normalised_sets(&username, encryption)?.sets;
         let metadata = sets.get(&set_name).ok_or(PersistenceError::InvalidSetName)?;
         
         let encrypted = metadata.encrypted;
@@ -571,5 +593,65 @@ impl LegacySetsStore {
             }
         }
         Ok(pairs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enc_key::EncryptionKey;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audit_stores_migration_reads_do_not_mutate_legacy_files() {
+        let data = tempfile::tempdir().unwrap();
+        let user = "splitreader";
+        let user_dir = data.path().join("user_sets").join(user);
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("sets.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "work": { "created": 1.0, "modified": 2.0, "encrypted": false }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(user_dir.join("work_memory.txt"), b"mem-from-file").unwrap();
+        fs::write(user_dir.join("work_prompt.txt"), b"prompt-from-file").unwrap();
+        fs::write(
+            user_dir.join("work_history.json"),
+            serde_json::to_vec(&serde_json::json!([["u", "a"]])).unwrap(),
+        )
+        .unwrap();
+        let before = snapshot(&user_dir);
+
+        let key = EncryptionKey::from_header_value(&fernet::Fernet::generate_key()).unwrap();
+        let mode = EncryptionMode::Fernet(key.as_bytes());
+        let store = LegacySetsStore::with_data_dir(data.path(), "fallback").unwrap();
+        let listed = store.list_sets(user, Some(mode)).unwrap();
+        assert!(listed.contains_key("work"));
+        assert!(listed.contains_key(DEFAULT_SET_NAME));
+        let work = store.load_set(user, "work", Some(mode)).unwrap();
+        assert_eq!(work.memory, "mem-from-file");
+        assert_eq!(work.system_prompt, "prompt-from-file");
+        assert_eq!(work.history, vec![("u".to_string(), "a".to_string())]);
+        let default = store.load_set(user, DEFAULT_SET_NAME, Some(mode)).unwrap();
+        assert_eq!(default.system_prompt, "fallback");
+
+        assert_eq!(snapshot(&user_dir), before);
     }
 }

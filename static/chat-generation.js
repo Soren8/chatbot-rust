@@ -32,6 +32,10 @@
   // scrollToBottom(), shouldStickChatToBottom(), setGeneratingState(on),
   // syncSendButtonState(), getLoadSets() -> loadSets|null, setTimeout(fn, ms),
   // requestAnimationFrame(fn)?, cancelAnimationFrame(id)?, console.
+  // Optional remote hooks (defaults keep durable behavior): isRemoteSelected()
+  // -> bool, remotePromptRequest(init) -> Promise<Response> (plain-text
+  // stream), markRemoteLocalOnly($user, $ai), remoteAbort() -> Promise,
+  // request(url, init)? (plain fetch via activitySync.request when present).
 
   // Canonical wire shape for data-original and source publishes alike.
   function combinedAiOriginal(fullVisibleText, fullThinkingText) {
@@ -220,6 +224,7 @@
     }
 
     function regenerateMessage(button) {
+      if (chatRequests.isGenerating()) return;
       var app = deps.getAppData();
       if (app && (app.autoplayTTS || deps.isVoiceModeActive())) {
         deps.primeDesktopTtsAudioFromGesture();
@@ -254,6 +259,12 @@
     function performRegeneration(aiMessageElement, userText, pairIndex, opts) {
       opts = opts || {};
       const privacy = deps.privacy;
+      // Regenerating a remote turn sends the text as a fresh remote prompt;
+      // it never calls /regenerate against the retained saved set.
+      if (isRemoteSelected()) {
+        sendMessage({ reuseLastUser: true, message: userText });
+        return;
+      }
       if (!privacy.canSubmitChat()) { appendMessage(privacy.selectedModelProblem() || privacy.searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
       const $target = $(aiMessageElement);
       $target.removeAttr('data-original');
@@ -450,10 +461,46 @@
       });
     }
 
+    // --- Remote OpenCode sessions (sidebar conversations, plain-text
+    // stream, local-only turns). Keyed off the remote-view state injected
+    // by chat.js (getRemoteSessionId), never the model picker, and never a
+    // saved set: no set_id is sent and no set state is read or mutated. ---
+    function remoteSessionId() {
+      if (typeof deps.getRemoteSessionId === 'function') {
+        try { return deps.getRemoteSessionId() || ''; } catch (e) { return ''; }
+      }
+      return '';
+    }
+    function isRemoteSelected() {
+      if (typeof deps.isRemoteSelected === 'function') return !!deps.isRemoteSelected();
+      return !!remoteSessionId();
+    }
+    function remoteFetch(url, init) {
+      if (typeof deps.remotePromptRequest === 'function') return deps.remotePromptRequest(url, init);
+      throw new Error('Remote transport unavailable');
+    }
+    function markRemoteLocalOnly($user, $clickedAi) {
+      if (typeof deps.markRemoteLocalOnly === 'function') {
+        deps.markRemoteLocalOnly($user, $clickedAi);
+        return;
+      }
+      if ($user && $user.length) $user.attr('data-local-only', '1');
+      if ($clickedAi && $clickedAi.length) $clickedAi.attr('data-local-only', '1');
+    }
+    function requestPlain(url, init) {
+      if (deps.activitySync && typeof deps.activitySync.request === 'function') {
+        return deps.activitySync.request(url, init);
+      }
+      if (typeof deps.request === 'function') return deps.request(url, init);
+      return remoteFetch(url, init);
+    }
+
     function sendMessage(opts) {
       opts = opts || {};
       const privacy = deps.privacy;
-      if (!privacy.canSubmitChat()) { appendMessage(privacy.selectedModelProblem() || privacy.searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
+      // A remote conversation is not a saved set and no set privacy level
+      // gates it, so the saved-set submit gate applies only otherwise.
+      if (!isRemoteSelected() && !privacy.canSubmitChat()) { appendMessage(privacy.selectedModelProblem() || privacy.searchProblem() || 'Chat privacy is still loading.', 'error-message'); return; }
       const app = deps.getAppData();
       if (app && (app.autoplayTTS || deps.isVoiceModeActive())) {
         deps.primeDesktopTtsAudioFromGesture();
@@ -486,7 +533,9 @@
         pairIndex = deps.liveUserPairIndex($pendingUserMessage);
       } else {
         const $ghost = $('#chat-content .message.user-message').last();
-        if (CS.isGhostTurn({
+        // Remote turns are local-only too, but they are OpenCode's record,
+        // not a failed send: never drop them as a ghost.
+        if (!isRemoteSelected() && CS.isGhostTurn({
           attrLocalOnly: $ghost.attr('data-local-only'),
           computedLocalOnly: false
         })) {
@@ -513,6 +562,19 @@
       // Initiating set plus generation; the tracker sequence alone stays live
       // across a set switch.
       const chatBinding = ctx.captureChatBinding(seq);
+
+      if (isRemoteSelected()) {
+        sendRemoteMessage({
+          seq: seq,
+          chatBinding: chatBinding,
+          fullMessage: fullMessage,
+          message: message,
+          reuseLastUser: reuseLastUser,
+          $pendingUserMessage: $pendingUserMessage,
+          opts: opts
+        });
+        return;
+      }
 
       generationResponse('chat', {
         method: 'POST',
@@ -744,7 +806,194 @@
         });
     }
 
+    // Remote prompt: POST the plain-text stream endpoint and drive the same
+    // render/TTS machinery as durable chat. Turns stay local-only (nothing
+    // is saved or regenerated through history); client disconnect never
+    // aborts OpenCode — only stopRemote (abort route) does.
+    function sendRemoteMessage(ctxRemote) {
+      var seq = ctxRemote.seq;
+      var chatBinding = ctxRemote.chatBinding;
+      var fullMessage = ctxRemote.fullMessage;
+      var $pendingUserMessage = ctxRemote.$pendingUserMessage;
+      var opts = ctxRemote.opts || {};
+      var remoteId = remoteSessionId();
+      var started = false;
+      var $targetElement = null;
+
+      function live() { return isLiveChatRequest(seq) && isLiveConversation(chatBinding); }
+
+      if (typeof deps.onRemotePromptStart === 'function') {
+        try { deps.onRemotePromptStart(remoteId); } catch (e) {}
+      }
+      remoteFetch('/remote/sessions/' + encodeURIComponent(remoteId) + '/prompt', {
+        method: 'POST',
+        headers: deps.withCsrf({ 'Content-Type': 'application/json' }),
+        signal: chatRequests.signal(),
+        body: JSON.stringify({ message: ctxRemote.message != null ? ctxRemote.message : fullMessage })
+      }).then(function (response) {
+        if (!live()) {
+          try { if (response.body && typeof response.body.cancel === 'function') swallowCancel(response.body.cancel()); } catch (e) {}
+          return;
+        }
+        if (response.status === 401) throw new Error(deps.sessionExpiredSendMessage);
+        if (!response.ok) {
+          return response.text().then(function (t) { throw new Error(apiErrorText(t, 'Network response was not ok')); });
+        }
+        started = true;
+        $('#user-input').val('');
+        if (pendingImagePreview) { pendingImagePreview.remove(); pendingImagePreview = null; }
+        pendingImageData = null;
+        try { $('#image-input').val(''); } catch (e) {}
+
+        appendMessage(null, 'ai-message');
+        $targetElement = $('.ai-message:last-child');
+        liveStreamPlaybackSource = deps.bindMessagePlaybackSource($targetElement[0], { original: '', visible: '', boundSeq: seq });
+        if (deps.getAppData().autoplayTTS || deps.isVoiceModeActive()) {
+          const playBtn = $targetElement.find('.play-button')[0];
+          if (playBtn) deps.setTimeout(() => { if (live()) deps.playMessageTts(playBtn); }, 50);
+        }
+        deps.scrollToBottom();
+        const $messageTextElement = $targetElement.find('.ai-message-text');
+        const $thinkingContainerWrapper = $targetElement.find('.thinking-container');
+        const $thinkingContentElement = $targetElement.find('.thinking-content');
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        const streamState = deps.streamDecoder.createStreamState();
+        let hasWrittenToDOM = false;
+        let fullVisibleText = '';
+        let fullThinkingText = '';
+        let visibleDirty = false;
+        let thinkingDirty = false;
+        let originalDirty = false;
+        const frame = frameRenderer(function () {
+          if (!live()) return;
+          const nearBottom = deps.shouldStickChatToBottom();
+          if (originalDirty) {
+            const aiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
+            $targetElement.attr('data-original', aiOriginal);
+            deps.publishMessagePlaybackText($targetElement, aiOriginal, fullVisibleText);
+          }
+          if (visibleDirty) $messageTextElement.html(deps.renderMarkdown(fullVisibleText));
+          if (thinkingDirty) $thinkingContentElement.text(fullThinkingText);
+          visibleDirty = thinkingDirty = originalDirty = false;
+          if (nearBottom) deps.scrollToBottom();
+        });
+        function appendVisible(content) {
+          if (!content || !isLiveConversation(chatBinding)) return;
+          fullVisibleText += content; visibleDirty = true; frame.request(); hasWrittenToDOM = true; originalDirty = true;
+        }
+        function appendThinking(content) {
+          if (!content || !isLiveConversation(chatBinding)) return;
+          fullThinkingText += content;
+          $thinkingContainerWrapper.show();
+          $thinkingContainerWrapper.find('.toggle-thinking').show();
+          thinkingDirty = true; frame.request(); originalDirty = true;
+          if (!hasWrittenToDOM) { $messageTextElement.text(''); hasWrittenToDOM = true; }
+        }
+        function flushStreamRemainder() {
+          deps.streamDecoder.flushRemainder(streamState, { onVisible: appendVisible, onThinking: appendThinking });
+        }
+        function settleRemote() {
+          frame.flush();
+          // An empty reply (stream ended with no visible text) must never
+          // leave a stuck "Thinking…": show a short empty-reply notice.
+          if (!fullVisibleText.trim()) {
+            appendVisible('(empty reply from OpenCode)');
+          }
+          const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
+          $targetElement.attr('data-original', finalAiOriginal);
+          settleButtons($targetElement);
+          markRemoteLocalOnly($pendingUserMessage, $targetElement);
+          finishChatRequest(seq);
+          deps.finishMessagePlayback($targetElement);
+          if (typeof deps.onRemotePromptEnd === 'function') {
+            try { deps.onRemotePromptEnd(remoteId); } catch (e) {}
+          }
+        }
+        function readStream() {
+          return reader.read().then(function (result) {
+            if (!live()) {
+              frame.cancel();
+              try { if (typeof reader.cancel === 'function') swallowCancel(reader.cancel()); } catch (e) {}
+              return;
+            }
+            if (result.done) {
+              flushStreamRemainder();
+              settleRemote();
+              return;
+            }
+            const chunk = decoder.decode(result.value, { stream: true });
+            deps.streamDecoder.pushChunk(streamState, chunk, {
+              onVisible: appendVisible, onThinking: appendThinking,
+              stripConsoleDetail: true,
+              onConsoleDetail: function (detail) { try { deps.console.error(detail); } catch (e) {} }
+            });
+            if (deps.isDocumentHidden()) frame.flush();
+            return readStream();
+          }).catch(function (err) {
+            if (!live()) return;
+            settleButtons($targetElement);
+            try { deps.console.error('Remote stream read failed:', err); } catch (e) {}
+            flushStreamRemainder();
+            appendVisible('\n[Error] The response stream was interrupted.');
+            settleRemote();
+          });
+        }
+        readStream();
+      }).catch(function (error) {
+        if (!live()) return;
+        try { deps.console.error('Remote chat request failed:', error); } catch (e) {}
+        if (error && error.name === 'AbortError') {
+          const $lastAI = $('.ai-message:last-child');
+          $lastAI.find('.ai-message-text').append(' [Stopped]');
+          settleButtons($lastAI);
+          markRemoteLocalOnly($pendingUserMessage, $lastAI);
+          deps.finishMessagePlayback($lastAI);
+        } else {
+          const errText = error && error.message ? error.message : String(error);
+          if ($pendingUserMessage && $pendingUserMessage.length) {
+            deps.paintFailedAiTurn($pendingUserMessage, errText);
+            if (deps.isVoiceModeActive() && !opts.voiceRetried) {
+              sendMessage({ reuseLastUser: true, message: fullMessage, voiceRetried: true });
+              return;
+            }
+            markRemoteLocalOnly($pendingUserMessage, $pendingUserMessage.next && $pendingUserMessage.next('.message.ai-message'));
+          } else {
+            appendMessage(errText, 'error-message');
+          }
+        }
+        finishChatRequest(seq);
+      });
+    }
+
+    // Explicit remote abort (Stop / voice barge-in while remote selected).
+    async function stopRemote() {
+      const remoteId = remoteSessionId();
+      if (!remoteId) return;
+      try {
+        await requestPlain('/remote/sessions/' + encodeURIComponent(remoteId) + '/abort', {
+          method: 'POST',
+          headers: deps.withCsrf({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({})
+        });
+      } catch (e) { /* abort is best-effort; the stream ends on done/error/close */ }
+    }
+
+    // Voice amend while remote selected: amend-by-regenerate cannot rewrite
+    // an OpenCode turn, so send the amended text as a fresh remote prompt
+    // instead of calling /regenerate (smallest correct option).
+    function amendRemoteTurn($user, finalText) {
+      if (!$user || !$user.length) return false;
+      sendMessage({ reuseLastUser: false, message: String(finalText || '') });
+      return true;
+    }
+
     return {
+      sendRemoteMessage: sendRemoteMessage,
+      stopRemote: stopRemote,
+      amendRemoteTurn: amendRemoteTurn,
+      isRemoteSelected: isRemoteSelected,
+      remoteSessionId: remoteSessionId,
       beginChatRequest: beginChatRequest,
       finishChatRequest: finishChatRequest,
       settleForSetSwitch: settleForSetSwitch,

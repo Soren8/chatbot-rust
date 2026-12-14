@@ -76,7 +76,17 @@ impl XaiProvider {
         })
     }
 
-    fn resolve_api_key(&self) -> String {
+    /// Configured base URL without a trailing slash, or the public xAI API
+    /// when empty.
+    pub(crate) fn resolved_base_url(&self) -> &str {
+        if self.base_url.is_empty() {
+            "https://api.x.ai/v1"
+        } else {
+            self.base_url.trim_end_matches('/')
+        }
+    }
+
+    pub(crate) fn resolve_api_key(&self) -> String {
         if let Some(key) = &self.api_key {
             return key.clone();
         }
@@ -155,14 +165,7 @@ impl XaiProvider {
 
         debug!(xai_zdr = self.xai_zdr, "sending xAI request");
 
-        // Ensure base_url is correct. If it's missing or empty, default to https://api.x.ai/v1
-        let base = if self.base_url.is_empty() {
-            "https://api.x.ai/v1"
-        } else {
-            self.base_url.trim_end_matches('/')
-        };
-        
-        let url = format!("{}/responses", base);
+        let url = format!("{}/responses", self.resolved_base_url());
         let client = self.client.clone();
         let expect_zdr = self.xai_zdr;
 
@@ -352,6 +355,35 @@ mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn audit_generation_xai_resolved_base_url_defaults_when_empty() {
+        let provider = |base_url: &str| {
+            XaiProvider::new_owned(
+                &ProviderConfig {
+                    privacy_level: chatbot_core::config::PrivacyLevel::default_destination(),
+                    provider_name: "test".into(),
+                    provider_type: "xai".into(),
+                    tier: None,
+                    model_name: "test-model".into(),
+                    context_size: None,
+                    base_url: base_url.into(),
+                    api_key: None,
+                    allowed_providers: vec![],
+                    request_timeout: None,
+                    rate_limit_retries: None,
+                    rate_limit_max_wait_secs: None,
+                    search: true,
+                    xai_search: false,
+                    xai_zdr: false,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(provider("").resolved_base_url(), "https://api.x.ai/v1");
+        assert_eq!(provider("http://lan:8080/v1/").resolved_base_url(), "http://lan:8080/v1");
+    }
 
     async fn stream_body(body: &'static str) -> Vec<Result<String>> {
         use axum::{body::Body, http::StatusCode, response::Response, routing::post, Router};

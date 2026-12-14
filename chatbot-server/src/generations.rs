@@ -8,12 +8,12 @@ use std::{
 use axum::{
     body::{to_bytes, Body},
     extract::{Path, Query},
-    http::{header, Request, Response, StatusCode},
+    http::{header, HeaderValue, Request, Response, StatusCode},
 };
 use bytes::Bytes;
 use chatbot_core::{
     operation_receipt::{Receipt, ReceiptClock, ReceiptOutcome, SystemReceiptClock},
-    session::FinalizeOutcome,
+    session::{FinalizeOutcome, PreparePolicyError},
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,11 @@ use crate::{
 };
 
 const BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Bound on waiting for a stopped generation of the same chat session to
+/// release that session's generation lock. Stop is observed at the worker's
+/// next poll and the partial save is synchronous, so this is one default
+/// heartbeat of headroom, well inside clients' admission read timeouts.
+const STOP_SETTLE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub struct GenerationTiming {
@@ -130,10 +135,13 @@ impl State {
 }
 struct Generation {
     owner: String,
+    session_id: String,
     set_id: String,
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
     stop: watch::Sender<bool>,
+    /// Set once the worker settled, after it released the session lock.
+    settled: watch::Sender<bool>,
 }
 impl Generation {
     fn descriptor(&self) -> Descriptor {
@@ -239,6 +247,14 @@ impl GenerationRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .insert(owner, receipt, ());
     }
+    /// Drops every owner's receipts that are expired at `now`, so idle owners
+    /// do not wait for the next insert's sweep.
+    pub(crate) fn purge_expired_receipts(&self, now: u64) -> usize {
+        self.receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_expired(now)
+    }
     #[cfg(test)]
     fn stored(&self, owner: &str) -> usize {
         self.receipts.lock().unwrap().stored(owner)
@@ -264,6 +280,32 @@ impl GenerationRegistry {
             })
             .collect()
     }
+    /// Unsettled generations holding this chat session's generation lock,
+    /// whatever their set. An account's chat session is keyed by username, so
+    /// this spans all of its devices.
+    fn session_running(&self, owner: &str, session_id: &str) -> Vec<Arc<Generation>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|g| g.owner == owner && g.session_id == session_id)
+            .filter(|g| !g.state.lock().unwrap_or_else(|e| e.into_inner()).settled)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Retriable rejection while an earlier generation still holds this chat
+/// session's generation lock.
+fn generation_busy() -> Response<Body> {
+    let mut response = json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"generation_busy"}),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
 }
 
 fn json_response(status: StatusCode, value: impl Serialize) -> Response<Body> {
@@ -277,6 +319,13 @@ fn json_response(status: StatusCode, value: impl Serialize) -> Response<Body> {
         .expect("valid response")
 }
 fn owner(services: &AppServices, request: &Request<Body>, csrf: bool) -> Result<String, HttpError> {
+    owner_and_session(services, request, csrf).map(|(owner, _)| owner)
+}
+fn owner_and_session(
+    services: &AppServices,
+    request: &Request<Body>,
+    csrf: bool,
+) -> Result<(String, String), HttpError> {
     let cookie = crate::request_context::extract_cookie(request.headers());
     if csrf
         && !services
@@ -299,20 +348,21 @@ fn owner(services: &AppServices, request: &Request<Body>, csrf: bool) -> Result<
         "generations::identity",
     )?;
     let session = context.session();
-    if let Some(username) = &session.username {
+    let owner = if let Some(username) = &session.username {
         services
             .chat()
             .validate_encryption_key_for_user(username, context.unverified_encryption_key())
             .map_err(crate::http_error::map_encryption_key_validation_err)?;
-        Ok(format!("user:{username}"))
+        format!("user:{username}")
     } else {
-        Ok(format!("guest:{}", session.session_id))
-    }
+        format!("guest:{}", session.session_id)
+    };
+    Ok((owner, session.session_id.clone()))
 }
 
 pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response<Body>, HttpError> {
     let services = AppServices::from_extensions(request.extensions());
-    let owner = owner(&services, &request, true)?;
+    let (owner, session_id) = owner_and_session(&services, &request, true)?;
     let (mut parts, body) = request.into_parts();
     let bytes = to_bytes(body, 5 * 1024 * 1024)
         .await
@@ -357,6 +407,22 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
             json!({"error":"generation_active", "generation":active}),
         ));
     }
+    // A generation for another set holds this chat session's lock: stop it
+    // exactly as an explicit Stop does and admit once it has settled.
+    for active in registry.session_running(&owner, &session_id) {
+        active.stop.send_replace(true);
+        let mut settled = active.settled.subscribe();
+        let released = tokio::time::timeout(STOP_SETTLE_WAIT, settled.wait_for(|done| *done))
+            .await
+            .is_ok();
+        if !released {
+            tracing::warn!(
+                generation_id = %active.descriptor().generation_id,
+                "stopped generation did not settle before admission"
+            );
+            return Ok(generation_busy());
+        }
+    }
     let feedback = GenerationFeedback {
         expected_version,
         base_version: Arc::new(Mutex::new(0)),
@@ -372,6 +438,11 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
     } {
         Ok(response) => response,
         Err(error) => {
+            if error.0 == StatusCode::TOO_MANY_REQUESTS
+                && error.1.0["error"] == PreparePolicyError::Busy.message()
+            {
+                return Ok(generation_busy());
+            }
             if error.0 == StatusCode::BAD_REQUEST || error.0 == StatusCode::CONFLICT {
                 if let Some(operation) = &operation { registry.record(&owner, operation, error.0, &error.1.0); }
             }
@@ -389,8 +460,10 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
     };
     let (events, _) = broadcast::channel(256);
     let (stop, _) = watch::channel(false);
+    let (settled, _) = watch::channel(false);
     let generation = Arc::new(Generation {
         owner: owner.clone(),
+        session_id,
         set_id,
         state: Mutex::new(State {
             descriptor: descriptor.clone(),
@@ -401,6 +474,7 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
         }),
         events,
         stop,
+        settled,
     });
     registry
         .entries
@@ -411,12 +485,7 @@ pub(crate) async fn admit(request: Request<Body>, kind: &str) -> Result<Response
         registry.record(&owner, &operation, StatusCode::ACCEPTED, &descriptor);
     }
     generation.emit("status", "running");
-    tokio::spawn(worker(
-        registry.clone(),
-        generation.clone(),
-        response.into_body(),
-        feedback,
-    ));
+    spawn_worker(registry.clone(), generation.clone(), response.into_body(), feedback);
     Ok(event_response(generation, registry.timing.heartbeat, 0, StatusCode::ACCEPTED))
 }
 
@@ -430,7 +499,7 @@ impl EventText {
         self.pending.push_str(text);
         loop {
             let tags: &[&str] = if self.thinking {
-                &["</think>", "</thinking>"]
+                &["</think>", "</thinking>", "[BEGIN FINAL RESPONSE]"]
             } else {
                 &["<think>", "<thinking>"]
             };
@@ -450,7 +519,8 @@ impl EventText {
             let held = if end {
                 0
             } else {
-                (1..=self.pending.len().min(10))
+                let longest = tags.iter().map(|tag| tag.len()).max().unwrap_or(0);
+                (1..=self.pending.len().min(longest))
                     .filter(|len| {
                         self.pending.is_char_boundary(self.pending.len() - len)
                             && tags.iter().any(|tag| {
@@ -468,6 +538,33 @@ impl EventText {
             break;
         }
     }
+}
+
+fn spawn_worker(
+    registry: Arc<GenerationRegistry>,
+    generation: Arc<Generation>,
+    body: Body,
+    feedback: GenerationFeedback,
+) {
+    let task = tokio::spawn(worker(registry.clone(), generation.clone(), body, feedback));
+    tokio::spawn(async move {
+        let Err(err) = task.await else { return };
+        tracing::error!(?err, "generation worker ended abnormally; settling as failed");
+        let settled = generation.state.lock().unwrap_or_else(|e| e.into_inner()).settled;
+        if !settled {
+            generation.emit("ended", "failed");
+            let mut state = generation.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.descriptor.state = "failed".into();
+            state.settled = true;
+        }
+        generation.settled.send_replace(true);
+        tokio::time::sleep(registry.timing.grace).await;
+        registry
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&generation.descriptor().generation_id);
+    });
 }
 
 async fn worker(
@@ -525,6 +622,7 @@ async fn worker(
         state.descriptor.state = terminal.into();
         state.settled = true;
     }
+    generation.settled.send_replace(true);
     tokio::time::sleep(registry.timing.grace).await;
     registry
         .entries
@@ -625,7 +723,8 @@ fn event_response(generation: Arc<Generation>, heartbeat: Duration, after: u64, 
                 event = receiver.recv() => match event {
                     Ok(event) if event.seq > cursor => { cursor = event.seq; yield Ok(line(&event)); }
                     Ok(_) => {}
-                    Err(_) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = timer.tick() => { yield Ok(Bytes::from_static(b"{\"type\":\"heartbeat\"}\n")); }
             }
@@ -650,6 +749,7 @@ fn line(event: &Event) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chatbot_core::operation_receipt::RECEIPT_TTL_SECS;
 
     fn state_with(seqs: std::ops::RangeInclusive<u64>) -> State {
         let mut state = State {
@@ -671,6 +771,21 @@ mod tests {
             "/chat",
             &json!({}),
         )
+    }
+
+    #[test]
+    fn audit_r3_purge_drops_expired_generation_receipts_of_absent_owners() {
+        let registry = GenerationRegistry::default();
+        let now = SystemReceiptClock.now_secs();
+        registry.record("user:live", &op(1), StatusCode::ACCEPTED, json!({"generation_id":"g"}));
+        let expired = Receipt::new(&op(2), ReceiptOutcome::Applied, 202, b"{}".to_vec(), now - RECEIPT_TTL_SECS);
+        registry.receipts.lock().unwrap().insert("guest:gone", expired, ());
+        assert_eq!(registry.stored("guest:gone"), 1);
+
+        assert_eq!(registry.purge_expired_receipts(now), 1);
+        assert_eq!(registry.stored("guest:gone"), 0);
+        assert_eq!(registry.receipts.lock().unwrap().owner_count(), 1, "absent owner must leave memory");
+        assert!(registry.replay("user:live", &op(1)).unwrap().is_some(), "receipt within TTL still replays");
     }
 
     #[test]
@@ -708,6 +823,129 @@ mod tests {
         assert!(state.events_after(u64::MAX - 5).is_empty());
     }
 
+    fn audit_generation_fixture(id: &str) -> Arc<Generation> {
+        let (events, _) = broadcast::channel(256);
+        let (stop, _) = watch::channel(false);
+        let (settled, _) = watch::channel(false);
+        Arc::new(Generation {
+            owner: "guest:g".into(),
+            session_id: "g".into(),
+            set_id: String::new(),
+            state: Mutex::new(State {
+                descriptor: Descriptor { generation_id: id.into(), state: "running".into(), base_version: 0 },
+                events: VecDeque::new(),
+                bytes: 0,
+                seq: 0,
+                settled: false,
+            }),
+            events,
+            stop,
+            settled,
+        })
+    }
+
+    #[tokio::test]
+    async fn worker_panic_releases_admission_waiting_on_settle() {
+        let registry = Arc::new(GenerationRegistry {
+            timing: GenerationTiming {
+                heartbeat: Duration::from_millis(10),
+                deadline: Duration::from_secs(60),
+                grace: Duration::from_secs(60),
+            },
+            ..GenerationRegistry::default()
+        });
+        let generation = audit_generation_fixture("panicking-waited");
+        registry.entries.lock().unwrap().insert("panicking-waited".into(), generation.clone());
+        let mut settled = generation.settled.subscribe();
+        let feedback = GenerationFeedback {
+            expected_version: 0,
+            base_version: Arc::new(Mutex::new(0)),
+            outcome: Arc::new(Mutex::new(None)),
+            provider_failed: Arc::new(Mutex::new(false)),
+        };
+        let body = Body::from_stream(async_stream::stream! {
+            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"partial"));
+            panic!("injected provider stream panic");
+        });
+        spawn_worker(registry.clone(), generation.clone(), body, feedback);
+
+        tokio::time::timeout(Duration::from_secs(2), settled.wait_for(|done| *done))
+            .await
+            .expect("a panicked worker must signal settled so admission stops waiting")
+            .expect("settled sender alive");
+        assert!(
+            registry.session_running("guest:g", "g").is_empty(),
+            "the panicked generation no longer blocks its session"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_generation_worker_panic_settles_failed_and_frees_set() {
+        let registry = Arc::new(GenerationRegistry {
+            timing: GenerationTiming {
+                heartbeat: Duration::from_millis(10),
+                deadline: Duration::from_secs(60),
+                grace: Duration::from_millis(50),
+            },
+            ..GenerationRegistry::default()
+        });
+        let generation = audit_generation_fixture("panicking");
+        registry.entries.lock().unwrap().insert("panicking".into(), generation.clone());
+        let feedback = GenerationFeedback {
+            expected_version: 0,
+            base_version: Arc::new(Mutex::new(0)),
+            outcome: Arc::new(Mutex::new(None)),
+            provider_failed: Arc::new(Mutex::new(false)),
+        };
+        let body = Body::from_stream(async_stream::stream! {
+            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"partial"));
+            panic!("injected provider stream panic");
+        });
+        spawn_worker(registry.clone(), generation.clone(), body, feedback);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !generation.state.lock().unwrap_or_else(|e| e.into_inner()).settled {
+            assert!(tokio::time::Instant::now() < deadline, "panicked generation never settled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(generation.descriptor().state, "failed");
+        assert!(registry.running("guest:g", "").is_empty(), "a new turn on the set is admitted");
+        let events: Vec<_> = generation.state.lock().unwrap().events.iter().map(|e| (e.kind.clone(), e.text.clone())).collect();
+        assert!(events.contains(&("ended".into(), "failed".into())), "viewers see a terminal event: {events:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(registry.entries.lock().unwrap().is_empty(), "removed after the grace period");
+    }
+
+    #[tokio::test]
+    async fn audit_generation_lagged_viewer_keeps_receiving() {
+        let generation = audit_generation_fixture("lagged");
+        let response = event_response(generation.clone(), Duration::from_secs(60), 0, StatusCode::OK);
+        for _ in 0..300 {
+            generation.emit("delta", "x");
+        }
+        let mut stream = response.into_body().into_data_stream();
+        let mut last = 0;
+        while last < 300 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("replay frame")
+                .expect("stream open")
+                .unwrap();
+            for line in std::str::from_utf8(&frame).unwrap().lines() {
+                last = serde_json::from_str::<Value>(line).unwrap()["seq"].as_u64().unwrap_or(last);
+            }
+        }
+        generation.emit("delta", "after lag");
+        let frame = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("event after lag")
+            .expect("a lagged viewer must stay connected")
+            .unwrap();
+        let event: Value = serde_json::from_slice(frame.trim_ascii_end()).unwrap();
+        assert_eq!(event["seq"], 301);
+        assert_eq!(event["text"], "after lag");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn admission_serializes_each_owner_independently() {
         let registry = GenerationRegistry::default();
@@ -719,5 +957,85 @@ mod tests {
         drop(held);
         let again = tokio::time::timeout(Duration::from_millis(50), registry.admission_lock("user:a")).await;
         assert!(again.is_ok(), "released owner admits again");
+    }
+
+    const AUDIT_R2_MARKER: &str = "[BEGIN FINAL RESPONSE]";
+
+    fn audit_r2_think_project(chunks: &[&str]) -> Vec<(String, String)> {
+        let generation = audit_generation_fixture("think");
+        let mut text = EventText::default();
+        for chunk in chunks {
+            text.push(&generation, chunk, false);
+        }
+        text.push(&generation, "", true);
+        let state = generation.state.lock().unwrap();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for event in &state.events {
+            match out.last_mut() {
+                Some((kind, text)) if *kind == event.kind => text.push_str(&event.text),
+                _ => out.push((event.kind.clone(), event.text.clone())),
+            }
+        }
+        out
+    }
+
+    fn audit_r2_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect()
+    }
+
+    #[test]
+    fn audit_r2_think_whole_marker_closes_thinking() {
+        let whole = format!("<think>reason{AUDIT_R2_MARKER}answer");
+        assert_eq!(
+            audit_r2_think_project(&[&whole]),
+            audit_r2_pairs(&[("thinking", "reason"), ("delta", "answer")])
+        );
+    }
+
+    #[test]
+    fn audit_r2_think_marker_split_at_every_offset_matches_unsplit() {
+        let whole = format!("<think>reason{AUDIT_R2_MARKER}answer");
+        let expected = audit_r2_pairs(&[("thinking", "reason"), ("delta", "answer")]);
+        assert_eq!(audit_r2_think_project(&[&whole]), expected);
+        let start = whole.find(AUDIT_R2_MARKER).unwrap();
+        for split in start..=start + AUDIT_R2_MARKER.len() {
+            let (a, b) = whole.split_at(split);
+            assert_eq!(audit_r2_think_project(&[a, b]), expected, "split at byte {split}");
+        }
+        let chars: Vec<String> = whole.chars().map(String::from).collect();
+        let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+        assert_eq!(audit_r2_think_project(&chars), expected, "one character per chunk");
+    }
+
+    #[test]
+    fn audit_r2_think_partial_marker_prefix_stays_thinking_text() {
+        assert_eq!(
+            audit_r2_think_project(&["<think>a[BEGIN FINAL", " RESP done"]),
+            audit_r2_pairs(&[("thinking", "a[BEGIN FINAL RESP done")])
+        );
+        assert_eq!(
+            audit_r2_think_project(&["<think>a[BEGIN FINAL RESPONSE"]),
+            audit_r2_pairs(&[("thinking", "a[BEGIN FINAL RESPONSE")]),
+            "an unfinished marker at end of stream is flushed as thinking"
+        );
+        assert_eq!(
+            audit_r2_think_project(&["<think>a[begin final response]b"]),
+            audit_r2_pairs(&[("thinking", "a[begin final response]b")]),
+            "matching is case-sensitive like core and the client"
+        );
+    }
+
+    #[test]
+    fn audit_r2_think_marker_outside_thinking_passes_through() {
+        let text = format!("hi {AUDIT_R2_MARKER} there");
+        assert_eq!(audit_r2_think_project(&[&text]), audit_r2_pairs(&[("delta", text.as_str())]));
+    }
+
+    #[test]
+    fn audit_r2_think_close_tag_behaviour_unchanged() {
+        let expected = audit_r2_pairs(&[("delta", "pre"), ("thinking", "r"), ("delta", "ans")]);
+        assert_eq!(audit_r2_think_project(&["pre<think>r</think>ans"]), expected);
+        assert_eq!(audit_r2_think_project(&["pre<thi", "nk>r</th", "ink>ans"]), expected);
+        assert_eq!(audit_r2_think_project(&["pre<thinking>r</thinking>ans"]), expected);
     }
 }

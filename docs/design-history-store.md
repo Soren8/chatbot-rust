@@ -227,7 +227,7 @@ Default set: fixed well-known `set_id` is **not** derived from the string `"defa
 
 Single DB file: `{HOST_DATA_DIR}/history/redb` (or `data/history.redb`). One process, one writer (Axum single binary — matches current deploy).
 
-**File-format compatibility:** redb 4 only opens format v3. On `HistoryService` / `RedbHistoryStore::open`, if the file is still v2 (redb 2.x default), startup runs an in-place upgrade via the pinned `redb` 2.6 crate (`Database::upgrade`) before reopening with redb 4. No operator step is required; data (including AEAD blobs) is preserved.
+**File-format compatibility:** redb 5 only opens format v3. On `HistoryService` / `RedbHistoryStore::open`, if the file is still v2 (redb 2.x default), startup runs an in-place upgrade via the pinned `redb` 2.6 crate (`Database::upgrade`) before reopening with redb 5. No operator step is required; data (including AEAD blobs) is preserved.
 
 ```text
 // Pseudocode table layout
@@ -346,7 +346,7 @@ Rules:
 2. `regenerate_prepare` **must not** remove pairs from any durable or shared cache. It computes `context.history = capture.history[..index]` for the model only; full `capture.history` retained for commit/rollback.
 3. `regenerate_finalize` commits via the named `HistoryService::commit_regenerate` operation with CAS; snapshot writes are internal to the store.
 4. Mid-stream `load_set` in another tab updates a **different** cache key `(user, other_set_id)` and must not alter the in-flight `PrepareCapture`.
-5. Session lock (existing `SessionEntry::try_lock` → 429) remains for single-stream-per-session UX, but correctness does not depend on it alone—CAS does.
+5. Session lock (existing `SessionEntry::try_lock`) remains for single-stream-per-session UX; durable admission stops the holder instead of refusing, and only non-durable requests see its 429. Either way, correctness does not depend on it alone—CAS does.
 
 ### Session cache redesign
 
@@ -367,7 +367,7 @@ The implemented `SetCache` holds plaintext `Arc<LogicalSnapshot>` values, with T
 | `POST /chat` | `set_name` | `set_id` (+ optional `expected_version`); respond with `new_version` if practical (trailer/event) or client re-lists |
 | `POST /regenerate` | `set_name`, `pair_index` | `set_id`, `pair_index`, `expected_version`; non-destructive prepare |
 | `POST /load_set` | `set_name` → replace session | `set_id` → load snapshot; return history + `version`; update cache slot only |
-| `GET /get_sets` | names from decrypted map | list via `HistoryService`; include `set_id`, `version`, `name` |
+| `GET /get_sets` | names from decrypted map | list via `HistoryService`; include `set_id`, `version`, `name`, `created` |
 | `POST /create_set` | name only | create → return `set_id`, `version` |
 | `POST /delete_set` / rename | by name | by `set_id` + `expected_version` |
 | `POST /delete_message` | session history RMW + store | `HistoryService::delete_pair` with CAS + content match |
@@ -392,7 +392,10 @@ An inline system prompt on durable chat/regenerate admission is applied only aft
 ### Concurrency & locking
 
 - **redb write transactions** serialize commits; CAS provides logical multi-tab safety.
-- **Session generate lock** keeps one active stream per HTTP session (UX / provider cost).
+- **One read transaction per store read:** the manifest AAD binds the set version, so snapshots, pages, pairs and images each read meta, policy, manifest and content from a single redb read transaction. A concurrent commit or chunk migration cannot mix versions or surface as a spurious `DecryptFailed`/`NotFound`.
+- **`HistoryService::load`** materializes the cached logical snapshot in a new read transaction; if the set's version has moved since, it returns the current commit loaded whole from that transaction (uncached), so pair text and images never come from different versions.
+- **Commit and privacy-change pre-reads** (meta, policy, manifest, header, unchanged pairs) share one read transaction taken outside the write lock; the CAS in the write transaction reports a racing commit as a version conflict.
+- **Session generate lock** keeps one active stream per account (keyed by username, so across devices) or per guest session. A durable send to another set stops the generation holding it and is admitted once that one has settled.
 - **No file locks** on `sets.json` after cutover.
 - Single-node Docker: one `webserver` process opens DB; do not run two writers on the same data volume.
 
@@ -501,15 +504,15 @@ Details:
 
 Chunked sets use redb schema 3 and `BlobFormat::AeadChunkedV2`. `SETS_META` keeps plaintext ownership, timestamps, default flag, CAS version, format, and format-2 `header_generation` / `pair_count` (the latter is only a hint). `SETS_HEADER` and `SETS_MANIFEST` use `set_id` keys; `PAIR_BLOBS`, `IMAGE_BLOBS`, and `THUMB_BLOBS` use `set_id || stable UUID` keys. `SETS_NAME` separately seals the display name; `SETS_POLICY` seals the canonical privacy level (format-versioned policy record). Legacy `SETS_BLOB` remains readable for formats 0/1 and is removed when the set becomes chunked.
 
-The sealed header contains memory and system prompt. The sealed manifest contains ordered pair IDs, pair generations, and each pair’s image IDs. Each pair blob contains user/assistant text, with image references rather than embedded image bytes; image and thumbnail blobs hold MIME plus raw bytes. Image/thumb plaintext uses `u16` little-endian MIME length, MIME UTF-8, then bytes; all ciphertext is nonce (12 bytes) plus AES-GCM ciphertext/tag. Format-2 pair writes normalize image payloads to references; image thumbs are generated at write time (384px maximum edge, JPEG quality 70).
+The sealed header contains memory and system prompt. The sealed manifest contains ordered pair IDs, pair generations, and each pair’s image IDs. Each pair blob contains user/assistant text, with image references rather than embedded image bytes; image and thumbnail blobs hold MIME plus raw bytes. Image/thumb plaintext uses `u16` little-endian MIME length, MIME UTF-8, then bytes; all ciphertext is nonce (12 bytes) plus AES-GCM ciphertext/tag. Format-2 pair writes normalize image payloads to references; image thumbs are generated at write time (384px maximum edge, JPEG quality 70). Decoding for thumbnails and for the resized images sent to models applies the image's EXIF orientation.
 
 AAD binds user, set, blob kind, and stable identity: header uses header generation; manifest uses the full little-endian `u64` set version; pairs use pair ID and generation; images and thumbnails use image ID. Names and policies have distinct AAD kinds. HKDF-SHA256 derives the AES-256-GCM key from the request key. History API operations commit changes through atomic redb transactions with ownership and expected-version checks. Payload changes reseal the manifest and advance the set version; unchanged pair/image ciphertext is retained. Header edits advance header generation. A plaintext snapshot cache with TTL, capacity and byte-budget eviction holds shared `Arc<LogicalSnapshot>` values; it is process-local and non-authoritative.
 
-The first authenticated payload operation on a format-0/1 set takes its per-set migration lock, reads and splits `SETS_BLOB`, then writes header, manifest, pair/image/thumb rows, format-2 metadata, and removes `SETS_BLOB` atomically in one redb write transaction. Listing sets does not trigger this migration. Failure leaves the old representation intact. New data is chunked by subsequent mutations.
+The first authenticated payload operation on a format-0/1 set takes its per-set migration lock, reads and splits `SETS_BLOB`, then writes header, manifest, pair/image/thumb rows, format-2 metadata, and removes `SETS_BLOB` atomically in one redb write transaction. Listing sets does not trigger this migration. Failure leaves the old representation intact. New data is chunked by subsequent mutations. Migration keeps the set version, so a privacy change or whole-blob commit prepared against format 0/1 also checks the stored `blob_format` at commit and returns a version conflict when the set was migrated in between.
 
 Chunked `load_page` opens header, manifest, and only the requested pair range. `limit`/`before` use the shared history-page rules (default 40, maximum 200); `history_total` comes from the manifest. With thumbnails enabled, pair images are deferred for the client’s thumbnail requests; otherwise full images for the page are materialized. `load_pair` opens one pair and its image payloads; `/history_pair` can also request an individual image. `/history_image/{set}/{version}/{pair}/{image}` loads one image, or `?size=thumb` loads the stored thumbnail (falling back to resizing the full image if the thumb row is absent). The URL version is a browser cache key, not CAS. Materialization replaces missing image references with `[IMAGE:unavailable]`, never exposing internal `img:` references on the wire. Compatibility `load()` materializes the full history; guests remain RAM-only.
 
-Pair removal and replacement delete the set's own media rows referenced by the prior manifest; set deletion attempts a set-prefix range cleanup after removing the set metadata. There is no separate background orphan collector, and the post-delete range cleanup is best-effort.
+Pair removal and replacement delete the set's own media rows referenced by the prior manifest. Set deletion removes the set metadata, releases its held references and range-deletes its set-prefix chunk rows in the same write transaction; if the chunk cleanup fails, the delete fails and the set is kept. There is no separate background orphan collector.
 
 ### Copy-on-write forks
 
@@ -667,7 +670,7 @@ Alerting (ops, single-node): process crash loops; disk full on `data/`; elevated
 ## Not implemented
 
 - Multi-instance shared database/session storage; deployment remains single-node.
-- Background collection of orphaned chunk/media rows; set-prefix cleanup after deletion is best-effort.
+- Background collection of orphaned chunk/media rows.
 
 ---
 

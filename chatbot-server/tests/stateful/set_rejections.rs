@@ -15,10 +15,9 @@ use serde_json::{json, Value};
 use std::fs;
 use tower::ServiceExt;
 
-async fn setup() -> (axum::Router, String, String, String, common::TestWorkspace) {
+async fn setup(username: &str) -> (axum::Router, String, String, String, common::TestWorkspace) {
     std::env::set_var("SECRET_KEY", "set_rejections_secret");
     let workspace = common::TestWorkspace::with_openai_provider();
-    let username = "rejectuser";
     let password = "Sup3rS3cret!";
     let hashed = hash(password, DEFAULT_COST).unwrap();
     fs::write(
@@ -134,7 +133,7 @@ async fn post(
 #[tokio::test]
 async fn create_rejects_invalid_and_existing_names() {
     let _guard = common::test_lock();
-    let (app, cookie, csrf, key, _workspace) = setup().await;
+    let (app, cookie, csrf, key, _workspace) = setup("rejectcreate").await;
     for name in ["bad/name", "default"] {
         let (status, body) = post(
             &app,
@@ -156,7 +155,7 @@ async fn create_rejects_invalid_and_existing_names() {
 #[tokio::test]
 async fn delete_rejects_unknown_default_and_invalid_names() {
     let _guard = common::test_lock();
-    let (app, cookie, csrf, key, _workspace) = setup().await;
+    let (app, cookie, csrf, key, _workspace) = setup("rejectdelete").await;
     for name in ["missing", "default", "bad/name"] {
         let (status, body) = post(
             &app,
@@ -182,7 +181,7 @@ async fn delete_rejects_unknown_default_and_invalid_names() {
 #[tokio::test]
 async fn rename_rejects_invalid_existing_and_unknown_names() {
     let _guard = common::test_lock();
-    let (app, cookie, csrf, key, _workspace) = setup().await;
+    let (app, cookie, csrf, key, _workspace) = setup("rejectrename").await;
     for (old, new) in [
         ("default", "bad/name"),
         ("default", "default"),

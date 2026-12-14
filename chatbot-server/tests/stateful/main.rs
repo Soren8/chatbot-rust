@@ -17,10 +17,17 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-mod agent_connection_receipts;
-mod agent_connections;
+mod audit_http;
+mod audit_sets;
+mod audit_generation;
+mod audit_ratelimit;
+mod audit_followup;
+mod audit_r2_server;
+mod audit_r3_enc_key;
+mod audit_tests_rate_paths;
 mod auth_hash_offload;
 mod auth_rejections;
+mod busy_generation_reconnect;
 mod chat;
 mod chat_route_rejections;
 mod client_derivation;

@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('phase3_client_characterization');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -81,4 +82,4 @@ async function runQueue(kind, voiceMode) {
   await runQueue('stream', false);
   await runQueue('fixed', true);
   await runQueue('stream', true);
-})().catch(err => { console.error(err); process.exitCode = 1; });
+})().then(done).catch(err => { console.error(err); process.exitCode = 1; });

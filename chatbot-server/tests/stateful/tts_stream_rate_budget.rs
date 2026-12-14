@@ -166,8 +166,17 @@ async fn tts_stream_and_cancel_do_not_consume_the_per_user_budget() {
 
     // Only the POSTs counted: the remaining budget admits exactly 60 in total.
     for extra in SENTENCES..PER_USER_BUDGET as usize {
-        let status = post_tts(&app, &cookie, &csrf, &format!("Extra {extra}.")).await.status();
-        assert_eq!(status, StatusCode::OK, "POST /tts {extra} within budget");
+        let response = post_tts(&app, &cookie, &csrf, &format!("Extra {extra}.")).await;
+        assert_eq!(response.status(), StatusCode::OK, "POST /tts {extra} within budget");
+        // Cancel so unsynthesized tokens stay under the per-owner cap.
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+        let cancel =
+            send(&app, Method::DELETE, format!("/tts_stream/{token}"), &cookie, &csrf).await;
+        assert_eq!(cancel, StatusCode::NO_CONTENT, "DELETE /tts_stream for extra {extra}");
     }
     let over = post_tts(&app, &cookie, &csrf, "One too many.").await.status();
     assert_eq!(over, StatusCode::TOO_MANY_REQUESTS, "POST /tts past the budget is limited");

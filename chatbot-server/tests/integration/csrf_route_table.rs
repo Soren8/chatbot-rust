@@ -5,8 +5,10 @@
 //! POST/PATCH/DELETE route in `chatbot-server/src/lib.rs` needs a row here
 //! (axum cannot list a router's routes, so the table cannot be derived).
 //! Each row also sends the same request with the session's own token and
-//! requires a different response, which proves the route exists and that the
-//! rejection came from the CSRF check rather than from the body or the auth.
+//! requires it to be admitted past the CSRF check: the route exists, the
+//! response is not the CSRF rejection and not a server error (a 502 from an
+//! unreachable fixture backend is allowed), which proves the rejection came
+//! from the CSRF check rather than from the body or the auth.
 
 use std::{collections::BTreeMap, collections::HashMap, path::Path, sync::Arc};
 
@@ -17,7 +19,6 @@ use axum::{
 };
 use chatbot_core::{
     account_service::AccountService,
-    agent_connections::ConnectionService,
     config::{PrivacyLevel, ProviderConfig},
     config_source::ConfigSource,
     enc_key::EncryptionKey,
@@ -33,7 +34,8 @@ use tower::ServiceExt;
 
 use crate::common;
 
-const KEY: &str = "csrf-table-user-key";
+/// Fernet-format key (base64url of 32 bytes), as clients derive them.
+const KEY: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
 const PASSWORD: &str = "csrf-table-password";
 const STT_BOUNDARY: &str = "csrf-table-boundary";
 
@@ -84,15 +86,6 @@ fn routes() -> Vec<Route> {
     vec![
         Route { method: "POST", path: "/generations/abc/stop", transport: Transport::Json, body: empty, rejection: CSRF_401 },
         Route { method: "POST", path: "/reset_chat", transport: Transport::Json, body: set_body, rejection: CSRF_401 },
-        Route { method: "POST", path: "/agent_connections", transport: Transport::Json,
-            body: |_| json!({"name":"n","kind":"opencode","base_url":"http://127.0.0.1:9","username":"u","password":"p"}).to_string(),
-            rejection: Rejection::Json(StatusCode::UNAUTHORIZED, "Invalid or missing CSRF token") },
-        Route { method: "PATCH", path: "/agent_connections/00000000-0000-4000-8000-000000000000", transport: Transport::Json,
-            body: |_| json!({"expected_revision":1,"name":"renamed"}).to_string(), rejection: CSRF_401 },
-        Route { method: "DELETE", path: "/agent_connections/00000000-0000-4000-8000-000000000000", transport: Transport::Json,
-            body: |_| json!({"expected_revision":1}).to_string(), rejection: CSRF_401 },
-        Route { method: "POST", path: "/agent_connections/00000000-0000-4000-8000-000000000000/check", transport: Transport::Json,
-            body: empty, rejection: CSRF_401 },
         Route { method: "POST", path: "/create_set", transport: Transport::Json,
             body: |_| json!({"set_name":"Created by CSRF"}).to_string(), rejection: CSRF_401 },
         Route { method: "POST", path: "/fork_set", transport: Transport::Json,
@@ -135,6 +128,12 @@ fn routes() -> Vec<Route> {
             body: |_| json!({"text": "hello there"}).to_string(), rejection: CSRF_401 },
         Route { method: "DELETE", path: "/tts_stream/csrf-table-token", transport: Transport::Json, body: empty, rejection: CSRF_401 },
         Route { method: "POST", path: "/stt", transport: Transport::Multipart, body: |_| stt_form(), rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/pair", transport: Transport::Json, body: empty, rejection: CSRF_401 },
+        Route { method: "DELETE", path: "/remote/devices/csrf-table-device", transport: Transport::Json, body: empty, rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/sessions/csrf-table-session/prompt", transport: Transport::Json,
+            body: |_| json!({"message": "planted remote prompt"}).to_string(), rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/sessions/csrf-table-session/abort", transport: Transport::Json, body: empty, rejection: CSRF_401 },
+        Route { method: "POST", path: "/remote/sessions/csrf-table-session/new", transport: Transport::Json, body: empty, rejection: CSRF_401 },
     ]
 }
 
@@ -198,11 +197,9 @@ async fn fixture() -> Fixture {
     let set_id = history.ensure_default_set_id("alice", &key).unwrap();
     let version = history.load("alice", set_id, &key).unwrap().version;
     history.append_pair("alice", set_id, version, "first question", "first answer", &key).unwrap();
-    let connections = ConnectionService::open(root.path(), accounts.clone()).unwrap();
     let services = AppServices::with_owned_stores(identity.clone())
         .with_chat_service(chat.clone())
         .with_account_service(accounts)
-        .with_connection_service(connections)
         .with_config_source(config)
         .with_rate_policy(RatePolicy::new(0, 0))
         .with_generation_deps(generation);
@@ -323,7 +320,11 @@ async fn every_mutating_route_rejects_missing_and_foreign_csrf_tokens_without_si
             let accepted = send(&f, &route, session, Token::Own).await;
             let missing_route = accepted.0 == StatusCode::METHOD_NOT_ALLOWED
                 || (accepted.0 == StatusCode::NOT_FOUND && accepted.2 == Value::String(String::new()));
-            if missing_route || is_rejection(route.rejection, &accepted) {
+            let mentions_csrf = accepted.2["error"].as_str().is_some_and(|error| error.contains("CSRF"));
+            // Voice and model backends point at nothing, so 502 is the expected
+            // outcome of an admitted request that reaches them.
+            let server_error = accepted.0.is_server_error() && accepted.0 != StatusCode::BAD_GATEWAY;
+            if missing_route || is_rejection(route.rejection, &accepted) || mentions_csrf || server_error {
                 failures.push(format!("{} {} ({who}) with its own token: {accepted:?}", route.method, route.path));
             }
         }

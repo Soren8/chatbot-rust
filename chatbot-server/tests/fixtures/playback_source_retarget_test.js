@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('playback_source_retarget_test');
 // Retargeting a finished (historical) source to a replacement sequence
 // restarts it atomically, so a fresh autoplay queue on the REAL desktop and
 // native queues neither completes before chunks arrive nor speaks the old
@@ -255,4 +256,4 @@ async function checkNative() {
     return;
   }
   console.error('playback retarget: finished source restarts without stale text on both real queues');
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})().then(done).catch((error) => { console.error(error); process.exitCode = 1; });

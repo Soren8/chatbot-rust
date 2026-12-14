@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('tts_sentence_boundary_test');
 // Streaming TTS sentence boundaries on the REAL owned desktop + native queues.
 //
 // Sentence/normalize helpers come from the shared static/voice-text.js unit,
@@ -313,6 +314,10 @@ async function checkNative(name, raws, expected, holdFirst) {
     ['paragraph newline',
       ['Para one.', 'Para one.\n\nPara two.'],
       ['Para one.', 'Para two.'], false],
+    ['streamed code block is never spoken and later text keeps its place',
+      ['Intro here. ', 'Intro here. ```py\nPrint this now.\nAnd this too.\n',
+        'Intro here. ```py\nPrint this now.\nAnd this too.\n```\nAfter the code.'],
+      ['Intro here.', 'After the code.'], false],
     ['stable period streams immediately',
       ['Hello world.', 'Hello world. Still going.'],
       ['Hello world.', 'Still going.'], false],
@@ -345,4 +350,4 @@ async function checkNative(name, raws, expected, holdFirst) {
     return;
   }
   console.log('tts sentence boundaries: every case speaks once, in order, on the ' + queue + ' queue');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().then(done).catch(error => { console.error(error); process.exitCode = 1; });

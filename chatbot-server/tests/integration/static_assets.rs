@@ -1,23 +1,14 @@
-use std::{collections::HashMap, path::Path, process::Command, sync::Arc};
+use std::{path::Path, process::Command};
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
     Router,
 };
-use chatbot_core::{
-    account_service::AccountService, config::TtsAccess, config_source::ConfigSource,
-    session_identity::HttpSessionStore,
-};
-use chatbot_server::{
-    build_router, build_router_with_services,
-    generation_deps::GenerationDeps,
-    identity::RequestIdentity,
-    policy::{RatePolicy, TtsPolicy, TtsSynthesis},
-    resolve_static_root,
-    services::AppServices,
-};
+use chatbot_server::resolve_static_root;
 use tower::ServiceExt;
+
+use crate::common;
 
 #[tokio::test]
 async fn serves_static_files_from_configured_root() {
@@ -25,7 +16,8 @@ async fn serves_static_files_from_configured_root() {
     let css_path = temp_dir.path().join("style.css");
     std::fs::write(&css_path, "body { color: red; }").unwrap();
 
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
     let response = app
         .clone()
         .oneshot(
@@ -54,7 +46,8 @@ async fn serves_static_files_from_configured_root() {
 #[tokio::test]
 async fn serves_placeholder_favicon() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
 
     let response = app
         .oneshot(
@@ -72,7 +65,8 @@ async fn serves_placeholder_favicon() {
 #[tokio::test]
 async fn rejects_dotfiles_and_sensitive_paths() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
 
     for path in ["/.env", "/.config.yml"] {
         let response = app
@@ -95,7 +89,8 @@ async fn rejects_dotfiles_and_sensitive_paths() {
 #[tokio::test]
 async fn blocks_static_directory_traversal() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let app = build_router(temp_dir.path().to_path_buf());
+    let router = common::owned_router(temp_dir.path().to_path_buf());
+    let app = router.app.clone();
 
     for path in [
         "/static/../.env",
@@ -120,54 +115,9 @@ async fn blocks_static_directory_traversal() {
 }
 
 /// Guest pages from a router whose services are all owned, so rendering
-/// reads no process-global config.
-struct PageServer {
-    _accounts_root: tempfile::TempDir,
-    app: Router,
-}
-
-fn page_server() -> PageServer {
-    let accounts_root = tempfile::tempdir().unwrap();
-    let config = ConfigSource::new(
-        true,
-        3600,
-        "system".into(),
-        "http://127.0.0.1:1".into(),
-    );
-    let identity = RequestIdentity::with_store_and_config(
-        Arc::new(HttpSessionStore::new(3600)),
-        config.clone(),
-    );
-    let services = AppServices::with_owned_stores(identity)
-        .with_account_service(AccountService::with_root_and_secret(
-            accounts_root.path().to_owned(),
-            "page_secret",
-        ))
-        .with_config_source(config)
-        .with_rate_policy(RatePolicy::new(0, 0))
-        .with_generation_deps(GenerationDeps::new(
-            HashMap::new(),
-            String::new(),
-            false,
-            false,
-            None,
-        ))
-        .with_tts_policy(TtsPolicy::new(
-            TtsAccess::Anyone,
-            "opus".into(),
-            TtsSynthesis {
-                base_url: "http://127.0.0.1:9".into(),
-                api_key: None,
-                model: "kokoro".into(),
-                voice: None,
-                sample_rate: 24_000,
-                allowed_providers: Vec::new(),
-            },
-        ));
-    PageServer {
-        _accounts_root: accounts_root,
-        app: build_router_with_services(resolve_static_root(), services),
-    }
+/// reads no process-global config or store.
+fn page_server() -> common::OwnedRouter {
+    common::owned_router(resolve_static_root())
 }
 
 async fn get(app: &Router, uri: &str) -> (StatusCode, Option<String>, String) {
@@ -248,7 +198,6 @@ fn position(srcs: &[String], src: &str) -> usize {
 }
 
 /// chat.js reads the shared unit globals while it evaluates, and
-/// agent-connections.js reads the `window.activitySync` chat.js publishes.
 #[tokio::test]
 async fn chat_page_loads_shared_units_before_the_chat_script() {
     let server = page_server();
@@ -288,10 +237,6 @@ async fn chat_page_loads_shared_units_before_the_chat_script() {
             && position(&srcs, "/static/credential-crypto.js")
                 < position(&srcs, "/static/enc-key.js"),
         "enc-key.js needs both credential units at load; order: {srcs:?}"
-    );
-    assert!(
-        position(&srcs, "/static/agent-connections.js") > chat,
-        "agent-connections.js uses the activity sync chat.js publishes; order: {srcs:?}"
     );
 }
 
@@ -372,11 +317,6 @@ fn run_fixture(fixture: &str, modules: &[&str]) {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-}
-
-#[test]
-fn connections_client_stays_inert_until_enabled() {
-    run_fixture("page_agent_connections_test.js", &["agent-connections.js"]);
 }
 
 #[test]

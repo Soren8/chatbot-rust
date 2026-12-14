@@ -27,7 +27,7 @@ Create `chatbot-secrets` separately (for example via Sealed Secrets or External 
 
 ## Host networking (default)
 
-`webserver.hostNetwork: true` is a chart-only default (Compose uses a bridge). Point the ConfigMap's `tts.base_url`/`stt.base_url` at a reachable endpoint, or set `hostNetwork: false` and use a cluster voice Service DNS name.
+`webserver.hostNetwork: true` is the default, matching the root Compose webserver. Point the ConfigMap's `tts.base_url`/`stt.base_url` at a reachable endpoint, or set `hostNetwork: false` and use a cluster voice Service DNS name.
 
 ## Probes
 
@@ -36,4 +36,4 @@ Create `chatbot-secrets` separately (for example via Sealed Secrets or External 
 
 ## Persistence
 
-When `webserver.persistence.enabled` is true, chat history and user data mount at `/app/data`.
+When `webserver.persistence.enabled` is true, chat history and user data mount at `/app/data`. The webserver Deployment uses the `Recreate` strategy, so an upgrade stops the old pod before starting the new one (brief downtime): host port 80, the ReadWriteOnce PVC and the redb files cannot be shared by two pods.

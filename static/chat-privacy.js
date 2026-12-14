@@ -39,12 +39,21 @@
       return !app().loggedIn || (!!loadedPrivacy && loadedPrivacy.setId === deps.currentSetId() && !privacyChanging);
     }
     function voicePathReady(path) {
+      // Voice in a remote view talks to OpenCode (and local STT/TTS
+      // services), never through the retained saved set's policy.
+      if (typeof deps.isRemoteActive === 'function' && deps.isRemoteActive()) {
+        return !app().loggedIn || !!(app().voiceCapabilities && app().voiceCapabilities[path]);
+      }
       return chatPolicyReady() && (!app().loggedIn
         || !!(app().voiceCapabilities && app().voiceCapabilities[path]
           && privacyEligible(app().voiceCapabilities[path].privacy_level, loadedPrivacy.level)));
     }
     function selectedModelProblem() {
       if (!$('#modelSelect').length && !app().loggedIn) return '';
+      // A remote OpenCode conversation is not a saved set and no saved-set
+      // content is sent to it, so set privacy levels do not gate it. While
+      // the remote view is active there is no model problem at all.
+      if (typeof deps.isRemoteActive === 'function' && deps.isRemoteActive()) return '';
       const name = $('#modelSelect').val();
       const model = (app().availableModels || []).find(m => m.provider_name === name);
       if (!model) return 'Select an available model before sending.';
@@ -56,6 +65,7 @@
     }
     function searchProblem() {
       if (!$('#web-search-toggle').hasClass('btn-primary')) return '';
+      if (typeof deps.isRemoteActive === 'function' && deps.isRemoteActive()) return 'Search is unavailable while an OpenCode session is open.';
       if (!$('#modelSelect').length && !app().loggedIn) return '';
       const model = (app().availableModels || []).find(m => m.provider_name === $('#modelSelect').val());
       if (!model || !model.search) return 'Search is unavailable for this model.';
@@ -65,15 +75,21 @@
       return '';
     }
     function canSubmitChat() {
+      // A remote OpenCode conversation has no saved-set policy to load;
+      // the privacy gate only governs saved sets.
+      if (typeof deps.isRemoteActive === 'function' && deps.isRemoteActive()) return true;
       return chatPolicyReady() && !selectedModelProblem() && !searchProblem();
     }
     function refreshPrivacyControls() {
       const saved = !!app().loggedIn;
+      const remoteActive = typeof deps.isRemoteActive === 'function' && deps.isRemoteActive();
       const ready = chatPolicyReady();
       const currentPolicy = loadedPrivacy && loadedPrivacy.setId === deps.currentSetId();
-      $('#chat-privacy-indicator').text(saved
-        ? (currentPolicy ? privacyLabel(loadedPrivacy.level) : 'Loading chat privacy…')
-        : 'Temporary in this app — providers may retain your requests independently.');
+      $('#chat-privacy-indicator').text(remoteActive
+        ? (typeof deps.remoteIndicatorText === 'function' ? deps.remoteIndicatorText() : 'OpenCode session')
+        : saved
+          ? (currentPolicy ? privacyLabel(loadedPrivacy.level) : 'Loading chat privacy…')
+          : 'Temporary in this app — providers may retain your requests independently.');
       $('#privacy-select').prop('disabled', !ready).val(saved && ready && loadedPrivacy ? loadedPrivacy.level : '');
       $('#modelSelect option').each(function() {
         const model = (app().availableModels || []).find(m => m.provider_name === this.value);
@@ -85,11 +101,11 @@
         $(this).text(this.value + (reason ? ' — ' + reason : ''))
           .prop('hidden', !!reason && !selected).prop('disabled', !!reason && !selected);
       });
-      $('#model-availability').text(ready ? (selectedModelProblem() || searchProblem()) : 'Waiting for chat privacy to load.');
-      $('#send-button').prop('disabled', !ready || (!$('#send-button').hasClass('is-generating') && !canSubmitChat()));
-      $('#web-search-toggle').prop('disabled', !ready || !!selectedModelProblem());
-      $('#mic-button').prop('disabled', !voicePathReady('stt') && !$('#mic-button').hasClass('recording'));
-      $('#voice-mode-btn').prop('disabled', (!voicePathReady('stt') || !voicePathReady('tts')) && !deps.isVoiceModeActive());
+      $('#model-availability').text(remoteActive ? '' : ready ? (selectedModelProblem() || searchProblem()) : 'Waiting for chat privacy to load.');
+      $('#send-button').prop('disabled', remoteActive ? false : (!ready || (!$('#send-button').hasClass('is-generating') && !canSubmitChat())));
+      $('#web-search-toggle').prop('disabled', remoteActive || !ready || !!selectedModelProblem());
+      $('#mic-button').prop('disabled', (!remoteActive && !voicePathReady('stt')) && !$('#mic-button').hasClass('recording'));
+      $('#voice-mode-btn').prop('disabled', (!remoteActive && (!voicePathReady('stt') || !voicePathReady('tts'))) && !deps.isVoiceModeActive());
     }
 
     // A mode write is never replayed after a switch, including across 401s.

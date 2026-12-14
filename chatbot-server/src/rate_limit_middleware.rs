@@ -17,13 +17,13 @@ use crate::{
 
 const LIMITED_PATHS: &[&str] = &[
     "/chat",
-    "/generations",
     "/regenerate",
     "/tts",
     "/stt",
     "/client_logs",
     "/signup",
     "/login",
+    "/auth",
 ];
 
 fn path_is_limited(path: &str) -> bool {

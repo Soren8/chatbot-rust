@@ -70,6 +70,9 @@
     var bargeResumeDeferReported = false;
     // Desktop utterance in progress (native reads the bridge's own state).
     var desktopUtteranceOpen = false;
+    // One private controller per in-flight STT upload; stop and the
+    // phone-call pause abort them all.
+    var sttUploadControllers = new Set();
 
     var registry = {
       isCurrent: function (inst) { return nativeMicBridge === inst; },
@@ -94,6 +97,25 @@
         try { controller.abort(); } catch (e) { /* ignore */ }
         deps.setSttAbort(null);
       }
+    }
+
+    function abortSttUploads() {
+      var controllers = Array.from(sttUploadControllers);
+      sttUploadControllers.clear();
+      controllers.forEach(function (controller) {
+        try { controller.abort(); } catch (e) { /* ignore */ }
+      });
+    }
+
+    // Pending amend flush and barge-in resume check belong to the session.
+    function cancelSessionTimers() {
+      if (voiceAmendTimer) {
+        deps.clearTimeout(voiceAmendTimer);
+        voiceAmendTimer = null;
+      }
+      pendingVoiceAmend = '';
+      pendingVoiceBinding = null;
+      clearBargeResumeTimer();
     }
 
     function releaseWakeLock() {
@@ -350,6 +372,8 @@
       voiceModeSessionGeneration += 1;
       deps.reportVoice('VOICE', 'voice session stopped');
       abortStt();
+      abortSttUploads();
+      cancelSessionTimers();
       deps.setActive(false);
       deps.stopAllTtsPlayback();
       stopNativeBridge();
@@ -381,6 +405,8 @@
       if (!deps.isActive() && !isWanted()) return;
       voiceModeSessionGeneration += 1;
       abortStt();
+      abortSttUploads();
+      cancelSessionTimers();
       deps.stopAllTtsPlayback();
       stopNativeBridge();
       teardownDesktopCapture();
@@ -583,8 +609,20 @@
       }
       if (!deps.isLiveVoiceBinding(binding)) return;
       var sessionGeneration = voiceModeSessionGeneration;
-      var sttController = deps.getSttAbort();
-      var sttSignal = sttController ? sttController.signal : undefined;
+      // The upload owns its controller so stop() and pauseForPhoneCall()
+      // always reach it. A live shared controller still aborts it as before;
+      // a cleared or aborted one leaves it alone.
+      var uploadController = deps.createAbortController();
+      sttUploadControllers.add(uploadController);
+      var sharedStt = deps.getSttAbort();
+      var forwardSharedAbort = null;
+      if (sharedStt && !sharedStt.signal.aborted) {
+        forwardSharedAbort = function () {
+          try { uploadController.abort(); } catch (e) { /* ignore */ }
+        };
+        sharedStt.signal.addEventListener('abort', forwardSharedAbort, { once: true });
+      }
+      var sttSignal = uploadController.signal;
       vadSttInProgress = true;
       var prevSpeechEndedAt = lastVoiceSpeechEndedAt;
       var utteranceStartedAt = (nativeMicBridge && nativeMicBridge.utteranceStartedAt)
@@ -667,6 +705,8 @@
           deps.appendMessage('Voice input failed (' + sttErr + '). Try again.', 'error-message');
         }
       } finally {
+        sttUploadControllers.delete(uploadController);
+        if (forwardSharedAbort) sharedStt.signal.removeEventListener('abort', forwardSharedAbort);
         if (sessionGeneration === voiceModeSessionGeneration) {
           vadSttInProgress = false;
           if (!routed) resumeAfterNonSpeech('no speech in utterance');

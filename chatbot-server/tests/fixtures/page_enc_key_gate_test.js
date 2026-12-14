@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('page_enc_key_gate_test');
 // Chat load gate through the real static/enc-key-gate.js: repeated automatic
 // failures stop instead of looping; a user retry starts over.
 const assert = require('node:assert/strict');
@@ -46,6 +47,19 @@ test('automatic attempts stop after two consecutive failures in a session', asyn
   await assert.rejects(s.pageLoad().begin(), /stopped after repeated failures/);
   assert.equal(s.loads(), 2, 'the third page load does not try again');
   assert.equal(s.ui.at(-1), 'error:Could not load your chats. Sign out and log in with your password.');
+});
+
+test('page loads that end before the load settles do not spend the budget', async () => {
+  // Reloads while /get_sets is still pending (a deploy, a slow server) are
+  // not failures: the next automatic load must still try.
+  let pending = true;
+  const s = session(() => (pending ? new Promise(() => {}) : Promise.resolve()));
+  for (let i = 0; i < 3; i++) s.pageLoad().begin().catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  pending = false;
+  await s.pageLoad().begin();
+  assert.equal(s.loads(), 4, 'every page load attempted the load');
+  assert.equal(s.ui.at(-1), 'hidden');
 });
 
 test('a success clears the failure count', async () => {
@@ -104,4 +118,4 @@ test('unavailable session storage does not block loading', async () => {
     console.error('enc-key gate FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
   }
-})();
+})().then(done);

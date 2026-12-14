@@ -1,5 +1,6 @@
 package com.chatbot.app;
 
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
@@ -348,12 +349,12 @@ public class NativeSecureKeyPlugin extends Plugin {
                     if (!rememberVal.isEmpty()) {
                         String name = CredentialCookies.rememberCookieName(account);
                         cookieNames.add(name);
-                        cookieValues.add(CredentialCookies.injectCookieValue(name, rememberVal));
+                        cookieValues.add(CredentialCookies.injectCookieValue(name, rememberVal, serverUrl));
                     }
                     if (!encKeyVal.isEmpty()) {
                         String name = CredentialCookies.encKeyCookieName(account);
                         cookieNames.add(name);
-                        cookieValues.add(CredentialCookies.injectCookieValue(name, encKeyVal));
+                        cookieValues.add(CredentialCookies.injectCookieValue(name, encKeyVal, serverUrl));
                     }
                     if (cookieValues.isEmpty()) {
                         call.setKeepAlive(false);
@@ -620,18 +621,17 @@ public class NativeSecureKeyPlugin extends Plugin {
 
     private boolean canPromptForBiometric() {
         BiometricManager biometricManager = BiometricManager.from(getContext());
-        int authenticators;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG
-                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK
-                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-        } else {
-            authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK;
-        }
-        return NativeUnlockGate.canPrompt(
-                biometricManager.canAuthenticate(authenticators), BiometricManager.BIOMETRIC_SUCCESS);
+        int sdk = Build.VERSION.SDK_INT;
+        int authenticators = NativeUnlockGate.unlockAuthenticators(sdk,
+                BiometricManager.Authenticators.BIOMETRIC_STRONG,
+                BiometricManager.Authenticators.BIOMETRIC_WEAK,
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+        return NativeUnlockGate.canUnlock(sdk, biometricManager.canAuthenticate(authenticators),
+                BiometricManager.BIOMETRIC_SUCCESS, () -> {
+                    KeyguardManager keyguard = (KeyguardManager)
+                            getContext().getSystemService(Context.KEYGUARD_SERVICE);
+                    return keyguard != null && keyguard.isDeviceSecure();
+                });
     }
 
     private SharedPreferences prefs() {

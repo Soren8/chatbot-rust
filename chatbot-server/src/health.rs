@@ -5,8 +5,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
-use tracing::{info, warn};
+use std::{sync::OnceLock, time::Duration};
+use tracing::{debug, warn};
 
 use crate::services::AppServices;
 
@@ -27,7 +27,7 @@ pub(crate) async fn handle_health(
     Extension(services): Extension<AppServices>,
     Query(query): Query<HealthQuery>,
 ) -> (StatusCode, Json<HealthPayload>) {
-    info!(deep = query.deep, "health check requested");
+    debug!(deep = query.deep, "health check requested");
 
     if !query.deep {
         return (
@@ -75,17 +75,24 @@ pub(crate) async fn handle_health(
     )
 }
 
-async fn probe_voice_health(url: &str) -> bool {
+fn probe_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .map_err(|err| {
+                    warn!(?err, "failed to build voice-service health probe client");
+                })
+                .ok()
+        })
+        .as_ref()
+}
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            warn!(?err, "failed to build voice-service health probe client");
-            return false;
-        }
+async fn probe_voice_health(url: &str) -> bool {
+    let Some(client) = probe_client() else {
+        return false;
     };
 
     match client.get(url).send().await {

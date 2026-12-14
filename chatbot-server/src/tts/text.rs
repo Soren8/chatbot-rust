@@ -491,8 +491,15 @@ pub(super) fn sanitize_text(input: &str) -> String {
     let parser = pulldown_cmark::Parser::new_ext(&no_emoji, options);
 
     let mut cleaned = String::with_capacity(no_emoji.len());
+    let mut in_code_block = false;
     for event in parser {
         match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::CodeBlock(_)) => in_code_block = true,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::CodeBlock) => {
+                in_code_block = false;
+                cleaned.push(' ');
+            }
+            _ if in_code_block => {}
             pulldown_cmark::Event::Text(t) => cleaned.push_str(&t),
             pulldown_cmark::Event::Code(t) => cleaned.push_str(&t),
             pulldown_cmark::Event::SoftBreak | pulldown_cmark::Event::HardBreak => cleaned.push(' '),
@@ -527,6 +534,19 @@ pub(super) fn sanitize_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_voice_fenced_and_indented_code_blocks_are_not_spoken() {
+        let fenced = "Run this:\n\n```rust\nfn main() { println!(\"secret\"); }\n```\n\nThen check `cargo` output.";
+        assert_eq!(sanitize_text(fenced), "Run this: Then check cargo output.");
+
+        let indented = "Example:\n\n    let hidden = 1;\n\nDone.";
+        let cleaned = sanitize_text(indented);
+        assert!(!cleaned.contains("hidden"), "{cleaned}");
+        assert!(cleaned.contains("Example:") && cleaned.contains("Done."), "{cleaned}");
+
+        assert_eq!(sanitize_text("```\nonly code\n```"), "");
+    }
     use std::{io::Write, sync::{Arc, Mutex}};
 
     #[derive(Clone)]

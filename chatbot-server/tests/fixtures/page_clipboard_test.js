@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('page_clipboard_test');
 // Code-block copy through the real static/clipboard.js in secure and insecure
 // contexts.
 const assert = require('node:assert/strict');
@@ -81,4 +82,4 @@ test('a refused copy rejects so the button can show the failure', async () => {
     console.error('clipboard FAILED:\n' + failures.join('\n'));
     process.exitCode = 1;
   }
-})();
+})().then(done);

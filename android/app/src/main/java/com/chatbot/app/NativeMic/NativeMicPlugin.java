@@ -404,6 +404,9 @@ public class NativeMicPlugin extends Plugin {
             FileLogger.log(TAG, "requestAudioFocus skipped: audioManager=" + (audioManager != null) + " hasAudioFocus=" + hasAudioFocus);
             return;
         }
+        if (MicFocusPolicy.shouldAbandonBeforeRequest(audioFocusRequest != null, hasAudioFocus)) {
+            abandonAudioFocus();
+        }
         audioFocusRequest = AudioFocusCompat.request(audioManager,
                 change -> {
                     Log.i(TAG, "Audio focus change: " + change);
@@ -797,9 +800,10 @@ public class NativeMicPlugin extends Plugin {
     }
 
     private void abandonAudioFocus() {
-        if (audioManager != null && audioFocusRequest != null && hasAudioFocus) {
+        if (audioManager != null && MicFocusPolicy.shouldAbandonFocus(audioFocusRequest != null, hasAudioFocus)) {
             AudioFocusCompat.abandon(audioManager, audioFocusRequest);
-            FileLogger.log(TAG, "abandonAudioFocus");
+            FileLogger.log(TAG, "abandonAudioFocus held=" + hasAudioFocus);
+            audioFocusRequest = null;
             hasAudioFocus = false;
         }
     }

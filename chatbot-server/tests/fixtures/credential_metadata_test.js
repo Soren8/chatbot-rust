@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('credential_metadata_test');
 // Behavior contract for static/credential-metadata.js: per-account cached
 // login slot-metadata policy. Pure policy only — no IndexedDB, no window,
 // no key material — exercised through the stable UMD import with explicit
@@ -37,7 +38,7 @@ function testSlotKeyPredicates() {
 
 function testHashedSlotsAreHidden() {
   // Given a legacy 64-hex slot username, when checked, then it is hashed
-  // (the server no longer maps hashes, so it must never list).
+  // (the server does not map hashes, so it must never list).
   const hashed = 'a'.repeat(64);
   assert.equal(M.isHashedSlotUsername(hashed), true);
   assert.equal(M.isHashedSlotUsername('alice'), false);
@@ -148,4 +149,4 @@ const cases = [
   } else {
     console.error('credential metadata: slot naming/listing/touch contract holds');
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})().then(done).catch((error) => { console.error(error); process.exitCode = 1; });

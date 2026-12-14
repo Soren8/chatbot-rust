@@ -483,7 +483,7 @@ fn rate_limit_wait(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
-        .map(Duration::from_secs_f64);
+        .map(|secs| Duration::from_secs_f64(secs.min(max_wait.as_secs_f64())));
     let backoff = Duration::from_secs_f64(2f64.powi(attempt as i32));
     retry_after.unwrap_or(backoff).min(max_wait)
 }
@@ -1032,6 +1032,23 @@ mod tests {
             reqwest::header::HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
         );
         assert_eq!(rate_limit_wait(&headers, Duration::from_secs(5), 0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn audit_generation_rate_limit_wait_clamps_huge_and_ignores_invalid_retry_after() {
+        use std::time::Duration;
+        let wait = |value: &'static str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::RETRY_AFTER,
+                reqwest::header::HeaderValue::from_static(value),
+            );
+            rate_limit_wait(&headers, Duration::from_secs(5), 0)
+        };
+        assert_eq!(wait("1e20"), Duration::from_secs(5), "huge hint is capped, not a panic");
+        assert_eq!(wait("1e400"), Duration::from_secs(1), "infinite hint falls back to backoff");
+        assert_eq!(wait("-3"), Duration::from_secs(1), "negative hint falls back to backoff");
+        assert_eq!(wait("NaN"), Duration::from_secs(1), "NaN hint falls back to backoff");
     }
 
     #[tokio::test]

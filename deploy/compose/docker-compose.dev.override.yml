@@ -14,5 +14,5 @@ services:
       # environment exports production-style LOG_FORMAT/LOG_ANSI values.
       LOG_FORMAT: plain
       LOG_ANSI: "true"
-      LOG_LEVEL: ${LOG_LEVEL:-debug}
+      RUST_LOG: ${LOG_LEVEL:-debug}
       SESSION_PURGE_INTERVAL_SECS: ${SESSION_PURGE_INTERVAL_SECS:-60}

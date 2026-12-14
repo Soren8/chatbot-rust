@@ -39,7 +39,7 @@ function play(opts) {
   const state = {
     posts: [], enqueued: [], cancelled: [], beginSessions: 0, listener: null, finished: 0,
     resets: [], clears: 0, sleeps: [], messages: [], nativeStops: 0, jsonReads: 0, bodyCancels: 0,
-    endMarkers: 0, pauses: 0, resumes: 0, nativePaused: false,
+    endMarkers: 0, pauses: 0, resumes: 0, nativePaused: false, reports: [],
   };
   let bridge = null;
   const lifecycle = lifecycleMod.createVoiceLifecycle({
@@ -112,7 +112,7 @@ function play(opts) {
     setButtonPlaying() {},
     notifyStarted: () => lifecycle.notePlaybackStarted(),
     notifyEnded: () => lifecycle.notePlaybackEnded(),
-    reportVoice() {},
+    reportVoice(kind, msg) { state.reports.push(kind + ':' + msg); },
     appendMessage: text => { state.messages.push(text); },
     logError() {},
     setTimeout: () => 0,
@@ -133,6 +133,9 @@ function play(opts) {
 }
 
 const sessionExpired = () => new Error('Session expired');
+// The shipped voice HTTP layer (activity-sync createVoiceHttp) throws the
+// response body as the message with the numeric status on `status`.
+const httpError = status => Object.assign(new Error('{"error":"tts failed"}'), { status });
 
 const cases = [
   ['a play stopped while the previous native worker stops never opens a session', async () => {
@@ -167,7 +170,7 @@ const cases = [
   ['token requests back off and retry network errors and 5xx', async () => {
     const p = play({ respond(post, n, state) {
       if (n === 0) post.reject(new Error('network down'));
-      else if (n === 1) post.reject(new Error('request failed (503)'));
+      else if (n === 1) post.reject(httpError(503));
       else post.resolve(tokenResponse(state, 'tok', false));
     } });
     await flush();
@@ -187,9 +190,15 @@ const cases = [
     assert.equal(expired.state.posts.length, 1, 'a 401 redirect is not retried');
     assert.deepEqual(expired.state.sleeps, []);
 
-    const missing = play({ respond(post) { post.reject(new Error('request failed (404)')); } });
-    await flush();
-    assert.equal(missing.state.posts.length, 1, 'a non-retryable status is not retried');
+    for (const status of [400, 401, 403, 404]) {
+      const rejected = play({ respond(post) { post.reject(httpError(status)); } });
+      await flush();
+      assert.equal(rejected.state.posts.length, 1, status + ' is not retried');
+      assert.deepEqual(rejected.state.sleeps, [], status + ' waits out no backoff');
+      assert.deepEqual(rejected.state.messages, ['Voice output failed. Try again.']);
+      assert(rejected.state.reports.some(r => r.startsWith('VOICE-ERROR:TTS sentence failed (native): request status=' + status + ' ')),
+        'the failure report names the HTTP status: ' + JSON.stringify(rejected.state.reports));
+    }
   }],
   ['an expired token renews once; a second expiry fails visibly', async () => {
     const p = play({ respond(post, n, state) { post.resolve(tokenResponse(state, 'tok' + n, false)); } });

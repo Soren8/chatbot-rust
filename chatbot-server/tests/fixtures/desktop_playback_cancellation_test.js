@@ -1,4 +1,5 @@
 'use strict';
+const done = require('./lib/settle_guard.js')('desktop_playback_cancellation_test');
 // Desktop playback cancellation through the REAL desktop playback controller
 // (static/tts-playback.js), REAL voice lifecycle, voice-text splitter,
 // conversation tracker and per-message source, over fake audio/fetch/timers.
@@ -398,6 +399,6 @@ const scenarios = {
 const run = scenarios[scenario];
 assert(run, 'unknown scenario: ' + scenario);
 run().then(
-  () => { console.log('desktop playback cancellation: ' + scenario + ' ok'); },
+  () => { console.log('desktop playback cancellation: ' + scenario + ' ok'); done(); },
   (error) => { console.error(error); process.exitCode = 1; }
 );

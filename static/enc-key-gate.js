@@ -10,9 +10,10 @@
   var RELOADS_KEY = 'chatbot_enc_gate_reloads';
   var MAX_AUTOMATIC_ATTEMPTS = 2;
 
-  // Chat load gate. Automatic attempts are counted per browser session so a
-  // persistent 401 stops with an error instead of looping between
-  // 'Loading encryption key' and 'Loading your sets'; a user retry resets it.
+  // Chat load gate. Failed automatic attempts are counted per browser session
+  // so a persistent 401 stops with an error instead of looping between
+  // 'Loading encryption key' and 'Loading your sets'; a load the page leaves
+  // before it settles is not a failure. A user retry resets the count.
   function createEncKeyGate(deps) {
     var inFlight = null;
 
@@ -20,22 +21,21 @@
       return deps.getStorage();
     }
 
+    function failures() {
+      try {
+        return parseInt(storage().getItem(RELOADS_KEY) || '0', 10) || 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+
     function begin(fromUser) {
       if (inFlight) {
         return inFlight;
       }
-      if (!fromUser) {
-        var reloads = 0;
-        try {
-          reloads = parseInt(storage().getItem(RELOADS_KEY) || '0', 10) || 0;
-        } catch (e) {}
-        if (reloads >= MAX_AUTOMATIC_ATTEMPTS) {
-          deps.showError(new Error('Could not load your chats. Sign out and log in with your password.'));
-          return Promise.reject(new Error('enc-key gate stopped after repeated failures'));
-        }
-        try {
-          storage().setItem(RELOADS_KEY, String(reloads + 1));
-        } catch (e) {}
+      if (!fromUser && failures() >= MAX_AUTOMATIC_ATTEMPTS) {
+        deps.showError(new Error('Could not load your chats. Sign out and log in with your password.'));
+        return Promise.reject(new Error('enc-key gate stopped after repeated failures'));
       }
       deps.showLoading('Loading your sets…');
       inFlight = Promise.resolve()
@@ -47,6 +47,9 @@
           deps.hide();
         })
         .catch(function (err) {
+          if (!fromUser) {
+            try { storage().setItem(RELOADS_KEY, String(failures() + 1)); } catch (e) {}
+          }
           deps.logError(err);
           deps.showError(err);
           throw err;

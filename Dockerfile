@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS rust-tools
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS rust-tools
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
@@ -100,7 +100,7 @@ COPY capacitor.config.json package.json package-lock.json .gitignore /app/
 COPY deploy/helm/chatbot /app/deploy/helm/chatbot
 COPY .config.yml.example /app/.config.yml.example
 # docker_build.rs guards the image build recipe itself.
-COPY Dockerfile docker-compose.yml /app/
+COPY Dockerfile docker-compose.yml .config-version /app/
 COPY dns /app/dns
 ENV CHATBOT_STATIC_ROOT="/app/static"
 ENV CARGO_TARGET_DIR=/app/.cargo/target
@@ -112,12 +112,12 @@ RUN mkdir -p /app/.cargo/target /app/data
 RUN touch /app/.config.yml
 
 # Production image with Axum binary
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS prod
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS prod
 ARG RUST_BUILD_PROFILE=debug
 ENV RUST_BUILD_PROFILE=${RUST_BUILD_PROFILE}
 # Minimum config schema version this image requires; read by the deploy
 # side (iac) via `docker image inspect` to gate config/image ordering.
-ARG CONFIG_VERSION=1
+ARG CONFIG_VERSION=6
 LABEL chat.config_version=${CONFIG_VERSION}
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libopus0 && rm -rf /var/lib/apt/lists/*

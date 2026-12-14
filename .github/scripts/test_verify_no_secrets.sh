@@ -4,12 +4,12 @@
 # from the repo root; each case therefore runs the scanner from a fixture
 # root. Scanner path defaults to the sibling script, override with $1.
 #
-# Contract: the vendored SQL "authorization" keyword list and the known
-# user-owned Connections DTO uses of `base_url` must PASS, while operator
-# provider `base_url` configuration and every other original keyword
-# (api_key, Bearer + space, OPENAI, OPENROUTER) still FAIL in first-party AND
+# Contract: the vendored SQL "authorization" keyword list must PASS,
+# while `base_url` configuration and every other original keyword
+# (api_key, Bearer + space, OPENAI, OPENROUTER) FAIL in first-party AND
 # vendored paths. The real Authorization header shape (quoted/unquoted/mixed-
-# case + colon) FAILS.
+# case + colon) FAILS. Provider key values (sk-, sk-or-v1-, xai-, Brave BSA)
+# FAIL; look-alike identifiers and short prefixes PASS.
 #
 # All token-like values below are synthetic (TESTFIXTURE), never real secrets.
 set -euo pipefail
@@ -67,28 +67,28 @@ printf '%s\n' 'const u = cfg.base_url;' > "$R/static/app.js"
 check "operator base_url setting in first-party asset fails" "$R" 1
 
 R="$(new_root)"
-cat > "$R/static/agent-connections.js" <<'EOF'
+cat > "$R/static/provider-settings.js" <<'EOF'
 invalid_base_url: 'Enter a valid server-reachable URL.'
 url.value = record.base_url;
 details.textContent = record.name + record.base_url;
 var payload = { name: name.value, base_url: url.value, username: username.value };
 EOF
-check "user-owned Connections metadata DTO fields pass" "$R" 0
+check "base_url DTO fields in served asset fail" "$R" 1
 
 R="$(new_root)"
-cat > "$R/static/agent-connections.js" <<'EOF'
+cat > "$R/static/provider-settings.js" <<'EOF'
 const headers = { Authorization: "Bearer TESTFIXTURE0123456789" };
 const operatorKey = "OPENAI_API_KEY";
 EOF
-check "credential and auth markers in Connections asset still fail" "$R" 1
+check "credential and auth markers in provider settings asset still fail" "$R" 1
 
 R="$(new_root)"
-printf '%s\n' 'const provider = { base_url: operatorEndpoint };' > "$R/static/agent-connections.js"
-check "operator provider base_url config in Connections asset fails" "$R" 1
+printf '%s\n' 'const provider = { base_url: operatorEndpoint };' > "$R/static/provider-settings.js"
+check "operator provider base_url config in provider settings asset fails" "$R" 1
 
 R="$(new_root)"
-printf '%s\n' 'const endpoint = record.base_url + provider.base_url;' > "$R/static/agent-connections.js"
-check "operator base_url beside owned metadata on same line fails" "$R" 1
+printf '%s\n' 'const endpoint = record.base_url + provider.base_url;' > "$R/static/provider-settings.js"
+check "multiple base_url uses on same line fail" "$R" 1
 
 R="$(new_root)"
 printf '%s\n' 'const provider = { base_url: operatorEndpoint };' > "$R/static/provider-settings.js"
@@ -132,6 +132,34 @@ check "mixed-case Authorization header fails" "$R" 1
 R="$(new_root)"
 printf '%s\n' 'headers: { "Authorization" : "Basic TESTFIXTURE0123456789" }' > "$R/static/app.js"
 check "whitespace-before-colon Authorization header fails" "$R" 1
+
+# --- Key values by provider prefix (synthetic): fail first-party and vendored,
+# --- while look-alike identifiers and short prefixes pass. ---
+R="$(new_root)"
+printf '%s\n' 'const k = "sk-TESTFIXTURE0123456789abcdef";' > "$R/static/app.js"
+check "sk- key value first-party fails" "$R" 1
+
+R="$(new_root)"
+printf '%s\n' 'const k = "sk-or-v1-TESTFIXTURE";' > "$R/static/app.js"
+check "sk-or-v1- key value fails" "$R" 1
+
+R="$(new_root)"
+printf '%s\n' '// vendored bundle' 'var k="xai-TESTFIXTURE0123456789abcd";' > "$R/static/deps/bundle.min.js"
+check "xai- key value vendored fails" "$R" 1
+
+R="$(new_root)"
+printf '%s\n' 'const k = "BSATESTFIXTURE0123456789abcd";' > "$R/static/app.js"
+check "Brave BSA key value fails" "$R" 1
+
+R="$(new_root)"
+cat > "$R/static/style.css" <<'EOF'
+.task-list-item-container-wide { display: block; }
+.desk-TESTFIXTURE0123456789abcd { color: red; }
+.mask-xai-TESTFIXTURE0123456789abcd { color: red; }
+.SK-TESTFIXTURE0123456789abcd { color: red; }
+EOF
+printf '%s\n' 'const s = "sk-short"; const b = "BSAshort"; const x = "xai-short";' > "$R/static/app.js"
+check "look-alike identifiers and short prefixes pass" "$R" 0
 
 echo "---"
 echo "pass=$PASS fail=$FAIL"

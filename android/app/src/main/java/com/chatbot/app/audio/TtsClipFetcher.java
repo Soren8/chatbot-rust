@@ -10,11 +10,13 @@ import java.util.function.BooleanSupplier;
  * token) or throwable text.
  */
 public final class TtsClipFetcher {
-    /** Initial try plus retries, so one bad sentence skips instead of head-blocking the queue. Parity with JS MAX_TTS_SENTENCE_RETRIES. */
+    /** Initial try plus three retries, so one bad sentence skips instead of head-blocking the queue. */
     public static final int MAX_CLIP_ATTEMPTS = 4;
-    /** Backoff step before each retry: a blipping link fails back-to-back attempts. */
+    /** Backoff before retry i is i times this step, capped at MAX_BACKOFF_MS: a blipping link fails back-to-back attempts. */
     public static final int CLIP_RETRY_BACKOFF_MS = 700;
     static final long MAX_BACKOFF_MS = 3000L;
+    /** Decoded PCM per clip: five minutes of 24 kHz mono 16-bit, far above any sentence. */
+    public static final long MAX_DECODED_PCM_BYTES = 5L * 60 * 24000 * 2;
 
     private TtsClipFetcher() {}
 
@@ -83,6 +85,13 @@ public final class TtsClipFetcher {
             throw last;
         }
         return null;
+    }
+
+    /** Fails the clip once its decoded PCM exceeds {@link #MAX_DECODED_PCM_BYTES}. */
+    public static void checkDecodedPcm(long decodedBytes) throws IOException {
+        if (decodedBytes > MAX_DECODED_PCM_BYTES) {
+            throw new IOException("Decoded clip too large");
+        }
     }
 
     /**

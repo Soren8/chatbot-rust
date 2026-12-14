@@ -30,15 +30,27 @@ fn strip_os_error_detail(msg: &str) -> String {
     pattern.replace_all(msg, "").into_owned()
 }
 
+/// One error message with any reqwest upstream URL removed; the URL may name
+/// an internal host and stays in server logs only.
+fn client_safe_message(cause: &(dyn std::error::Error + 'static)) -> String {
+    let message = cause.to_string();
+    match cause.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::url) {
+        Some(url) => message
+            .replace(&format!(" for url ({url})"), "")
+            .replace(url.as_str(), "upstream"),
+        None => message,
+    }
+}
+
 /// Split a provider error into the parts the UI and the browser console need.
 ///
 /// `visible` is one clean sentence: the specific root cause followed by the
 /// backend name, always "backend LLM provider" — provider error causes must be
 /// brand-free (OpenAI/xAI stay in server logs and the console detail only).
 /// `detail` is the full anyhow chain for the browser console (surfaced via the
-/// `[ConsoleError]` stream marker in `chat.js`).
+/// `[ConsoleError]` stream marker in `chat.js`), without upstream URLs.
 pub fn provider_error_parts(err: &Error) -> (String, String) {
-    let cause = strip_os_error_detail(&err.root_cause().to_string());
+    let cause = strip_os_error_detail(&client_safe_message(err.root_cause()));
     let mut chars = cause.chars();
     let mut visible = match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
@@ -48,7 +60,12 @@ pub fn provider_error_parts(err: &Error) -> (String, String) {
     if !visible.ends_with('.') {
         visible.push('.');
     }
-    let detail = format!("{err:#}").replace('\n', " ");
+    let detail = err
+        .chain()
+        .map(client_safe_message)
+        .collect::<Vec<_>>()
+        .join(": ")
+        .replace('\n', " ");
     (visible, detail)
 }
 

@@ -350,10 +350,9 @@ async fn owned_routers_keep_per_client_rate_counters_independent() {
 
     let app_a = owned_router();
     let app_b = owned_router();
-    // Presented-but-unknown cookies map to a stable per-cookie key without
-    // creating a session, so both routers see the same logical client.
+    // A presented-but-unknown cookie creates no session and falls back to
+    // the IP key, so both routers see the same logical client.
     let client = "session=mod003-per-client-isolation";
-    let other_client = "session=mod003-per-client-other";
 
     assert_eq!(post_client_logs(&app_a, client).await, StatusCode::UNAUTHORIZED);
     assert_eq!(post_client_logs(&app_a, client).await, StatusCode::UNAUTHORIZED);
@@ -372,10 +371,12 @@ async fn owned_routers_keep_per_client_rate_counters_independent() {
         "router B must enforce its own per-client window"
     );
 
-    // A different client on A is unaffected by the first client's budget.
+    // A different client on A (a live guest session, keyed by session) is
+    // unaffected by the first client's budget and is admitted.
+    let (other_client, _) = home_session(&app_a).await;
     assert_eq!(
-        post_client_logs(&app_a, other_client).await,
-        StatusCode::UNAUTHORIZED,
+        post_client_logs(&app_a, &other_client).await,
+        StatusCode::NO_CONTENT,
         "per-client windows must isolate keys within a router"
     );
 

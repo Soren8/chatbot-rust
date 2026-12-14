@@ -42,4 +42,33 @@ public final class MicFocusPolicyTest {
         assertFalse("must not steal focus from an active TTS session",
                 MicFocusPolicy.shouldReclaimFocus(false, true, false, true));
     }
+
+    @Test
+    public void anExistingRequestIsAbandonedEvenAfterATransientLoss() {
+        assertTrue(MicFocusPolicy.shouldAbandonFocus(true, true));
+        boolean afterTransientLoss = MicFocusPolicy.focusHeldAfter(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, true);
+        assertTrue("a transiently lost request stays in the focus stack and must be abandoned",
+                MicFocusPolicy.shouldAbandonFocus(true, afterTransientLoss));
+        assertFalse("no request, nothing to abandon", MicFocusPolicy.shouldAbandonFocus(false, false));
+    }
+
+    @Test
+    public void aTransientlyLostRequestIsAbandonedBeforeItIsReplaced() {
+        boolean afterTransientLoss = MicFocusPolicy.focusHeldAfter(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, true);
+        assertTrue("reclaim must not leave the lost request ownerless in the focus stack",
+                MicFocusPolicy.shouldAbandonBeforeRequest(true, afterTransientLoss));
+        assertFalse("first request, nothing to replace", MicFocusPolicy.shouldAbandonBeforeRequest(false, false));
+        assertFalse("held focus is not re-requested", MicFocusPolicy.shouldAbandonBeforeRequest(true, true));
+    }
+
+    @Test
+    public void micPluginAbandonsTheHeldRequestBeforeRequestingAgain() {
+        String body = SourceFiles.between(
+                SourceFiles.read("android/app/src/main/java/com/chatbot/app/NativeMic/NativeMicPlugin.java"),
+                "private void requestAudioFocus() {", "private AudioDeviceInfo findBuiltInSpeaker()");
+        int abandon = body.indexOf("MicFocusPolicy.shouldAbandonBeforeRequest(");
+        int request = body.indexOf("AudioFocusCompat.request(");
+        assertTrue("requestAudioFocus must consult shouldAbandonBeforeRequest", abandon >= 0);
+        assertTrue("the stale request is abandoned before the new one is built", abandon < request);
+    }
 }

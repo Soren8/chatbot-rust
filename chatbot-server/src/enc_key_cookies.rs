@@ -230,12 +230,7 @@ pub fn promote_enc_key_cookies_with_accounts_and_config(
         return Vec::new();
     };
 
-    let remembered = chatbot_core::remember_store::extract_account_token(cookie_header, username).is_some()
-        || accounts
-            .remember()
-            .ok()
-            .and_then(|rs| rs.peek_username(chatbot_core::remember_store::extract_token(cookie_header).as_deref()))
-            .as_deref() == Some(username);
+    let remembered = is_remembered(cookie_header, username, accounts);
 
     // Original read/error ordering: timeout resolves once when not remembered
     // (even with zero emits); each emitted cookie resolves CSRF separately at
@@ -264,4 +259,49 @@ pub fn promote_enc_key_cookies_with_accounts_and_config(
         ));
     }
     cookies
+}
+
+fn is_remembered(cookie_header: Option<&str>, username: &str, accounts: &AccountService) -> bool {
+    chatbot_core::remember_store::extract_account_token(cookie_header, username).is_some()
+        || accounts
+            .remember()
+            .ok()
+            .and_then(|rs| rs.peek_username(chatbot_core::remember_store::extract_token(cookie_header).as_deref()))
+            .as_deref() == Some(username)
+}
+
+/// Slide the unremembered last-used `enc_key` cookie with the session: when
+/// the presented `enc_key` verifies for `username` and no remember family
+/// covers it, re-emit it with the current session max-age. Returns `None`
+/// where [`promote_enc_key_cookies_with_accounts_and_config`] already emits
+/// (or blocks) the last-used cookie: a differing `enc_key-{username}`.
+pub fn slide_session_enc_key_cookie(
+    cookie_header: Option<&str>,
+    username: &str,
+    accounts: &AccountService,
+    config: &ConfigSource,
+) -> Option<String> {
+    let last = extract_enc_key_cookie(cookie_header)?;
+    if extract_account_enc_key_cookie(cookie_header, username)
+        .is_some_and(|account| account.as_bytes() != last.as_bytes())
+    {
+        return None;
+    }
+    if is_remembered(cookie_header, username, accounts) {
+        return None;
+    }
+    let verified = accounts
+        .users()
+        .ok()?
+        .verify_encryption_key(username, last.as_bytes())
+        .unwrap_or(false);
+    if !verified {
+        return None;
+    }
+    let key_str = enc_key_cookie_value(&last)?;
+    Some(build_enc_key_set_cookie_with_csrf(
+        key_str,
+        config.session_timeout().max(60),
+        config.csrf(),
+    ))
 }
