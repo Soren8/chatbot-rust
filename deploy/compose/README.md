@@ -26,6 +26,10 @@ docker compose \
 - Debug Rust build
 - Plain logs, shorter background session purge interval
 
+## CI build cache
+
+`docker-compose.ci.override.yml` exports the `tests` image's layer cache for GitHub Actions. Docker's default driver cannot export caches, so do not use it for local builds.
+
 ## Environment
 
 Secrets and `SECRET_KEY` still come from the host `.env` consumed by Compose. Data persists under `./data`. Voice runs separately from the chatbot-voice repo's compose.

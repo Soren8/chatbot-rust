@@ -23,6 +23,17 @@ fn webserver_uses_host_network_with_sidecar_resolver() {
     );
 }
 
+/// Docker's default driver refuses cache exports, so `docker compose build`
+/// must not request one. CI adds its export in
+/// `deploy/compose/docker-compose.ci.override.yml`.
+#[test]
+fn base_compose_builds_without_cache_export() {
+    let compose: serde_yaml::Value = serde_yaml::from_str(include_str!("../../../docker-compose.yml")).unwrap();
+    for (name, service) in compose["services"].as_mapping().unwrap() {
+        assert!(service["build"]["cache_to"].is_null(), "{name:?} must not set build.cache_to");
+    }
+}
+
 const DOCKERFILE: &str = include_str!("../../../Dockerfile");
 
 /// The toolchain file must name the exact compiler of the digest-pinned base

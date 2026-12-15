@@ -1,0 +1,15 @@
+# GitHub Actions override: keeps the test image's layer cache in a directory
+# that actions/cache saves between runners. Selected with COMPOSE_FILE in
+# .github/workflows/docker-build-push.yml.
+#
+# Cache export needs a docker-container builder (setup-buildx-action) or the
+# containerd image store; Docker's default driver refuses it, so it must stay
+# out of docker-compose.yml.
+
+services:
+  tests:
+    build:
+      cache_from:
+        - type=local,src=./temp/.docker/tests
+      cache_to:
+        - type=local,dest=./temp/.docker/tests,mode=max

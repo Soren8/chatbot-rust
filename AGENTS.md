@@ -40,7 +40,7 @@ First-party `static/*.js` is parsed by the `js_syntax` cargo test (`oxc_parser`,
 
 Node fixtures under `chatbot-server/tests/fixtures/` (`static/chat.js` is loaded by the `page_chat` fixture) register completion through `lib/settle_guard.js` when async; the process fails if it exits before `done()` or on an unhandled rejection.
 
-Logs: `temp/test-logs/`. Caches: `temp/.cargo/`, `temp/.docker/tests/`.
+Logs: `temp/test-logs/`. Caches: `temp/.cargo/`; image layers stay in the Docker daemon's own build cache.
 
 ## Build & Run Commands
 
@@ -55,7 +55,7 @@ Logs: `temp/test-logs/`. Caches: `temp/.cargo/`, `temp/.docker/tests/`.
 
 - Work lands on `main` only from a branch whose CI is green: push the branch (or open a pull request), wait for the required checks `ci-ok` and `secret-scan`, then merge. Do not push untested commits straight to `main`.
 - `.github/workflows/docker-build-push.yml` runs the test jobs on every branch push and pull request. On `main`, tags and releases, `build` (`needs: ci-ok`) builds the release image once, smoke-tests it, and pushes that same image. An image existing on Docker Hub implies a green commit.
-- The `tests` job persists the compose service's `temp/.cargo` (registry, git, pruned target) and `temp/.docker/tests` with `actions/cache`, keyed on `Cargo.lock` and the toolchain (`rust-toolchain.toml` plus the Dockerfile's `FROM rust:` line; `rust-toolchain.toml` pins the same version as that line, guarded by `docker_build.rs`); `android-unit` caches Gradle through `actions/setup-java`.
+- The `tests` job persists the compose service's `temp/.cargo` (registry, git, pruned target) and `temp/.docker/tests` (exported only in CI, by `deploy/compose/docker-compose.ci.override.yml`) with `actions/cache`, keyed on `Cargo.lock` and the toolchain (`rust-toolchain.toml` plus the Dockerfile's `FROM rust:` line; `rust-toolchain.toml` pins the same version as that line, guarded by `docker_build.rs`); `android-unit` caches Gradle through `actions/setup-java`.
 - After a successful Docker Hub publish from a `main` push, the workflow dispatches `chatbot-rust-images` to `Soren8/iac`. Configure repository variable `IAC_APP_ID` and secret `IAC_APP_PRIVATE_KEY` in this repository. The GitHub App must be installed on `Soren8/iac` and have repository `Contents: Read and write` permission so the token can create a repository dispatch. The workflow mints a token scoped only to `iac`.
 - `.config-version` (repo root) is the minimum config schema version the app requires; the image carries it as the `chat.config_version` label, and the deploy side (iac) gates image deploys on it. Bump it in any PR that makes the app need new config keys. See `iac/docs/cicd.md`.
 - Config parsing tolerates unknown keys at runtime (forward-compatible config deploys); typo protection lives in the `config_example_has_no_unknown_keys` test, which fails on unknown keys in `.config.yml.example`.

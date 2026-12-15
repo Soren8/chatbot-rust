@@ -8,10 +8,6 @@ services:
       target: prod
       args:
         RUST_BUILD_PROFILE: ${RUST_BUILD_PROFILE:-debug}
-      cache_from:
-        - type=local,src=./temp/.docker/webserver
-      cache_to:
-        - type=local,dest=./temp/.docker/webserver,mode=max
     restart: always
     # Every .env key reaches the app so .config.yml can reference any ${VAR}
     # (e.g. a new provider's api_key) without a compose change.
@@ -72,21 +68,9 @@ services:
     build:
       context: .
       target: test
-      cache_from:
-        # Local BuildKit cache dirs under ./temp/. The host must bind-mount
-        # temp/ to the data drive, otherwise these (plus the ./temp/.cargo
-        # bind-mounts below) still live on the snapshotted volume.
-        # NOTE: this only applies to `docker compose build/run`. The testctl
-        # executor builds with plain `docker build` (no cache-from/to) and
-        # the Dockerfile's `RUN --mount=type=cache` layers, so its registry/git
-        # caches live in the daemon data-root (/var/lib/docker or the moved
-        # data-root) regardless — keep the daemon data-root on the data drive
-        # too (host daemon config). The testctl runtime Cargo target is a
-        # trusted host bind (see test-executor/projects/chatbot-rust.json),
-        # not an exported image layer.
-        - type=local,src=./temp/.docker/tests
-      cache_to:
-        - type=local,dest=./temp/.docker/tests,mode=max
+    # Image layers and the Dockerfile's cache mounts live in the Docker daemon's
+    # data-root, and the ./temp/.cargo binds below under temp/. Keep both on the
+    # data drive, off the snapshotted volume.
     working_dir: /app
     # CPU pressure cap, two layers. Budget = half the PHYSICAL cores (SMT
     # threads excluded; 6P/12T host -> 3).
