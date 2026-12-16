@@ -536,7 +536,11 @@ validated persisted override, else the flavor default.
   browsers. `ServerSettings.open` delegates to
   `MainActivity.openServerSettings`, preserving the activity-result reload
   path. When the server is unreachable, the native offline screen offers
-  Retry and Change server. While the WebView shows one of the selected
+  Retry and Change server. It appears on a reported main-frame error, or
+  when a load started by the app (launch, Retry, sign-in return, Switch
+  Account) has shown no page after 8 seconds, because the WebView reports
+  nothing while a connection hangs (`ServerLoadWatchdog`); a server that
+  answers later dismisses it. While the WebView shows one of the selected
   server's identity-aware proxy pages (main-frame path `/oauth2` or under
   `/oauth2/`, decided by `IapSignIn.isProxyPageUrl`), a native outlined
   Change server button sits at the bottom of the screen above the system

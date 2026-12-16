@@ -10,6 +10,8 @@ import android.graphics.drawable.LayerDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
@@ -47,6 +49,7 @@ import com.chatbot.app.util.ClientLogReporter;
 import com.chatbot.app.util.FileLogger;
 import com.chatbot.app.util.IapSignIn;
 import com.chatbot.app.util.NativeUnlockGate;
+import com.chatbot.app.util.ServerLoadWatchdog;
 import com.chatbot.app.util.ServerUiStyle;
 import com.chatbot.app.util.ServerUrlSettingStore;
 import com.chatbot.app.util.SignInRouter;
@@ -62,6 +65,8 @@ public class MainActivity extends BridgeActivity {
     private static boolean processHasStartedActivity = false;
     private static final int SETTINGS_REQUEST = 4071;
     private final AppLock appLock = new AppLock(new LockPrefs(), new LockAuthenticator(), new LockUi());
+    private final ServerLoadWatchdog loadWatchdog =
+            new ServerLoadWatchdog(new LoadTimer(), new OfflineScreen());
     private boolean entryLocked = false;
     private FrameLayout lockOverlay = null;
     private FrameLayout offlineOverlay = null;
@@ -102,6 +107,13 @@ public class MainActivity extends BridgeActivity {
             lockApp();
         }
         installOfflineErrorHandler();
+        loadWatchdog.onLoadRequested();
+    }
+
+    @Override
+    public void onDestroy() {
+        loadWatchdog.dispose();
+        super.onDestroy();
     }
 
     @Override
@@ -113,9 +125,10 @@ public class MainActivity extends BridgeActivity {
 
     /**
      * Offline/error entry point: when the main frame fails (server
-     * unreachable, HTTP error), a native overlay offers Retry and Change
-     * server. Without the server there is no WebView page able to host a
-     * settings link, so the entry lives in native UI.
+     * unreachable, HTTP error) or a native load hangs past the watchdog
+     * timeout, a native overlay offers Retry and Change server. Without the
+     * server there is no WebView page able to host a settings link, so the
+     * entry lives in native UI.
      */
     private void installOfflineErrorHandler() {
         if (getBridge() == null || getBridge().getWebView() == null) {
@@ -149,6 +162,13 @@ public class MainActivity extends BridgeActivity {
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 trackMainFrameUrl(url);
+                loadWatchdog.onPageCommitted();
+            }
+
+            @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                super.onPageCommitVisible(view, url);
+                loadWatchdog.onPageCommitted();
             }
 
             @Override
@@ -156,7 +176,7 @@ public class MainActivity extends BridgeActivity {
                     WebResourceError error) {
                 super.onReceivedError(view, request, error);
                 if (request != null && request.isForMainFrame()) {
-                    showOfflineOverlay();
+                    loadWatchdog.onLoadFailed();
                 }
             }
 
@@ -165,7 +185,7 @@ public class MainActivity extends BridgeActivity {
                     WebResourceResponse errorResponse) {
                 super.onReceivedHttpError(view, request, errorResponse);
                 if (request != null && request.isForMainFrame()) {
-                    showOfflineOverlay();
+                    loadWatchdog.onLoadFailed();
                 }
             }
         });
@@ -339,9 +359,7 @@ public class MainActivity extends BridgeActivity {
                 || getBridge().getWebView() == null) {
             return;
         }
-        if (offlineOverlay != null) {
-            offlineOverlay.setVisibility(View.GONE);
-        }
+        loadWatchdog.onLoadRequested();
         getBridge().getWebView().loadUrl(next != null ? next : resolveServerUrl());
     }
 
@@ -452,11 +470,8 @@ public class MainActivity extends BridgeActivity {
         retryParams.setMargins(0, (int) (12 * offlineDensity), 0, 0);
         retryBtn.setLayoutParams(retryParams);
         retryBtn.setOnClickListener(v -> {
-            if (offlineOverlay != null) {
-                offlineOverlay.setVisibility(View.GONE);
-            }
-            updateProxyServerButton();
             if (getBridge() != null && getBridge().getWebView() != null) {
+                loadWatchdog.onLoadRequested();
                 getBridge().getWebView().loadUrl(resolveServerUrl());
             }
         });
@@ -480,14 +495,39 @@ public class MainActivity extends BridgeActivity {
         return offlineOverlay;
     }
 
-    private void showOfflineOverlay() {
-        runOnUiThread(() -> {
+    /** Main-thread timer behind {@link #loadWatchdog}. */
+    private static final class LoadTimer implements ServerLoadWatchdog.Timer {
+        private final Handler handler = new Handler(Looper.getMainLooper());
+
+        @Override
+        public void schedule(Runnable action, long delayMs) {
+            handler.postDelayed(action, delayMs);
+        }
+
+        @Override
+        public void cancel() {
+            handler.removeCallbacksAndMessages(null);
+        }
+    }
+
+    /** Offline overlay visibility. */
+    private final class OfflineScreen implements ServerLoadWatchdog.Screen {
+        @Override
+        public void showOffline() {
             FrameLayout overlay = ensureOfflineOverlay();
             if (overlay != null) {
                 overlay.setVisibility(View.VISIBLE);
             }
             updateProxyServerButton();
-        });
+        }
+
+        @Override
+        public void hideOffline() {
+            if (offlineOverlay != null) {
+                offlineOverlay.setVisibility(View.GONE);
+            }
+            updateProxyServerButton();
+        }
     }
 
     /**
@@ -754,6 +794,7 @@ public class MainActivity extends BridgeActivity {
         @Override
         public void openLogin() {
             if (getBridge() != null && getBridge().getWebView() != null) {
+                loadWatchdog.onLoadRequested();
                 getBridge().getWebView().loadUrl(resolveServerUrl() + "/login");
             }
         }
