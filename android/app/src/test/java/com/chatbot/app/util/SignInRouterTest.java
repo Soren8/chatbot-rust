@@ -89,10 +89,15 @@ public class SignInRouterTest {
     }
 
     @Test
-    public void proxyServerButtonShowsOnlyOnUnlockedOnlineProxyPages() {
-        assertTrue(SignInRouter.showProxyServerButton(true, false, false));
-        assertFalse("not on a proxy page", SignInRouter.showProxyServerButton(false, false, false));
-        assertFalse("hidden behind the lock overlay", SignInRouter.showProxyServerButton(true, true, false));
-        assertFalse("offline overlay has its own entry", SignInRouter.showProxyServerButton(true, false, true));
+    public void changeServerButtonShowsWhileConnectingAndOnProxyPages() {
+        assertTrue("proxy page", SignInRouter.showChangeServerButton(true, false, false, false));
+        assertTrue("connecting", SignInRouter.showChangeServerButton(false, true, false, false));
+        assertFalse("app page loaded", SignInRouter.showChangeServerButton(false, false, false, false));
+        for (boolean connecting : new boolean[] {false, true}) {
+            assertFalse("hidden behind the lock overlay",
+                    SignInRouter.showChangeServerButton(true, connecting, true, false));
+            assertFalse("offline overlay has its own entry",
+                    SignInRouter.showChangeServerButton(true, connecting, false, true));
+        }
     }
 }

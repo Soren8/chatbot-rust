@@ -60,6 +60,11 @@ public final class ServerLoadWatchdog {
         screen.showOffline();
     }
 
+    /** True from a load request until a page commits or an error is reported. */
+    public boolean isConnecting() {
+        return awaitingPage;
+    }
+
     public void dispose() {
         awaitingPage = false;
         timer.cancel();

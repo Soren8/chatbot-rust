@@ -31,8 +31,9 @@ public class ServerLoadWatchdogTest {
         }
     }
 
-    private static final class FakeScreen implements ServerLoadWatchdog.Screen {
+    private final class FakeScreen implements ServerLoadWatchdog.Screen {
         boolean offline;
+        boolean connectingAtLastUpdate;
 
         @Override
         public void showOffline() {
@@ -42,6 +43,7 @@ public class ServerLoadWatchdogTest {
         @Override
         public void hideOffline() {
             offline = false;
+            connectingAtLastUpdate = watchdog.isConnecting();
         }
     }
 
@@ -91,6 +93,20 @@ public class ServerLoadWatchdogTest {
         assertFalse(screen.offline);
         timer.fire();
         assertTrue(screen.offline);
+    }
+
+    @Test
+    public void connectingFromLoadRequestUntilPageOrError() {
+        assertFalse(watchdog.isConnecting());
+        watchdog.onLoadRequested();
+        assertTrue("immediately, before any timeout", watchdog.isConnecting());
+        assertTrue("visible to the screen update", screen.connectingAtLastUpdate);
+        watchdog.onPageCommitted();
+        assertFalse(watchdog.isConnecting());
+        assertFalse(screen.connectingAtLastUpdate);
+        watchdog.onLoadRequested();
+        watchdog.onLoadFailed();
+        assertFalse(watchdog.isConnecting());
     }
 
     @Test

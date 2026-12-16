@@ -70,7 +70,7 @@ public class MainActivity extends BridgeActivity {
     private boolean entryLocked = false;
     private FrameLayout lockOverlay = null;
     private FrameLayout offlineOverlay = null;
-    private Button proxyServerButton = null;
+    private Button changeServerButton = null;
     private boolean onProxyPage = false;
 
     @Override
@@ -377,7 +377,7 @@ public class MainActivity extends BridgeActivity {
             NativeSecureKeyPlugin.onServerSelectionChanged();
         } catch (Throwable ignored) {}
         onProxyPage = false;
-        updateProxyServerButton();
+        updateChangeServerButton();
         recreate();
     }
 
@@ -518,7 +518,7 @@ public class MainActivity extends BridgeActivity {
             if (overlay != null) {
                 overlay.setVisibility(View.VISIBLE);
             }
-            updateProxyServerButton();
+            updateChangeServerButton();
         }
 
         @Override
@@ -526,38 +526,40 @@ public class MainActivity extends BridgeActivity {
             if (offlineOverlay != null) {
                 offlineOverlay.setVisibility(View.GONE);
             }
-            updateProxyServerButton();
+            updateChangeServerButton();
         }
     }
 
     /**
      * The proxy's own sign-in pages sit outside the app's pages, so they
-     * carry no settings link; a native button offers Change server there.
+     * carry no settings link; a native button offers Change server there
+     * and while the server has not answered yet.
      */
     private void trackMainFrameUrl(String url) {
         onProxyPage = IapSignIn.isProxyPageUrl(resolveServerUrl(), url);
-        updateProxyServerButton();
+        updateChangeServerButton();
     }
 
-    private void updateProxyServerButton() {
+    private void updateChangeServerButton() {
         boolean offlineShown = offlineOverlay != null
                 && offlineOverlay.getVisibility() == View.VISIBLE;
-        if (!SignInRouter.showProxyServerButton(onProxyPage, appLock.isLocked(), offlineShown)) {
-            if (proxyServerButton != null) {
-                proxyServerButton.setVisibility(View.GONE);
+        if (!SignInRouter.showChangeServerButton(onProxyPage, loadWatchdog.isConnecting(),
+                appLock.isLocked(), offlineShown)) {
+            if (changeServerButton != null) {
+                changeServerButton.setVisibility(View.GONE);
             }
             return;
         }
-        Button button = ensureProxyServerButton();
+        Button button = ensureChangeServerButton();
         if (button != null) {
             button.setVisibility(View.VISIBLE);
             button.bringToFront();
         }
     }
 
-    private Button ensureProxyServerButton() {
-        if (proxyServerButton != null) {
-            return proxyServerButton;
+    private Button ensureChangeServerButton() {
+        if (changeServerButton != null) {
+            return changeServerButton;
         }
         FrameLayout root = findViewById(android.R.id.content);
         if (root == null) {
@@ -588,7 +590,7 @@ public class MainActivity extends BridgeActivity {
         });
         root.addView(button);
         ViewCompat.requestApplyInsets(button);
-        proxyServerButton = button;
+        changeServerButton = button;
         return button;
     }
 
@@ -623,7 +625,7 @@ public class MainActivity extends BridgeActivity {
         runOnUiThread(() -> {
             hideProtectedWebView();
             updateWindowSecurity(hasWindowFocus());
-            updateProxyServerButton();
+            updateChangeServerButton();
             ensureLockOverlay();
             if (lockOverlay != null) {
                 lockOverlay.setVisibility(View.VISIBLE);
@@ -787,7 +789,7 @@ public class MainActivity extends BridgeActivity {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 getBridge().getWebView().setVisibility(View.VISIBLE);
             }
-            updateProxyServerButton();
+            updateChangeServerButton();
             updateWindowSecurity(hasWindowFocus());
         }
 

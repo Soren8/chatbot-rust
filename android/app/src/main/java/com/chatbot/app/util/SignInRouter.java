@@ -6,7 +6,7 @@ import java.util.function.BooleanSupplier;
  * Routing decisions for the identity-aware proxy sign-in in
  * {@code MainActivity}: which WebView navigations leave for the native
  * start request, what a returning App Link callback does, and when the
- * proxy-page Change server button shows.
+ * floating Change server button shows.
  *
  * <p>Pure Java (no Android imports); see {@code SignInRouterTest}.
  */
@@ -44,9 +44,12 @@ public final class SignInRouter {
         return Callback.COMPLETE;
     }
 
-    /** The native Change server button shows on proxy pages unless locked or offline. */
-    public static boolean showProxyServerButton(boolean onProxyPage, boolean locked,
-            boolean offlineShown) {
-        return onProxyPage && !locked && !offlineShown;
+    /**
+     * The native Change server button shows while the server has not answered
+     * and on proxy pages, unless locked or offline.
+     */
+    public static boolean showChangeServerButton(boolean onProxyPage, boolean connecting,
+            boolean locked, boolean offlineShown) {
+        return (onProxyPage || connecting) && !locked && !offlineShown;
     }
 }

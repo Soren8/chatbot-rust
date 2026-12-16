@@ -540,11 +540,12 @@ validated persisted override, else the flavor default.
   when a load started by the app (launch, Retry, sign-in return, Switch
   Account) has shown no page after 8 seconds, because the WebView reports
   nothing while a connection hangs (`ServerLoadWatchdog`); a server that
-  answers later dismisses it. While the WebView shows one of the selected
+  answers later dismisses it. From the start of such a load until a page
+  appears, and while the WebView shows one of the selected
   server's identity-aware proxy pages (main-frame path `/oauth2` or under
   `/oauth2/`, decided by `IapSignIn.isProxyPageUrl`), a native outlined
   Change server button sits at the bottom of the screen above the system
-  bars; it is hidden on every other page, behind the offline screen and
+  bars; it is hidden on every loaded app page, behind the offline screen and
   while the app is locked.
 - **Apply**: a real change purges the OLD origin's session + credential
   cookies first (cookie jars are host-scoped, NOT host+port+scheme, so
