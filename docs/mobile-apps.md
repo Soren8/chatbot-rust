@@ -530,6 +530,11 @@ validated persisted override, else the flavor default.
   The form is scrollable, width-limited and resizes around the URL keyboard.
   Buttons are disabled while cookie cleanup runs. Invalid entries show an
   inline error; a no-op closes canceled without purging or reloading.
+- **Remembered servers**: each switch records the old and new origin
+  (`server_urls_remembered`, same preferences file; valid https origins
+  only). Once there is more than one known server, a drop-down above the URL
+  field lists the build default, then the remembered servers in first-use
+  order. Picking one switches immediately through the Apply/Reset path.
 - **Entry points**: Server settings appears in the existing chat settings
   panel (opened with the usual gear) and below the signup link on Login.
   Both use the existing Bootstrap button styles and are hidden in ordinary

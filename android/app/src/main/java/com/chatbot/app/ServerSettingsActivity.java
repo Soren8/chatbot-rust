@@ -3,19 +3,26 @@ package com.chatbot.app;
 import android.app.Activity;
 import android.os.Bundle;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import com.chatbot.app.util.ServerUiStyle;
 import com.chatbot.app.util.ServerUrlSettingStore;
+
+import java.util.List;
 
 /**
  * Native server-selection screen. Writes through
@@ -25,9 +32,13 @@ import com.chatbot.app.util.ServerUrlSettingStore;
  * session + credential cookies are purged, then reports OK so MainActivity
  * recreates the Bridge onto a clean jar. Purge or persist failure stays
  * inline with a retry message: nothing is saved and nothing reloads.
+ * Servers used before are offered in a drop-down; picking one switches to it
+ * through the same path.
  */
 public class ServerSettingsActivity extends Activity {
     private EditText input;
+    private Spinner serverPicker;
+    private List<String> servers;
     private TextView errorLabel;
     private Button applyButton;
     private Button resetButton;
@@ -82,6 +93,16 @@ public class ServerSettingsActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         card.addView(title);
 
+        servers = ServerUrlSettingStore.knownServers(this);
+        serverPicker = buildServerPicker(density);
+        if (servers.size() > 1) {
+            LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            pickerParams.setMargins(0, padCard, 0, 0);
+            card.addView(serverPicker, pickerParams);
+        }
+
         TextView hint = new TextView(this);
         hint.setText("Enter an https:// address (host[:port] only).\n"
                 + "No path, userinfo, query or fragment. Applies to the app,"
@@ -134,28 +155,7 @@ public class ServerSettingsActivity extends Activity {
         reset.setText("Reset to default");
         ServerUiStyle.styleOutlineButton(reset, density);
         resetButton = reset;
-        reset.setOnClickListener(v -> {
-            if (pending) {
-                return;
-            }
-            setPending(true);
-            ServerUrlSettingStore.resetAsync(this, change -> {
-                setPending(false);
-                if (!change.success) {
-                    errorLabel.setText(change.error);
-                    errorLabel.setVisibility(View.VISIBLE);
-                    return;
-                }
-                input.setText(ServerUrlSettingStore.flavorDefault(this));
-                if (change.applied) {
-                    finishWithSuccess();
-                } else {
-                    Toast.makeText(this, "Already the default server", Toast.LENGTH_SHORT).show();
-                    setResult(RESULT_CANCELED);
-                    finish();
-                }
-            });
-        });
+        reset.setOnClickListener(v -> resetToDefault());
         LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -184,10 +184,99 @@ public class ServerSettingsActivity extends Activity {
         setContentView(scroll);
     }
 
+    private Spinner buildServerPicker(float density) {
+        Spinner picker = new Spinner(this, Spinner.MODE_DROPDOWN);
+        picker.setContentDescription("Saved servers");
+        ServerUiStyle.styleDropDown(picker, density);
+        picker.setAdapter(new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_dropdown_item, servers) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                TextView label = new TextView(getContext());
+                label.setText(getItem(position));
+                label.setSingleLine(true);
+                label.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                label.setGravity(Gravity.CENTER_VERTICAL);
+                label.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                        0, 0, android.R.drawable.arrow_down_float, 0);
+                ServerUiStyle.styleDropDownText(label, density);
+                return label;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                TextView row = new TextView(getContext());
+                row.setText(getItem(position));
+                ServerUiStyle.styleDropDownText(row, density);
+                return row;
+            }
+        });
+        showSelectedServer(picker);
+        picker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                switchTo(servers.get(position));
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        return picker;
+    }
+
+    private void showSelectedServer(Spinner picker) {
+        picker.setSelection(servers.indexOf(ServerUrlSettingStore.selected(this)), false);
+    }
+
+    /**
+     * Drop-down choice. The spinner also reports its initial and restored
+     * positions, so the server already in use is ignored.
+     */
+    private void switchTo(String server) {
+        if (server.equals(ServerUrlSettingStore.selected(this))) {
+            return;
+        }
+        if (server.equals(ServerUrlSettingStore.flavorDefault(this))) {
+            resetToDefault();
+        } else {
+            applyChange(server);
+        }
+    }
+
+    private void showError(String message) {
+        errorLabel.setText(message);
+        errorLabel.setVisibility(View.VISIBLE);
+        showSelectedServer(serverPicker);
+    }
+
+    private void resetToDefault() {
+        if (pending) {
+            return;
+        }
+        setPending(true);
+        ServerUrlSettingStore.resetAsync(this, change -> {
+            setPending(false);
+            if (!change.success) {
+                showError(change.error);
+                return;
+            }
+            input.setText(ServerUrlSettingStore.flavorDefault(this));
+            if (change.applied) {
+                finishWithSuccess();
+            } else {
+                Toast.makeText(this, "Already the default server", Toast.LENGTH_SHORT).show();
+                setResult(RESULT_CANCELED);
+                finish();
+            }
+        });
+    }
+
     /** While the cookie purge is in flight the selection must not move. */
     private void setPending(boolean value) {
         pending = value;
         boolean enabled = !value;
+        ServerUiStyle.setEnabledWithDisabledAlpha(serverPicker, enabled);
         ServerUiStyle.setEnabledWithDisabledAlpha(applyButton, enabled);
         ServerUiStyle.setEnabledWithDisabledAlpha(resetButton, enabled);
         ServerUiStyle.setEnabledWithDisabledAlpha(cancelButton, enabled);
@@ -201,8 +290,7 @@ public class ServerSettingsActivity extends Activity {
         ServerUrlSettingStore.setAsync(this, raw, change -> {
             setPending(false);
             if (!change.success) {
-                errorLabel.setText(change.error);
-                errorLabel.setVisibility(View.VISIBLE);
+                showError(change.error);
                 return;
             }
             if (!change.applied) {

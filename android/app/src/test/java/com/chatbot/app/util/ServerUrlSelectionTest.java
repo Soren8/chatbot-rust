@@ -164,6 +164,50 @@ public class ServerUrlSelectionTest {
     }
 
     @Test
+    public void switchingRemembersBothServersInFirstUseOrder() {
+        assertEquals(List.of(FLAVOR), ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+        assertTrue(ServerUrlSelection.saveSwitch(prefs, FLAVOR, "https://a.example"));
+        assertTrue(ServerUrlSelection.saveSwitch(prefs, "https://a.example", "https://b.example:8443"));
+        assertTrue(ServerUrlSelection.saveSwitch(prefs, "https://b.example:8443", "https://a.example"));
+        assertEquals("https://a.example", ServerUrlSelection.selected(prefs, () -> FLAVOR));
+        assertEquals(List.of(FLAVOR, "https://a.example", "https://b.example:8443"),
+                ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+    }
+
+    @Test
+    public void resetToDefaultKeepsTheServerLeftBehind() {
+        prefs.values.put(ServerUrlSelection.PREF_OVERRIDE, "https://before-update.example");
+        assertEquals("a server chosen before servers were remembered",
+                List.of(FLAVOR, "https://before-update.example"),
+                ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+        assertTrue(ServerUrlSelection.saveSwitch(prefs, "https://before-update.example", null));
+        assertEquals(FLAVOR, ServerUrlSelection.selected(prefs, () -> FLAVOR));
+        assertEquals(List.of(FLAVOR, "https://before-update.example"),
+                ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+    }
+
+    @Test
+    public void httpDefaultIsListedButOnlyValidServersAreRemembered() {
+        String emulator = "http://10.0.2.2:80";
+        assertTrue(ServerUrlSelection.saveSwitch(prefs, emulator, "https://a.example"));
+        assertEquals("https://a.example", prefs.values.get(ServerUrlSelection.PREF_REMEMBERED));
+        assertEquals(List.of(emulator, "https://a.example"),
+                ServerUrlSelection.knownServers(prefs, () -> emulator));
+        prefs.values.put(ServerUrlSelection.PREF_REMEMBERED, "junk\n\nhttps://a.example");
+        assertEquals(List.of(emulator, "https://a.example"),
+                ServerUrlSelection.knownServers(prefs, () -> emulator));
+    }
+
+    @Test
+    public void failedSwitchRemembersNothingAndUnreadablePrefsListDefault() {
+        prefs.commitOk = false;
+        assertFalse(ServerUrlSelection.saveSwitch(prefs, FLAVOR, "https://a.example"));
+        assertEquals(List.of(FLAVOR), ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+        prefs.unreadable = true;
+        assertEquals(List.of(FLAVOR), ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+    }
+
+    @Test
     public void storeReportsFailedSave() {
         int[] failures = {0};
         ServerUrlSetting.Store store = ServerUrlSelection.store(prefs, () -> failures[0]++);

@@ -9,6 +9,7 @@ import android.util.Log;
 
 import com.chatbot.app.R;
 
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -104,6 +105,13 @@ public final class ServerUrlSettingStore {
                 flavorResource(context));
     }
 
+    /** Servers offered in the settings drop-down, the selected one included. */
+    public static List<String> knownServers(Context context) {
+        return ServerUrlSelection.knownServers(
+                context == null ? null : selectionPrefs(context.getApplicationContext()),
+                flavorResource(context));
+    }
+
     /** Async purge delivery; always invoked on the main thread. */
     public interface PurgeCallback {
         void onDone(boolean ok);
@@ -189,7 +197,7 @@ public final class ServerUrlSettingStore {
 
                     @Override
                     public boolean persistNew(String value) {
-                        return commitSave(app, value);
+                        return commitSave(app, oldOrigin, value);
                     }
                 });
         if (!outcome.success) {
@@ -202,8 +210,8 @@ public final class ServerUrlSettingStore {
     }
 
     /** Synchronous persist reporting commit failure (tiny prefs file). */
-    private static boolean commitSave(Context appContext, String value) {
-        return ServerUrlSelection.saveOverride(selectionPrefs(appContext), value);
+    private static boolean commitSave(Context appContext, String oldOrigin, String value) {
+        return ServerUrlSelection.saveSwitch(selectionPrefs(appContext), oldOrigin, value);
     }
 
     /**

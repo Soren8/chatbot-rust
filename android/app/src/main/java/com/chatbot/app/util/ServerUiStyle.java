@@ -10,6 +10,8 @@ import android.view.View;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.Spinner;
+import android.widget.TextView;
 
 /**
  * Shared Bootstrap-login styling for native server surfaces.
@@ -165,6 +167,27 @@ public final class ServerUiStyle {
         int p = (int) (12f * density);
         field.setPadding(p, p, p, p);
         field.setTextSize(16f);
+    }
+
+    /** Drop-down row or collapsed drop-down label, in field typography. */
+    public static void styleDropDownText(TextView text, float density) {
+        if (text == null) {
+            return;
+        }
+        text.setTextColor(TEXT_LIGHT);
+        text.setTextSize(16f);
+        int p = (int) (12f * density);
+        text.setPadding(p, p, p, p);
+    }
+
+    /** Drop-down matching {@link #styleField}. */
+    public static void styleDropDown(Spinner spinner, float density) {
+        if (spinner == null) {
+            return;
+        }
+        spinner.setBackground(fieldBackground(density));
+        spinner.setPopupBackgroundDrawable(fieldBackground(density));
+        spinner.setPadding(0, 0, 0, 0);
     }
 
     /** Enabled state with a dimmed disabled presentation. */
