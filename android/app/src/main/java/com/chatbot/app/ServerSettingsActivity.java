@@ -9,13 +9,12 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
-import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ListPopupWindow;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -33,12 +32,11 @@ import java.util.List;
  * recreates the Bridge onto a clean jar. Purge or persist failure stays
  * inline with a retry message: nothing is saved and nothing reloads.
  * Servers used before are offered in a drop-down; picking one switches to it
- * through the same path.
+ * through the same path, and its remove button drops it from the list.
  */
 public class ServerSettingsActivity extends Activity {
     private EditText input;
-    private Spinner serverPicker;
-    private List<String> servers;
+    private TextView serverPicker;
     private TextView errorLabel;
     private Button applyButton;
     private Button resetButton;
@@ -93,9 +91,8 @@ public class ServerSettingsActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         card.addView(title);
 
-        servers = ServerUrlSettingStore.knownServers(this);
         serverPicker = buildServerPicker(density);
-        if (servers.size() > 1) {
+        if (ServerUrlSettingStore.knownServers(this).size() > 1) {
             LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -184,55 +181,79 @@ public class ServerSettingsActivity extends Activity {
         setContentView(scroll);
     }
 
-    private Spinner buildServerPicker(float density) {
-        Spinner picker = new Spinner(this, Spinner.MODE_DROPDOWN);
-        picker.setContentDescription("Saved servers");
-        ServerUiStyle.styleDropDown(picker, density);
-        picker.setAdapter(new ArrayAdapter<String>(this,
-                android.R.layout.simple_spinner_dropdown_item, servers) {
-            @Override
-            public View getView(int position, View convertView, ViewGroup parent) {
-                TextView label = new TextView(getContext());
-                label.setText(getItem(position));
-                label.setSingleLine(true);
-                label.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-                label.setGravity(Gravity.CENTER_VERTICAL);
-                label.setCompoundDrawablesRelativeWithIntrinsicBounds(
-                        0, 0, android.R.drawable.arrow_down_float, 0);
-                ServerUiStyle.styleDropDownText(label, density);
-                return label;
-            }
-
-            @Override
-            public View getDropDownView(int position, View convertView, ViewGroup parent) {
-                TextView row = new TextView(getContext());
-                row.setText(getItem(position));
-                ServerUiStyle.styleDropDownText(row, density);
-                return row;
-            }
-        });
-        showSelectedServer(picker);
-        picker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                switchTo(servers.get(position));
-            }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-            }
-        });
+    /** Collapsed drop-down: the server in use, opening the list on tap. */
+    private TextView buildServerPicker(float density) {
+        TextView picker = new TextView(this);
+        picker.setText(ServerUrlSettingStore.selected(this));
+        picker.setSingleLine(true);
+        picker.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        picker.setGravity(Gravity.CENTER_VERTICAL);
+        picker.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                0, 0, android.R.drawable.arrow_down_float, 0);
+        picker.setBackground(ServerUiStyle.outlineButtonBackground(density));
+        ServerUiStyle.styleDropDownText(picker, density);
+        picker.setOnClickListener(v -> openServerList(density));
         return picker;
     }
 
-    private void showSelectedServer(Spinner picker) {
-        picker.setSelection(servers.indexOf(ServerUrlSettingStore.selected(this)), false);
+    private void openServerList(float density) {
+        List<String> servers = ServerUrlSettingStore.knownServers(this);
+        ListPopupWindow popup = new ListPopupWindow(this);
+        popup.setAnchorView(serverPicker);
+        popup.setModal(true);
+        popup.setBackgroundDrawable(ServerUiStyle.fieldBackground(density));
+        popup.setAdapter(new ArrayAdapter<String>(this, 0, servers) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                return buildServerRow(getItem(position), popup, density);
+            }
+        });
+        popup.setOnItemClickListener((parent, view, position, id) -> {
+            popup.dismiss();
+            switchTo(servers.get(position));
+        });
+        popup.show();
     }
 
-    /**
-     * Drop-down choice. The spinner also reports its initial and restored
-     * positions, so the server already in use is ignored.
-     */
+    private View buildServerRow(String server, ListPopupWindow popup, float density) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        // A focusable remove button would swallow the list's row taps.
+        row.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+
+        TextView label = new TextView(this);
+        label.setText(server);
+        ServerUiStyle.styleDropDownText(label, density);
+        row.addView(label, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (ServerUrlSettingStore.removable(this, server)) {
+            TextView remove = new TextView(this);
+            remove.setText("✕");
+            remove.setContentDescription("Remove " + server);
+            ServerUiStyle.styleDropDownText(remove, density);
+            remove.setGravity(Gravity.CENTER);
+            int target = (int) (48 * density);
+            remove.setOnClickListener(v -> {
+                popup.dismiss();
+                removeServer(server);
+            });
+            row.addView(remove, new LinearLayout.LayoutParams(target, target));
+        }
+        return row;
+    }
+
+    private void removeServer(String server) {
+        if (!ServerUrlSettingStore.forget(this, server)) {
+            showError("Couldn't remove server. Retry.");
+            return;
+        }
+        Toast.makeText(this, "Removed " + server, Toast.LENGTH_SHORT).show();
+        if (ServerUrlSettingStore.knownServers(this).size() < 2) {
+            serverPicker.setVisibility(View.GONE);
+        }
+    }
+
     private void switchTo(String server) {
         if (server.equals(ServerUrlSettingStore.selected(this))) {
             return;
@@ -247,7 +268,6 @@ public class ServerSettingsActivity extends Activity {
     private void showError(String message) {
         errorLabel.setText(message);
         errorLabel.setVisibility(View.VISIBLE);
-        showSelectedServer(serverPicker);
     }
 
     private void resetToDefault() {

@@ -534,7 +534,10 @@ validated persisted override, else the flavor default.
   (`server_urls_remembered`, same preferences file; valid https origins
   only). Once there is more than one known server, a drop-down above the URL
   field lists the build default, then the remembered servers in first-use
-  order. Picking one switches immediately through the Apply/Reset path.
+  order. Picking one switches immediately through the Apply/Reset path. The
+  ✕ on a row removes that server from the list; the build default and the
+  server in use have none. Removal leaves any sealed credentials for that
+  origin in place.
 - **Entry points**: Server settings appears in the existing chat settings
   panel (opened with the usual gear) and below the signup link on Login.
   Both use the existing Bootstrap button styles and are hidden in ordinary

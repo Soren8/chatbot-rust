@@ -112,6 +112,17 @@ public final class ServerUrlSettingStore {
                 flavorResource(context));
     }
 
+    /** Whether the settings drop-down may offer to remove this server. */
+    public static boolean removable(Context context, String server) {
+        return ServerUrlSelection.removable(selectionPrefs(context.getApplicationContext()),
+                flavorResource(context), server);
+    }
+
+    /** Remove a server from the settings drop-down; false when that is not saved. */
+    public static boolean forget(Context context, String server) {
+        return ServerUrlSelection.forget(selectionPrefs(context.getApplicationContext()), server);
+    }
+
     /** Async purge delivery; always invoked on the main thread. */
     public interface PurgeCallback {
         void onDone(boolean ok);

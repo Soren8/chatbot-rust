@@ -116,9 +116,26 @@ public final class ServerUrlSelection {
         Set<String> servers = remembered(prefs);
         addValid(servers, previous);
         addValid(servers, value);
-        prefs.commitString(PREF_REMEMBERED,
-                servers.isEmpty() ? null : String.join("\n", servers));
+        saveRemembered(prefs, servers);
         return true;
+    }
+
+    /** Drop a server from the remembered ones. False when that is not saved. */
+    public static boolean forget(Prefs prefs, String server) {
+        Set<String> servers = remembered(prefs);
+        servers.remove(server);
+        return saveRemembered(prefs, servers);
+    }
+
+    /** The flavor default and the selected server always stay listed. */
+    public static boolean removable(Prefs prefs, Supplier<String> resource, String server) {
+        return !server.equals(flavorDefault(resource))
+                && !server.equals(selected(prefs, resource));
+    }
+
+    private static boolean saveRemembered(Prefs prefs, Set<String> servers) {
+        return prefs.commitString(PREF_REMEMBERED,
+                servers.isEmpty() ? null : String.join("\n", servers));
     }
 
     /**

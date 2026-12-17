@@ -208,6 +208,39 @@ public class ServerUrlSelectionTest {
     }
 
     @Test
+    public void forgottenServerLeavesTheListUntilUsedAgain() {
+        ServerUrlSelection.saveSwitch(prefs, FLAVOR, "https://a.example");
+        ServerUrlSelection.saveSwitch(prefs, "https://a.example", "https://b.example");
+        assertTrue(ServerUrlSelection.forget(prefs, "https://a.example"));
+        assertEquals(List.of(FLAVOR, "https://b.example"),
+                ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+        assertEquals("selection untouched", "https://b.example",
+                ServerUrlSelection.selected(prefs, () -> FLAVOR));
+        ServerUrlSelection.saveSwitch(prefs, "https://b.example", "https://a.example");
+        assertEquals(List.of(FLAVOR, "https://b.example", "https://a.example"),
+                ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+    }
+
+    @Test
+    public void forgetReportsFailedSave() {
+        ServerUrlSelection.saveSwitch(prefs, FLAVOR, "https://a.example");
+        ServerUrlSelection.saveSwitch(prefs, "https://a.example", null);
+        prefs.commitOk = false;
+        assertFalse(ServerUrlSelection.forget(prefs, "https://a.example"));
+        assertEquals(List.of(FLAVOR, "https://a.example"),
+                ServerUrlSelection.knownServers(prefs, () -> FLAVOR));
+    }
+
+    @Test
+    public void defaultAndSelectedServersAreNotRemovable() {
+        ServerUrlSelection.saveSwitch(prefs, FLAVOR, "https://a.example");
+        ServerUrlSelection.saveSwitch(prefs, "https://a.example", "https://b.example");
+        assertFalse(ServerUrlSelection.removable(prefs, () -> FLAVOR, FLAVOR));
+        assertFalse(ServerUrlSelection.removable(prefs, () -> FLAVOR, "https://b.example"));
+        assertTrue(ServerUrlSelection.removable(prefs, () -> FLAVOR, "https://a.example"));
+    }
+
+    @Test
     public void storeReportsFailedSave() {
         int[] failures = {0};
         ServerUrlSetting.Store store = ServerUrlSelection.store(prefs, () -> failures[0]++);
