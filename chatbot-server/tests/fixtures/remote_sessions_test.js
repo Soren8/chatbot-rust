@@ -345,6 +345,16 @@ async function sendPathCases() {
   assert.equal(abortBody.set_id, undefined, 'remote abort must not include set_id');
   abortCall.resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({}), text: async () => '' });
   await stopping;
+
+  // A refused prompt still settles, so later updates are not held back.
+  promptEnded = null;
+  world.userInput._val = 'busy';
+  gen.sendMessage();
+  await flush();
+  const refused = fetchCalls[fetchCalls.length - 1];
+  refused.resolve({ status: 409, ok: false, headers: { get: () => null }, text: async () => 'busy' });
+  await flush(120);
+  assert.equal(promptEnded, 's1', 'prompt-end hook fires for a failed prompt');
   console.log('remote_sessions send-path cases ran');
 }
 
@@ -435,10 +445,185 @@ async function transcriptCases() {
   console.log('remote_sessions transcript cases ran');
 }
 
+// A page refresh reopens the OpenCode session that was open, and coming back
+// to the app catches the view up with OpenCode.
+function makeRemoteWorld(opts) {
+  const w = { store: opts.store || {}, list: opts.list, listFails: false, histories: [], sources: [], entered: [], closed: 0,
+    timers: [], abandoned: 0, hidden: false, now: 1000 };
+  const selector = fakeEl('#set-selector');
+  const group = fakeEl('optgroup');
+  selector.append(group);
+  selector.find = () => group;
+  w.selector = selector;
+  w.unit = Remote.createRemoteSessions({
+    $: (s) => {
+      if (s === '#set-selector') return selector;
+      return fakeEl(String(s));
+    },
+    request: async (url) => {
+      if (url === '/remote/sessions') {
+        if (w.listFails) throw new Error('offline');
+        return { ok: true, json: async () => ({ sessions: w.list }) };
+      }
+      if (url.endsWith('/history')) {
+        w.histories.push(url);
+        return { ok: true, json: async () => ({ session_id: 'oc1', messages: [] }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+    withCsrf: (h) => h, isLoggedIn: () => true, appendMessage: () => {}, markRemoteLocalOnly: () => {},
+    clearChatContent: () => {},
+    onEnterRemote: (id) => { w.entered.push(id); },
+    onRemoteClosed: () => { w.closed++; },
+    abandonPrompt: () => { w.abandoned++; },
+    createEventSource: (url) => { const es = new FakeEventSource(url); es.readyState = 1; w.sources.push(es); return es; },
+    getStorage: () => ({
+      getItem: (k) => (k in w.store ? w.store[k] : null),
+      setItem: (k, v) => { w.store[k] = String(v); },
+      removeItem: (k) => { delete w.store[k]; },
+    }),
+    getOrigin: () => '', getBasePath: () => '', now: () => w.now,
+    setTimeout: (fn, ms) => { w.timers.push({ fn, ms }); return w.timers.length; },
+    clearTimeout: (id) => { if (w.timers[id - 1]) w.timers[id - 1].fn = () => {}; },
+    isDocumentHidden: () => w.hidden,
+  });
+  w.fire = (ms) => { const due = w.timers.filter((t) => t.ms === ms); w.timers = w.timers.filter((t) => t.ms !== ms); due.forEach((t) => t.fn()); };
+  w.hideFor = async (ms) => {
+    w.hidden = true; w.unit.onVisibilityChange();
+    w.now += ms;
+    w.hidden = false; w.unit.onVisibilityChange();
+    await flush();
+  };
+  return w;
+}
+
+const entry = (id, oc, device) => ({ id, opencode_session_id: oc, title: 'T', device_name: device || 'laptop' });
+
+async function refreshCases() {
+  const first = makeRemoteWorld({ list: [entry('s1', 'oc1'), entry('s2', 'oc2')] });
+  await first.unit.refreshSessions();
+  await first.unit.onSetSelectorChange('remote:s1');
+
+  // Same socket.
+  let w = makeRemoteWorld({ store: Object.assign({}, first.store), list: first.list });
+  assert.equal(await w.unit.restoreSaved(), true, 'the open session is restored after a refresh');
+  assert.deepEqual(w.entered, ['s1']);
+  assert.equal(w.selector._val, 'remote:s1', 'the selector shows the restored session');
+
+  // OpenCode reconnected: new socket id, same OpenCode session.
+  w = makeRemoteWorld({ store: Object.assign({}, first.store), list: [entry('n2', 'oc2'), entry('n1', 'oc1')] });
+  assert.equal(await w.unit.restoreSaved(), true);
+  assert.deepEqual(w.entered, ['n1'], 'the session is found by its OpenCode id');
+
+  // Gone, and unreachable: the caller opens the saved set.
+  w = makeRemoteWorld({ store: Object.assign({}, first.store), list: [entry('s2', 'oc2')] });
+  assert.equal(await w.unit.restoreSaved(), false, 'never opens some other session');
+  assert.deepEqual(w.entered, []);
+  w = makeRemoteWorld({ store: Object.assign({}, first.store), list: [] });
+  w.listFails = true;
+  assert.equal(await w.unit.restoreSaved(), false);
+
+  // Choosing a saved chat forgets the session, even during the restore.
+  w = makeRemoteWorld({ store: Object.assign({}, first.store), list: first.list });
+  const restoring = w.unit.restoreSaved();
+  w.unit.onSetSelectorChange('set-A');
+  assert.equal(await restoring, true, 'the choice made meanwhile stands');
+  assert.deepEqual(w.entered, []);
+  await first.unit.onSetSelectorChange('set-A');
+  w = makeRemoteWorld({ store: first.store, list: first.list });
+  assert.equal(await w.unit.restoreSaved(), false, 'leaving the remote view forgets it');
+  console.log('remote_sessions refresh cases ran');
+}
+
+async function resumeCases() {
+  async function open() {
+    const w = makeRemoteWorld({ list: [entry('s1', 'oc1')] });
+    await w.unit.refreshSessions();
+    await w.unit.onSetSelectorChange('remote:s1');
+    w.histories.length = 0;
+    return w;
+  }
+
+  let w = await open();
+  await w.hideFor(60000);
+  assert.deepEqual(w.histories, ['/remote/sessions/s1/history'], 'resume reloads the transcript');
+  assert.equal(w.sources.length, 2, 'resume reopens the event stream');
+  assert.ok(w.sources[0].closed);
+
+  // The event stream reconnecting by itself missed changes too.
+  w.histories.length = 0;
+  w.sources[1].emit('open');
+  await flush();
+  assert.equal(w.histories.length, 0, 'the first open has nothing to catch up on');
+  w.sources[1].emit('open');
+  await flush();
+  assert.equal(w.histories.length, 1, 'a reconnect reloads the transcript');
+
+  // OpenCode reconnected while the phone was locked.
+  w = await open();
+  w.list = [entry('n1', 'oc1')];
+  await w.hideFor(60000);
+  assert.equal(w.unit.getActiveRemoteId(), 'n1', 'the view follows the new socket');
+  assert.equal(w.selector._val, 'remote:n1');
+  assert.equal(w.closed, 0);
+
+  // Really gone: reported once.
+  w = await open();
+  w.list = [];
+  await w.hideFor(60000);
+  await w.hideFor(60000);
+  assert.equal(w.closed, 1, 'a missing session is shown as disconnected');
+
+  // Network not back yet: not a disconnect, and the next poll catches up.
+  w = await open();
+  w.listFails = true;
+  w.unit.startPolling();
+  await w.hideFor(60000);
+  assert.equal(w.closed, 0);
+  assert.equal(w.unit.isRemoteClosed(), false);
+  w.listFails = false;
+  w.histories.length = 0;
+  w.fire(5000);
+  await flush();
+  assert.equal(w.histories.length, 1, 'the poll finishes the failed resume');
+
+  // A reply stream that died during the lock gives way to the transcript.
+  w = await open();
+  w.unit.notifyPromptStart('s1');
+  await w.hideFor(60000);
+  assert.equal(w.histories.length, 0, 'a reply that may still be streaming is left alone');
+  w.fire(4000);
+  await flush();
+  assert.equal(w.abandoned, 1, 'the dead stream is dropped');
+  assert.equal(w.histories.length, 1);
+  w.unit.handleRemoteEvent('changed', { session_id: 'oc1' });
+  await flush();
+  assert.equal(w.histories.length, 2, 'live progress is shown again');
+
+  // One that is still delivering keeps going.
+  w = await open();
+  w.unit.notifyPromptStart('s1');
+  await w.hideFor(60000);
+  w.unit.notifyPromptProgress('s1');
+  w.fire(4000);
+  await flush();
+  assert.equal(w.abandoned, 0);
+
+  // A refused prompt keeps its error on screen but does not block updates.
+  w = await open();
+  w.unit.notifyPromptStart('s1');
+  await w.unit.notifyPromptEnd('s1', { failed: true });
+  assert.equal(w.histories.length, 0);
+  assert.equal(w.unit.handleRemoteEvent('changed', { session_id: 'oc1' }).action, 'reload');
+  console.log('remote_sessions resume cases ran');
+}
+
 (async () => {
   await sidebarCases();
   await transcriptCases();
   await sendPathCases();
+  await refreshCases();
+  await resumeCases();
   console.log('remote_sessions: all cases ran');
   done();
 })().catch((e) => { console.error(e && e.stack || e); process.exit(1); });

@@ -81,19 +81,30 @@ A connected OpenCode session is a conversation, picked where saved chats are pic
   `{id, opencode_session_id, title, directory, host, device_name, busy}`.
   `id` is the server's id for the socket, not the OpenCode session id.
 - The set selector shows them in an **OpenCode** group above the saved
-  chats, refreshed every 5 s and on focus. Each entry shows the OpenCode session
-  title (or the device name before one exists) and the device name.
+  chats, refreshed every 5 s and on resume. Each entry shows the OpenCode
+  session title (or the device name before one exists) and the device name.
 - Opening one switches the main view to that session: no saved set is
   selected, the header shows the OpenCode title, and the transcript comes from
   `GET /remote/sessions/{id}/history` (last 50 messages). Opening a saved chat
   leaves the remote view.
+- A page refresh reopens the session that was open. The tab remembers it in
+  `sessionStorage` and finds it again by `id`, or by OpenCode session id if
+  OpenCode reconnected. If it is no longer connected, the last saved chat
+  opens instead.
+- On resume (the app regains focus, becomes visible or comes back online) the
+  browser refreshes the list, reopens the event stream and reloads the
+  transcript. If OpenCode reconnected meanwhile, the view moves to the new
+  socket. If the server cannot be reached, the next 5 s poll tries again.
 - While a remote session is open the browser holds
   `GET /remote/sessions/{id}/events`, a server-sent event stream:
   - `session` `{session_id, title, directory}`: OpenCode switched session or
     renamed it. A changed `session_id` reloads the transcript; a new title
     updates the header and the selector entry.
   - `changed` `{session_id}`: reload the transcript, unless a chat prompt is
-    streaming (then reload once it ends).
+    streaming (then reload once it ends). The server also sends it, at most
+    every 500 ms for text, while a chat prompt is being answered but its
+    response stream is gone, so a refreshed or resumed page shows the reply
+    as it grows.
   - `closed`: the socket went away; the view shows the session as
     disconnected and the entry leaves the selector on the next refresh.
 - Sending calls `POST /remote/sessions/{id}/prompt` (CSRF) with `{message}`.

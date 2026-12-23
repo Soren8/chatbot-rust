@@ -23,10 +23,17 @@
   // onRemoteLeft()?, onRemoteTitleChange(session)?, onRemoteClosed(session)?,
   // createEventSource(url)?, getOrigin() -> location.origin,
   // getBasePath() -> '' or '/sub', setTimeout(fn, ms), clearTimeout(id),
-  // isDocumentHidden(), now()?
+  // isDocumentHidden(), now()?, getStorage() -> per-tab Storage?,
+  // abandonPrompt()? (stop reading a prompt stream without aborting OpenCode)
 
   function createRemoteSessions(deps) {
     var POLL_MS = 5000;
+    var RESUME_TIMEOUT_MS = 8000;
+    // Hidden at least this long, a prompt stream may have died silently; it
+    // then has PROMPT_STALL_MS to deliver something.
+    var LONG_HIDDEN_MS = 10000;
+    var PROMPT_STALL_MS = 4000;
+    var SAVED_KEY = 'openRemoteSession';
     var pollTimer = null;
     var countdownTimer = null;
     var codeExpiryAt = 0;
@@ -40,6 +47,10 @@
     var promptStreaming = false;
     var pendingReload = false;    // changed arrived while streaming
     var rendered = [];            // [{role, key, $el}] transcript bubbles in DOM order
+    var promptProgress = 0;       // counts chunks of prompt streams
+    var hiddenAt = null;
+    var resuming = null;          // resume in flight
+    var resumeFailed = false;     // the next poll tries again
     var loadGen = 0;              // latest transcript fetch; older answers are dropped
 
     function $(selector) { return deps.$(selector); }
@@ -165,9 +176,79 @@
       return $group;
     }
 
+    // --- The open session, remembered across a page refresh ---
+
+    function storage() {
+      try { return typeof deps.getStorage === 'function' ? deps.getStorage() : null; } catch (e) { return null; }
+    }
+
+    function openIdentity() {
+      var entry = activeSession || {};
+      return {
+        id: activeId,
+        opencode_session_id: activeOpenCodeId || entry.opencode_session_id || null,
+        device_name: entry.device_name || null
+      };
+    }
+
+    function saveOpenSession() {
+      var store = storage();
+      if (!store || !activeId) return;
+      try { store.setItem(SAVED_KEY, JSON.stringify(openIdentity())); } catch (e) {}
+    }
+
+    function forgetSaved() {
+      var store = storage();
+      if (!store) return;
+      try { store.removeItem(SAVED_KEY); } catch (e) {}
+    }
+
+    function readSaved() {
+      var store = storage();
+      if (!store) return null;
+      try {
+        var saved = JSON.parse(store.getItem(SAVED_KEY) || 'null');
+        return saved && saved.id ? saved : null;
+      } catch (e) { return null; }
+    }
+
+    function hasSaved() { return !!readSaved(); }
+
+    // The server id changes whenever OpenCode reconnects, so fall back to the
+    // OpenCode session, or for a home screen to the device's only session.
+    function findSession(identity) {
+      var same = sessionById(identity.id);
+      if (same) return same;
+      var onDevice = sessions.filter(function (s) { return s.device_name === identity.device_name; });
+      if (!identity.opencode_session_id) return onDevice.length === 1 ? onDevice[0] : null;
+      function matches(s) { return s.opencode_session_id === identity.opencode_session_id; }
+      return onDevice.filter(matches)[0] || sessions.filter(matches)[0] || null;
+    }
+
+    // Resolves true when the page needs no saved set opened: the session is
+    // open again, or the user chose something else meanwhile.
+    function restoreSaved() {
+      if (!hasSaved()) return Promise.resolve(false);
+      return fetchSessions().then(function (ok) {
+        var saved = readSaved();
+        if (activeId || !saved) return true;
+        var match = ok ? findSession(saved) : null;
+        if (!match) return false;
+        enterRemoteView(match.id);
+        restoreSelection();
+        return true;
+      });
+    }
+
     function refreshSessions() {
-      if (!deps.isLoggedIn()) return Promise.resolve([]);
+      return fetchSessions().then(function (ok) { return ok ? sessions : []; });
+    }
+
+    // Resolves false when the list could not be fetched.
+    function fetchSessions() {
+      if (!deps.isLoggedIn()) return Promise.resolve(false);
       return deps.request('/remote/sessions', { method: 'GET' }).then(function (response) {
+        if (response.ok === false) throw new Error('Could not list remote sessions');
         return response.json();
       }).then(function (data) {
         var previous = sessions.map(function (x) { return x.id; });
@@ -185,11 +266,14 @@
         // Keep the open session's latest entry (title/id) current.
         if (activeId) {
           var fresh = sessionById(activeId);
-          if (fresh) activeSession = fresh;
+          if (fresh) {
+            activeSession = fresh;
+            saveOpenSession();
+          }
         }
         renderSessions(sessions);
-        return sessions;
-      }).catch(function () { return []; });
+        return true;
+      }).catch(function () { return false; });
     }
 
     function renderSessions(list) {
@@ -229,7 +313,11 @@
     function startPolling() {
       stopPolling();
       function tick() {
-        if (!deps.isDocumentHidden()) refreshSessions();
+        if (!deps.isDocumentHidden()) {
+          var streamDead = !!(activeId && eventSource && eventSource.readyState === 2);
+          if (resumeFailed || streamDead) resume();
+          else refreshSessions();
+        }
         pollTimer = deps.setTimeout(tick, POLL_MS);
       }
       pollTimer = deps.setTimeout(tick, POLL_MS);
@@ -240,8 +328,72 @@
       pollTimer = null;
     }
 
-    // Refresh on focus as well as on the 5 s poll.
-    function onDocumentFocus() { return refreshSessions(); }
+    // --- Catching up after the page was in the background or offline ---
+
+    function onVisibilityChange() {
+      if (deps.isDocumentHidden()) {
+        hiddenAt = nowMs();
+        return Promise.resolve();
+      }
+      var longHidden = hiddenAt != null && nowMs() - hiddenAt >= LONG_HIDDEN_MS;
+      hiddenAt = null;
+      if (longHidden && promptStreaming) watchStalledPrompt();
+      return resume();
+    }
+
+    // Refresh the list and bring the open session up to date: events sent
+    // while the page was suspended are lost, so reopen the event stream and
+    // reload the transcript.
+    function resume() {
+      if (resuming) return resuming;
+      var timer = null;
+      var timeout = new Promise(function (resolve) {
+        timer = deps.setTimeout(function () { resolve(false); }, RESUME_TIMEOUT_MS);
+      });
+      resuming = Promise.race([fetchSessions(), timeout]).then(function (ok) {
+        deps.clearTimeout(timer);
+        resuming = null;
+        resumeFailed = !ok;
+        if (ok && activeId) return catchUp();
+      });
+      return resuming;
+    }
+
+    function catchUp() {
+      if (!sessionById(activeId)) {
+        var match = findSession(openIdentity());
+        if (match) {
+          var entered = enterRemoteView(match.id);
+          restoreSelection();
+          return entered;
+        }
+        // Without an event stream the disconnect was already reported.
+        if (eventSource) handleRemoteEvent('closed');
+        return;
+      }
+      openEventStream(activeId);
+      return reloadUnlessStreaming();
+    }
+
+    function reloadUnlessStreaming() {
+      if (promptStreaming) {
+        pendingReload = true;
+        return Promise.resolve();
+      }
+      return reloadTranscript();
+    }
+
+    // A connection that died while the phone slept can look open forever.
+    // Hand over to transcript reloads; OpenCode keeps working on the reply.
+    function watchStalledPrompt() {
+      var id = activeId;
+      var seen = promptProgress;
+      deps.setTimeout(function () {
+        if (!promptStreaming || activeId !== id || promptProgress !== seen) return;
+        if (typeof deps.abandonPrompt === 'function') deps.abandonPrompt();
+        notifyPromptEnd(id);
+      }, PROMPT_STALL_MS);
+    }
 
     // --- Remote view: enter / leave, transcript ---
 
@@ -271,7 +423,10 @@
         .then(function (data) {
           if (gen !== loadGen || activeId !== sessionId) return [];
           var messages = (data && data.messages) || [];
-          if (data && data.session_id != null) activeOpenCodeId = data.session_id;
+          if (data && data.session_id != null) {
+            activeOpenCodeId = data.session_id;
+            saveOpenSession();
+          }
           renderHistory(messages);
           return messages;
         });
@@ -362,6 +517,12 @@
       try { es = deps.createEventSource(url); } catch (e) { return; }
       eventSource = es;
       if (!es || typeof es.addEventListener !== 'function') return;
+      var opened = false;
+      es.addEventListener('open', function () {
+        // A reconnect: whatever changed in between was not delivered.
+        if (opened && es === eventSource) reloadUnlessStreaming();
+        opened = true;
+      });
       ['session', 'changed', 'closed'].forEach(function (name) {
         es.addEventListener(name, function (ev) {
           var data = null;
@@ -378,6 +539,7 @@
       pendingReload = false;
       activeOpenCodeId = null;
       activeSession = sessionById(id) || { id: id };
+      saveOpenSession();
       resetTranscript();
       if (typeof deps.onEnterRemote === 'function') deps.onEnterRemote(id, activeSession);
       openEventStream(id);
@@ -385,6 +547,7 @@
     }
 
     function leaveRemoteView() {
+      forgetSaved();
       if (!activeId) return Promise.resolve();
       activeId = null;
       activeSession = null;
@@ -432,6 +595,7 @@
         }
         if (switched || first) {
           activeOpenCodeId = newId;
+          saveOpenSession();
           if (switched) resetTranscript();
           reloadTranscript();
           return { action: 'reload' };
@@ -458,11 +622,19 @@
     function notifyPromptStart(id) {
       if (id && activeId && id !== activeId) return;
       promptStreaming = true;
+      promptProgress++;
     }
 
-    function notifyPromptEnd(id) {
+    function notifyPromptProgress(id) {
+      if (id === activeId) promptProgress++;
+    }
+
+    // outcome.failed: OpenCode never took the prompt. Its error stays in the
+    // view, so reload only if something else changed meanwhile.
+    function notifyPromptEnd(id, outcome) {
       if (id && activeId && id !== activeId) return Promise.resolve();
       promptStreaming = false;
+      if (outcome && outcome.failed && !pendingReload) return Promise.resolve();
       if (activeId) adoptStreamedBubbles();
       if (pendingReload && activeId) {
         pendingReload = false;
@@ -495,7 +667,10 @@
       restoreSelection: restoreSelection,
       startPolling: startPolling,
       stopPolling: stopPolling,
-      onDocumentFocus: onDocumentFocus,
+      hasSaved: hasSaved,
+      restoreSaved: restoreSaved,
+      resume: resume,
+      onVisibilityChange: onVisibilityChange,
       loadHistory: loadHistory,
       reloadTranscript: reloadTranscript,
       renderHistory: renderHistory,
@@ -504,6 +679,7 @@
       leaveRemoteView: leaveRemoteView,
       handleRemoteEvent: handleRemoteEvent,
       notifyPromptStart: notifyPromptStart,
+      notifyPromptProgress: notifyPromptProgress,
       notifyPromptEnd: notifyPromptEnd,
       requestNewSession: requestNewSession,
       isRemoteActive: isRemoteActive,

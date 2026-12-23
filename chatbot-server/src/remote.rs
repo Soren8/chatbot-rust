@@ -72,6 +72,8 @@ const HISTORY_LIMIT: u32 = 50;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENTS_QUEUE: usize = 64;
 const EVENTS_KEEPALIVE: Duration = Duration::from_secs(20);
+/// Minimum gap between `changed` events for text of an unread reply.
+const UNREAD_REPLY_INTERVAL: Duration = Duration::from_millis(500);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 const CLAIM_PER_IP_LIMIT: u32 = 10;
@@ -131,6 +133,8 @@ struct PairCode {
 struct PromptSlot {
     id: String,
     tx: mpsc::Sender<String>,
+    /// Last `changed` sent for text nobody read from the reply stream.
+    announced: Option<Instant>,
 }
 
 struct LiveSession {
@@ -755,6 +759,7 @@ pub async fn handle_prompt(
             PromptSlot {
                 id: prompt_id.clone(),
                 tx: reply_tx,
+                announced: None,
             },
         );
         out
@@ -1174,11 +1179,25 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
             let Some(prompt_id) = value.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
                 return;
             };
-            let Some(slot) = st.prompts.get(&prompt_id) else {
+            let Some(slot) = st.prompts.get_mut(&prompt_id) else {
                 return;
             };
             let tx = slot.tx.clone();
             let rendered = render_prompt_frame(&value);
+            // The page that sent the prompt may be gone (refreshed, suspended):
+            // open views then follow the reply through `changed` reloads.
+            if tx.is_closed() {
+                let due = kind != "delta"
+                    || slot.announced.is_none_or(|at| at.elapsed() >= UNREAD_REPLY_INTERVAL);
+                if due {
+                    slot.announced = Some(now());
+                    if let Some(s) = st.sessions.get(session_id) {
+                        let _ = s.events.send(SseMsg::Changed {
+                            session_id: s.opencode_session_id.clone(),
+                        });
+                    }
+                }
+            }
             drop(st);
             if kind == "done" || kind == "error" {
                 let mut st2 = registry.lock();

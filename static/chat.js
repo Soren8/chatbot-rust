@@ -1418,8 +1418,11 @@ var chatGeneration = ChatGeneration.createChatGeneration({
   onRemotePromptStart: function (id) {
     if (remoteSessions) remoteSessions.notifyPromptStart(id);
   },
-  onRemotePromptEnd: function (id) {
-    if (remoteSessions) remoteSessions.notifyPromptEnd(id);
+  onRemotePromptProgress: function (id) {
+    if (remoteSessions) remoteSessions.notifyPromptProgress(id);
+  },
+  onRemotePromptEnd: function (id, outcome) {
+    if (remoteSessions) remoteSessions.notifyPromptEnd(id, outcome);
   },
   remotePromptRequest: function (url, init) { return activitySync.request(url, init); },
   markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
@@ -1503,9 +1506,12 @@ var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.crea
     // Settle any in-flight generation quietly (signal abort, no durable
     // persist), then the unit clears the view and loads the transcript.
     settleChatRequestForSetSwitch();
+    $('#user-input').prop('disabled', false);
     syncRemoteChrome(session);
     refreshPrivacyControls();
   },
+  abandonPrompt: settleChatRequestForSetSwitch,
+  getStorage: function () { return sessionStorage; },
   onRemoteLeft: function () {
     syncRemoteChrome(null);
     refreshPrivacyControls();
@@ -1541,7 +1547,10 @@ if (remoteSessions) {
   });
   $('#remote-pair-copy').on('click', function () { remoteSessions.copyPairingString(); });
   $('#modelSelect').on('focus', function () { remoteSessions.refreshSessions(); });
-  window.addEventListener('focus', function () { remoteSessions.onDocumentFocus(); });
+  ['focus', 'online', 'resume'].forEach(function (name) {
+    window.addEventListener(name, function () { remoteSessions.resume(); });
+  });
+  document.addEventListener('visibilitychange', function () { remoteSessions.onVisibilityChange(); });
   if (window.APP_DATA && window.APP_DATA.loggedIn) {
     remoteSessions.loadDevices();
     remoteSessions.refreshSessions();
@@ -2552,7 +2561,19 @@ $(document).ready(function() {
           }
 
           if (shouldTriggerChange && !(remoteSessions && remoteSessions.isRemoteActive())) {
-            $selector.trigger('change');
+            if (!remoteSessions || !remoteSessions.hasSaved()) {
+              $selector.trigger('change');
+              return;
+            }
+            // A refresh inside an OpenCode session reopens that session. The
+            // saved set stays the one to go back to.
+            if (!selectedIsRemote && $selectedOpt.length) {
+              window.APP_DATA.lastSetId = $selectedOpt.val();
+              window.APP_DATA.lastSet = $selectedOpt.attr('data-name') || $selectedOpt.val();
+            }
+            return remoteSessions.restoreSaved().then(function (restored) {
+              if (!restored) $selector.trigger('change');
+            });
           }
         })
         .catch(function(error) {
@@ -2580,10 +2601,13 @@ $(document).ready(function() {
         }
         return;
       }
-      if (remoteSessions && remoteSessions.isRemoteActive()) {
+      if (remoteSessions) {
+        const wasRemote = remoteSessions.isRemoteActive();
         remoteSessions.onSetSelectorChange(setId);
-        $('#user-input').prop('disabled', false);
-        syncRemoteChrome(null);
+        if (wasRemote) {
+          $('#user-input').prop('disabled', false);
+          syncRemoteChrome(null);
+        }
       }
       const setName = $opt.attr('data-name') || setId;
       // Rewind-safe sync: a genuine set switch adopts the new set's version;

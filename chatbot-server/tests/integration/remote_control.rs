@@ -774,3 +774,54 @@ async fn remote_view_stt_is_authorized_by_an_owned_live_session() {
     handle.abort();
     stt_handle.abort();
 }
+
+/// A page that was refreshed or suspended mid-reply no longer reads the prompt
+/// stream; it follows the reply through `changed` events instead.
+#[tokio::test]
+async fn prompt_progress_reaches_events_once_the_prompt_stream_is_gone() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, _device) = claim(&router, &code, true).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "My Project").await;
+    let _ = wait_opencode_session_id(&router, &alice, "oc-1").await;
+    let session_id = listed_session_id(&router, &alice).await;
+
+    let mut events = sse_request(addr, &format!("/remote/sessions/{session_id}/events"), &alice)
+        .send().await.unwrap().bytes_stream();
+    read_sse_until(&mut events, "event: session").await;
+
+    let mut reply = reqwest::Client::new()
+        .post(format!("http://{addr}/remote/sessions/{session_id}/prompt"))
+        .header("Cookie", &alice.cookie).header("X-Enc-Key", KEY).header("X-CSRF-Token", &alice.csrf)
+        .header("Content-Type", "application/json")
+        .body(json!({"message":"go"}).to_string())
+        .send().await.unwrap();
+    assert_eq!(reply.status(), 200);
+    let id = recv_json(&mut ws).await["id"].as_str().unwrap().to_string();
+    let delta = |text: &str| Message::Text(json!({"type":"delta","id":id,"channel":"answer","text":text}).to_string().into());
+
+    ws.send(delta("one")).await.unwrap();
+    assert!(reply.chunk().await.unwrap().is_some());
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), read_sse_until(&mut events, "event: changed")).await;
+    assert!(quiet.is_err(), "a reply being read must not trigger reloads");
+
+    drop(reply);
+    let mut seen = false;
+    for _ in 0..60 {
+        ws.send(delta("more")).await.unwrap();
+        if tokio::time::timeout(std::time::Duration::from_millis(50), read_sse_until(&mut events, "event: changed")).await.is_ok() {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "progress must be announced once nobody reads the reply");
+
+    // Drain what is queued, then the end of the reply is announced as well.
+    while tokio::time::timeout(std::time::Duration::from_millis(700), read_sse_until(&mut events, "event: changed")).await.is_ok() {}
+    ws.send(Message::Text(json!({"type":"done","id":id}).to_string().into())).await.unwrap();
+    let last = read_sse_until(&mut events, "event: changed").await;
+    assert!(last.contains("\"session_id\":\"oc-1\""), "changed event: {last}");
+    handle.abort();
+}

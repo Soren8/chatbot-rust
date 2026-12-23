@@ -97,6 +97,7 @@
     var recoveredActivity = null;
     var pendingImageData = null;
     var pendingImagePreview = null;
+    var remotePromptRun = 0;
 
     function $(selector) { return deps.$(selector); }
     function appendMessage(text, cls, pairIndex) { return deps.appendMessage(text, cls, pairIndex); }
@@ -822,6 +823,16 @@
 
       function live() { return isLiveChatRequest(seq) && isLiveConversation(chatBinding); }
 
+      // Exactly one end per start, and none once a newer prompt has started.
+      var promptRun = ++remotePromptRun;
+      var promptEnded = false;
+      function endPrompt(outcome) {
+        if (promptEnded || promptRun !== remotePromptRun) return;
+        promptEnded = true;
+        if (typeof deps.onRemotePromptEnd !== 'function') return;
+        try { deps.onRemotePromptEnd(remoteId, outcome); } catch (e) {}
+      }
+
       if (typeof deps.onRemotePromptStart === 'function') {
         try { deps.onRemotePromptStart(remoteId); } catch (e) {}
       }
@@ -833,6 +844,7 @@
       }).then(function (response) {
         if (!live()) {
           try { if (response.body && typeof response.body.cancel === 'function') swallowCancel(response.body.cancel()); } catch (e) {}
+          endPrompt();
           return;
         }
         if (response.status === 401) throw new Error(deps.sessionExpiredSendMessage);
@@ -906,16 +918,18 @@
           markRemoteLocalOnly($pendingUserMessage, $targetElement);
           finishChatRequest(seq);
           deps.finishMessagePlayback($targetElement);
-          if (typeof deps.onRemotePromptEnd === 'function') {
-            try { deps.onRemotePromptEnd(remoteId); } catch (e) {}
-          }
+          endPrompt();
         }
         function readStream() {
           return reader.read().then(function (result) {
             if (!live()) {
               frame.cancel();
               try { if (typeof reader.cancel === 'function') swallowCancel(reader.cancel()); } catch (e) {}
+              endPrompt();
               return;
+            }
+            if (typeof deps.onRemotePromptProgress === 'function') {
+              try { deps.onRemotePromptProgress(remoteId); } catch (e) {}
             }
             if (result.done) {
               flushStreamRemainder();
@@ -931,7 +945,7 @@
             if (deps.isDocumentHidden()) frame.flush();
             return readStream();
           }).catch(function (err) {
-            if (!live()) return;
+            if (!live()) { endPrompt(); return; }
             settleButtons($targetElement);
             try { deps.console.error('Remote stream read failed:', err); } catch (e) {}
             flushStreamRemainder();
@@ -941,7 +955,7 @@
         }
         readStream();
       }).catch(function (error) {
-        if (!live()) return;
+        if (!live()) { endPrompt(); return; }
         try { deps.console.error('Remote chat request failed:', error); } catch (e) {}
         if (error && error.name === 'AbortError') {
           const $lastAI = $('.ai-message:last-child');
@@ -949,7 +963,9 @@
           settleButtons($lastAI);
           markRemoteLocalOnly($pendingUserMessage, $lastAI);
           deps.finishMessagePlayback($lastAI);
+          endPrompt();
         } else {
+          endPrompt({ failed: true });
           const errText = error && error.message ? error.message : String(error);
           if ($pendingUserMessage && $pendingUserMessage.length) {
             deps.paintFailedAiTurn($pendingUserMessage, errText);
