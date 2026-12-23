@@ -126,6 +126,24 @@ impl From<serde_json::Error> for UserStoreError {
     }
 }
 
+/// Whether `root` holds any account or enrolled key verifier. Creates nothing.
+pub(crate) fn has_accounts(root: &Path) -> Result<bool, UserStoreError> {
+    match fs::read(root.join("users.json")) {
+        Ok(raw) => {
+            if !serde_json::from_slice::<serde_json::Map<String, Value>>(&raw)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    match fs::read_dir(root.join("key_verifiers")) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 impl UserStore {
     pub fn new() -> Result<Self, UserStoreError> {
         let base = env::var("HOST_DATA_DIR")
@@ -609,13 +627,29 @@ fn decoy_password_hash() -> &'static str {
 // Publish a complete file without replacing a concurrently enrolled value.
 // The temp file and destination share a directory/filesystem for atomic hard-link creation.
 fn publish_once(path: &Path, contents: &[u8]) -> Result<bool, UserStoreError> {
+    publish_once_with(path, contents, &mut fs::OpenOptions::new())
+}
+
+/// Publish like [`publish_once`], readable and writable by the owner only.
+pub(crate) fn publish_private_once(path: &Path, contents: &[u8]) -> Result<bool, UserStoreError> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    publish_once_with(path, contents, &mut options)
+}
+
+fn publish_once_with(
+    path: &Path,
+    contents: &[u8],
+    options: &mut fs::OpenOptions,
+) -> Result<bool, UserStoreError> {
     let temp = path.with_extension(format!(
         "tmp.{}-{}",
         std::process::id(),
         SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| -> Result<bool, UserStoreError> {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut file = options.write(true).create_new(true).open(&temp)?;
         file.write_all(contents)?;
         file.sync_all()?;
         match fs::hard_link(&temp, path) {

@@ -475,40 +475,14 @@ where
     deserializer.deserialize_any(BoolVisitor)
 }
 
-/// Reserved placeholder secret keys; never accepted as the configured `SECRET_KEY`.
-const FORBIDDEN_SECRET_KEYS: &[&str] = &["default_secret_key", "your-secret-key-here"];
-
-/// Require a non-default `SECRET_KEY` from the environment. Fail closed at boot.
-fn require_secret_key() -> String {
-    match env::var("SECRET_KEY") {
-        Ok(key) => {
-            let trimmed = key.trim();
-            if trimmed.is_empty() {
-                panic!(
-                    "SECRET_KEY is set but empty; set a non-empty secret via the environment"
-                );
-            }
-            if FORBIDDEN_SECRET_KEYS.contains(&trimmed) {
-                panic!(
-                    "SECRET_KEY must not be the insecure default value; set a unique secret via the environment"
-                );
-            }
-            key
-        }
-        Err(_) => panic!(
-            "SECRET_KEY environment variable is required; refusing to start with a default"
-        ),
-    }
-}
-
 fn load_app_config() -> AppConfig {
     if dotenvy::dotenv().is_ok() {
         debug!("loaded environment variables from .env");
     }
 
-    let secret_key = require_secret_key();
     let host_data_dir =
         PathBuf::from(env::var("HOST_DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
+    let secret_key = crate::secret_key::resolve(&host_data_dir);
     let raw_config = load_yaml_config().unwrap_or_default();
 
     let mut providers = raw_config
@@ -1238,28 +1212,91 @@ mod tests {
         reset();
     }
 
+    /// Boots config against `data` with `SECRET_KEY` set to `secret`, or unset.
+    fn secret_key_from_boot(data: &Path, secret: Option<&str>) -> String {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let _cwd_guard = CwdGuard::change_to(cwd.path());
+        let _data_guard = EnvVarGuard::set("HOST_DATA_DIR", data.to_str().expect("utf-8 path"));
+        let _secret_guard = match secret {
+            Some(value) => EnvVarGuard::set("SECRET_KEY", value),
+            None => EnvVarGuard::remove("SECRET_KEY"),
+        };
+        reset();
+        let key = app_config().secret_key.clone();
+        reset();
+        key
+    }
+
     #[test]
-    #[should_panic(expected = "SECRET_KEY environment variable is required")]
-    fn refuses_missing_secret_key() {
+    fn generates_and_reuses_secret_key_without_accounts() {
         let _lock = test_lock();
-        let _secret_guard = EnvVarGuard::remove("SECRET_KEY");
-        let _ = require_secret_key();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+
+        let generated = secret_key_from_boot(&data, None);
+        assert!(generated.len() >= 32, "generated key is too short");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(data.join("secret_key")).expect("saved key").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only the app may read the saved key");
+        }
+
+        fs::write(data.join("users.json"), r#"{"alice":{"password":"x"}}"#).expect("add account");
+        assert_eq!(secret_key_from_boot(&data, None), generated, "restart keeps the key");
+        assert_eq!(secret_key_from_boot(&data, Some("  ")), generated, "empty counts as unset");
+        assert_eq!(secret_key_from_boot(&data, Some("operator_key")), "operator_key");
+
+        let other = tempfile::tempdir().expect("tempdir");
+        fs::write(other.path().join("users.json"), "{}").expect("empty accounts");
+        fs::create_dir(other.path().join("key_verifiers")).expect("verifiers dir");
+        assert_ne!(secret_key_from_boot(other.path(), Some("")), generated, "keys are random");
+    }
+
+    #[test]
+    #[should_panic(expected = "accounts already exist")]
+    fn refuses_missing_secret_key_with_accounts() {
+        let _lock = test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("users.json"), r#"{"alice":{"password":"x"}}"#).expect("account");
+        secret_key_from_boot(dir.path(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "accounts already exist")]
+    fn refuses_empty_secret_key_with_key_verifiers() {
+        let _lock = test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let verifiers = dir.path().join("key_verifiers");
+        fs::create_dir(&verifiers).expect("verifiers dir");
+        fs::write(verifiers.join("alice_kv.json"), "{}").expect("verifier");
+        secret_key_from_boot(dir.path(), Some("   "));
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot tell whether accounts exist")]
+    fn refuses_missing_secret_key_with_unreadable_accounts() {
+        let _lock = test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("users.json"), "{broken").expect("corrupt accounts");
+        secret_key_from_boot(dir.path(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "saved secret key is empty")]
+    fn refuses_empty_saved_secret_key() {
+        let _lock = test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("secret_key"), "").expect("empty key file");
+        secret_key_from_boot(dir.path(), None);
     }
 
     #[test]
     #[should_panic(expected = "SECRET_KEY must not be the insecure default value")]
     fn refuses_default_secret_key() {
         let _lock = test_lock();
-        let _secret_guard = EnvVarGuard::set("SECRET_KEY", "default_secret_key");
-        let _ = require_secret_key();
-    }
-
-    #[test]
-    #[should_panic(expected = "SECRET_KEY is set but empty")]
-    fn refuses_empty_secret_key() {
-        let _lock = test_lock();
-        let _secret_guard = EnvVarGuard::set("SECRET_KEY", "   ");
-        let _ = require_secret_key();
+        let dir = tempfile::tempdir().expect("tempdir");
+        secret_key_from_boot(dir.path(), Some("default_secret_key"));
     }
 
     #[test]
@@ -1524,8 +1561,9 @@ mod tests {
     #[test]
     fn accepts_valid_secret_key() {
         let _lock = test_lock();
-        let _secret_guard = EnvVarGuard::set("SECRET_KEY", "unit_test_secret");
-        assert_eq!(require_secret_key(), "unit_test_secret");
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(secret_key_from_boot(dir.path(), Some("unit_test_secret")), "unit_test_secret");
+        assert!(!dir.path().join("secret_key").exists(), "a configured key is not saved");
     }
 
     #[test]
@@ -2070,8 +2108,8 @@ mod tests {
     #[should_panic(expected = "SECRET_KEY must not be the insecure default value")]
     fn audit_config_refuses_env_example_placeholder_secret_key() {
         let _lock = test_lock();
-        let _secret_guard = EnvVarGuard::set("SECRET_KEY", "your-secret-key-here");
-        let _ = require_secret_key();
+        let dir = tempfile::tempdir().expect("tempdir");
+        secret_key_from_boot(dir.path(), Some("your-secret-key-here"));
     }
 
     #[test]

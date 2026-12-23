@@ -15,6 +15,7 @@ pub mod persistence;
 pub mod rate_limit;
 pub mod remote_devices;
 pub mod remember_store;
+mod secret_key;
 pub mod session;
 pub mod session_identity;
 pub mod user_store;

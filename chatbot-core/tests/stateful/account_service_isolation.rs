@@ -302,16 +302,16 @@ fn remember_tokens_are_service_scoped_with_rotation() {
     );
 }
 
-/// Removes SECRET_KEY and drops any initialized global config, restoring both
+/// Sets a refused SECRET_KEY and drops any initialized global config, restoring both
 /// afterwards. Callers hold `crate::test_lock()`.
 struct SecretGuard {
     previous: Option<String>,
 }
 
 impl SecretGuard {
-    fn remove() -> Self {
+    fn refused() -> Self {
         let previous = env::var("SECRET_KEY").ok();
-        env::remove_var("SECRET_KEY");
+        env::set_var("SECRET_KEY", "default_secret_key");
         config::reset();
         Self { previous }
     }
@@ -330,11 +330,11 @@ impl Drop for SecretGuard {
 #[test]
 fn explicit_verifier_early_returns_do_not_initialize_config() {
     let _guard = crate::test_lock();
-    // With SECRET_KEY unset, any global config initialization panics
+    // With a refused SECRET_KEY, any global config initialization panics
     // fail-closed, so reaching the assertions below proves the explicit
     // verifier path stays lazy on early-return inputs.
     let (_temp, accounts) = make_service("mod003-lazy-secret");
-    let _secret = SecretGuard::remove();
+    let _secret = SecretGuard::refused();
 
     assert!(
         accounts
@@ -377,7 +377,7 @@ fn explicit_enroll_and_verify_do_not_initialize_config() {
     // The ordinary explicit APIs must succeed with no global config present,
     // proving they bind the explicit secret instead of resolving it lazily.
     let (_temp, accounts) = make_service("mod003-lazy-enroll-secret");
-    let _secret = SecretGuard::remove();
+    let _secret = SecretGuard::refused();
 
     accounts
         .users()

@@ -44,7 +44,7 @@ services:
       start_period: 30s
     environment:
       # Core app/env settings (values come from host env or .env consumed by Compose)
-      SECRET_KEY: ${SECRET_KEY}
+      SECRET_KEY: ${SECRET_KEY:-}
       HOST_DATA_DIR: ${HOST_DATA_DIR:-/app/data}
       RUST_LOG: ${LOG_LEVEL:-info}
       LOG_FORMAT: ${LOG_FORMAT:-plain}

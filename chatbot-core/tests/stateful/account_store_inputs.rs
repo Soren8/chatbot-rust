@@ -291,16 +291,16 @@ fn remember_tokens_are_root_isolated() {
     );
 }
 
-/// Removes SECRET_KEY and drops any initialized global config, restoring
+/// Sets a refused SECRET_KEY and drops any initialized global config, restoring
 /// both afterwards. Callers hold `crate::test_lock()`.
 struct SecretGuard {
     previous: Option<String>,
 }
 
 impl SecretGuard {
-    fn remove() -> Self {
+    fn refused() -> Self {
         let previous = env::var("SECRET_KEY").ok();
-        env::remove_var("SECRET_KEY");
+        env::set_var("SECRET_KEY", "default_secret_key");
         config::reset();
         Self { previous }
     }
@@ -319,11 +319,11 @@ impl Drop for SecretGuard {
 #[test]
 fn compat_verifier_paths_do_not_initialize_config() {
     let _guard = crate::test_lock();
-    // With SECRET_KEY unset, any global config initialization panics
+    // With a refused SECRET_KEY, any global config initialization panics
     // fail-closed, so reaching the assertions below proves the compat
     // verifier paths stay lazy on early-return inputs.
     let dir = tempfile::tempdir().expect("tempdir");
-    let _secret = SecretGuard::remove();
+    let _secret = SecretGuard::refused();
     let store = open_user_store(&dir);
 
     assert!(
