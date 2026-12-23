@@ -1,7 +1,7 @@
 # Production-oriented Compose override. Usage from repo root:
 #   docker compose -f docker-compose.yml -f deploy/compose/docker-compose.prod.override.yml up -d --build
 #
-# Requires host `.env` with SECRET_KEY and provider API keys (see `.env.example` if present).
+# Requires host `.env` with provider API keys (see `.env.example` if present).
 
 services:
   webserver:

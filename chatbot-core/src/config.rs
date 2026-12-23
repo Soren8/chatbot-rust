@@ -1245,7 +1245,7 @@ mod tests {
         fs::write(data.join("users.json"), r#"{"alice":{"password":"x"}}"#).expect("add account");
         assert_eq!(secret_key_from_boot(&data, None), generated, "restart keeps the key");
         assert_eq!(secret_key_from_boot(&data, Some("  ")), generated, "empty counts as unset");
-        assert_eq!(secret_key_from_boot(&data, Some("operator_key")), "operator_key");
+        assert_eq!(secret_key_from_boot(&data, Some("other_key")), generated, "the saved key wins");
 
         let other = tempfile::tempdir().expect("tempdir");
         fs::write(other.path().join("users.json"), "{}").expect("empty accounts");
@@ -1559,11 +1559,16 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_secret_key() {
+    fn moves_secret_key_from_environment_to_data_dir() {
         let _lock = test_lock();
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(secret_key_from_boot(dir.path(), Some("unit_test_secret")), "unit_test_secret");
-        assert!(!dir.path().join("secret_key").exists(), "a configured key is not saved");
+        fs::write(dir.path().join("users.json"), r#"{"alice":{"password":"x"}}"#).expect("account");
+
+        // Verifiers are keyed by the exact bytes, so whitespace must survive.
+        assert_eq!(secret_key_from_boot(dir.path(), Some("original\n")), "original\n");
+        assert_eq!(secret_key_from_boot(dir.path(), None), "original\n");
+        assert_eq!(secret_key_from_boot(dir.path(), Some("changed")), "original\n");
+        assert_eq!(secret_key_from_boot(dir.path(), Some("default_secret_key")), "original\n");
     }
 
     #[test]

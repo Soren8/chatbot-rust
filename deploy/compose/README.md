@@ -32,4 +32,4 @@ docker compose \
 
 ## Environment
 
-Secrets and `SECRET_KEY` still come from the host `.env` consumed by Compose. Data persists under `./data`. Voice runs separately from the chatbot-voice repo's compose.
+Provider API keys come from the host `.env` consumed by Compose. Data persists under `./data`, including the server secret `data/secret_key`. Voice runs separately from the chatbot-voice repo's compose.

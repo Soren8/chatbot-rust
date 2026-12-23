@@ -18,8 +18,8 @@ docker compose build webserver
 
 ```bash
 helm install chatbot deploy/helm/chatbot \
-  --set webserver.secretEnv.SECRET_KEY.name=chatbot-secrets \
-  --set webserver.secretEnv.SECRET_KEY.key=SECRET_KEY \
+  --set webserver.secretEnv.OPENAI_API_KEY.name=chatbot-secrets \
+  --set webserver.secretEnv.OPENAI_API_KEY.key=OPENAI_API_KEY \
   --set webserver.image.tag=your-tag
 ```
 
@@ -36,4 +36,4 @@ Create `chatbot-secrets` separately (for example via Sealed Secrets or External 
 
 ## Persistence
 
-When `webserver.persistence.enabled` is true, chat history and user data mount at `/app/data`. The webserver Deployment uses the `Recreate` strategy, so an upgrade stops the old pod before starting the new one (brief downtime): host port 80, the ReadWriteOnce PVC and the redb files cannot be shared by two pods.
+When `webserver.persistence.enabled` is true, chat history, user data and the server secret (`secret_key`) mount at `/app/data`. The webserver Deployment uses the `Recreate` strategy, so an upgrade stops the old pod before starting the new one (brief downtime): host port 80, the ReadWriteOnce PVC and the redb files cannot be shared by two pods.

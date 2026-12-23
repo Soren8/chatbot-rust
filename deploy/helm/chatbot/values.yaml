@@ -21,7 +21,6 @@ webserver:
   secretEnv:
     # Set each variable to {name: kubernetes-secret-name, key: secret-data-key}.
     # Unset entries are omitted; nonempty plaintext values fail rendering.
-    # SECRET_KEY: {name: chatbot-secrets, key: SECRET_KEY}
     # OPENAI_API_KEY: {name: chatbot-secrets, key: OPENAI_API_KEY}
   persistence:
     enabled: true
