@@ -397,6 +397,233 @@ a {
   font-size: 13px;
 }
 
+/* OpenCode remote replies: prose, thinking and tool calls as separate blocks. */
+.message.remote-reply {
+  max-width: 100%;
+  width: 100%;
+}
+
+.remote-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.remote-parts > .remote-tool + .remote-tool {
+  margin-top: -8px;
+}
+
+.remote-block {
+  min-width: 0;
+  color: var(--oc-secondary);
+  font-family: SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.remote-block > summary {
+  display: flex;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.remote-block > summary::-webkit-details-marker {
+  display: none;
+}
+
+.remote-block.plain > summary {
+  cursor: default;
+}
+
+.remote-block > summary:focus-visible {
+  outline: 2px solid var(--oc-focus);
+  outline-offset: 2px;
+}
+
+.remote-block:not(.plain) > summary:hover .remote-title {
+  color: var(--oc-text);
+}
+
+.remote-icon {
+  flex: 0 0 8px;
+  height: 20px;
+}
+
+.remote-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-block[open] .remote-title {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.remote-meta {
+  flex: 0 0 auto;
+  color: var(--oc-muted);
+}
+
+.remote-body {
+  max-height: 60vh;
+  margin-top: 6px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.remote-thinking {
+  color: var(--oc-warning);
+}
+
+.remote-thinking .remote-icon::before {
+  content: "+";
+}
+
+.remote-thinking[open] .remote-icon::before {
+  content: "-";
+}
+
+.remote-thinking.plain .remote-icon::before {
+  content: "·";
+}
+
+.remote-thinking .remote-body {
+  padding-left: 12px;
+  border-left: 2px solid var(--oc-border-subtle);
+  color: var(--oc-secondary);
+  font-family: inherit;
+  white-space: normal;
+}
+
+.remote-shell {
+  padding: 8px 12px;
+  background: var(--oc-surface);
+  border-left: 2px solid var(--oc-accent);
+}
+
+.remote-shell .remote-icon {
+  color: var(--oc-accent);
+}
+
+.remote-shell .remote-title {
+  color: var(--oc-text);
+}
+
+.remote-tool .remote-body {
+  padding: 8px 12px;
+  background: var(--oc-surface);
+  border-left: 2px solid var(--oc-border);
+}
+
+.remote-block.failed,
+.remote-block.failed .remote-icon,
+.remote-block.failed .remote-meta {
+  border-color: var(--oc-danger);
+  color: var(--oc-danger);
+}
+
+.remote-line.add {
+  background: rgb(127 216 143 / 10%);
+  color: var(--oc-success);
+}
+
+.remote-line.del {
+  background: rgb(224 108 117 / 10%);
+  color: var(--oc-danger);
+}
+
+.remote-notice {
+  color: var(--oc-secondary);
+}
+
+.remote-permission {
+  padding: 8px 12px;
+  background: var(--oc-surface);
+  border-left: 2px solid var(--oc-warning);
+  color: var(--oc-warning);
+}
+
+.remote-error {
+  padding: 8px 12px;
+  background: var(--oc-surface);
+  border-left: 2px solid var(--oc-danger);
+  color: var(--oc-danger);
+}
+
+.remote-block.running .remote-icon {
+  font-size: 0;
+}
+
+.remote-block.running .remote-icon::before {
+  content: "⠋";
+  color: var(--oc-warning);
+  font-size: 13px;
+  animation: remote-spinner 0.8s steps(1) infinite;
+}
+
+@keyframes remote-spinner {
+  0% { content: "⠋"; }
+  10% { content: "⠙"; }
+  20% { content: "⠹"; }
+  30% { content: "⠸"; }
+  40% { content: "⠼"; }
+  50% { content: "⠴"; }
+  60% { content: "⠦"; }
+  70% { content: "⠧"; }
+  80% { content: "⠇"; }
+  90% { content: "⠏"; }
+}
+
+#remote-working {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px;
+  color: var(--oc-secondary);
+  font-size: 13px;
+}
+
+body.remote-working #remote-working {
+  display: flex;
+}
+
+.remote-scanner {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.remote-scanner i {
+  width: 7px;
+  height: 7px;
+  background: var(--oc-primary);
+  opacity: 0.15;
+  animation: remote-scan 1.6s linear infinite;
+}
+
+.remote-scanner i:nth-child(2) { animation-delay: 0.1s; }
+.remote-scanner i:nth-child(3) { animation-delay: 0.2s; }
+.remote-scanner i:nth-child(4) { animation-delay: 0.3s; }
+.remote-scanner i:nth-child(5) { animation-delay: 0.4s; }
+.remote-scanner i:nth-child(6) { animation-delay: 0.5s; }
+.remote-scanner i:nth-child(7) { animation-delay: 0.6s; }
+.remote-scanner i:nth-child(8) { animation-delay: 0.7s; }
+
+@keyframes remote-scan {
+  0% { opacity: 1; }
+  40%, 100% { opacity: 0.15; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-scanner i,
+  .remote-block.running .remote-icon::before {
+    animation-duration: 4s;
+  }
+}
+
 .regenerate-button,
 .play-button,
 .delete-button,

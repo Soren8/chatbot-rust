@@ -51,12 +51,13 @@ OpenCode → server:
 |---|---|
 | `{"type":"hello","session_id":S\|null,"title":T,"directory":D,"host":H,"version":V}` | First frame. `session_id` is null on the TUI home screen; the first prompt then creates a session and the TUI opens it. |
 | `{"type":"session","session_id":S,"title":T,"directory":D}` | The TUI switched session or the title changed. |
-| `{"type":"delta","id":P,"channel":"answer"\|"thinking","text":X}` | Reply text for prompt `P`. |
-| `{"type":"tool","id":P,"name":N,"title":T,"status":"running"\|"completed"\|"error"}` | A tool call; rendered as a short status line, never spoken in full. |
+| `{"type":"delta","id":P,"part":R,"channel":"answer"\|"thinking","text":X}` | Text for part `R` of the reply to prompt `P`. |
+| `{"type":"thought","id":P,"part":R,"ms":N}` | Thinking part `R` ended after `N` ms. |
+| `{"type":"tool","id":P,"part":R,"name":N,"title":T,"status":"running"\|"completed"\|"error","command"?:C,"output"?:O}` | A tool call. Sent again with the same `part` whenever it changes. `command` is set for shell calls; `output` is the output, diff or error. |
 | `{"type":"permission","id":P,"request_id":R,"title":T,"kind":K,"detail":X}` | OpenCode is waiting for an approval. |
 | `{"type":"done","id":P}` | The session went idle after prompt `P`. |
 | `{"type":"error","id":P\|null,"message":M}` | The prompt failed. |
-| `{"type":"history","id":Q,"session_id":S\|null,"messages":[{"role":"user"\|"assistant","text":X}]}` | Answer to a `history` request, oldest first. Assistant text is the message's text parts with each tool call as a `› <title>` line in order; reasoning is left out. |
+| `{"type":"history","id":Q,"session_id":S\|null,"messages":[{"role":"user"\|"assistant","text":X,"parts"?:[…],"running"?:true}]}` | Answer to a `history` request, oldest first. Assistant `parts` are, in order, `{"type":"text","id",text}`, `{"type":"thinking","id",text,"running"?,"ms"?}` and `{"type":"tool","id",name,title,status,"command"?,"output"?}`; `text` is the text parts with each tool call as a `› <title>` line. `running` marks the last message while OpenCode is busy. |
 | `{"type":"changed","session_id":S}` | The bound session's transcript changed through something other than a chat prompt (a turn typed in the TUI, its reply growing, a revert). Sent at most twice a second with a trailing send after the last change, and once when such a turn goes idle. Not sent for the parts of a chat-initiated prompt, which travel as `delta`/`tool`. |
 
 Server → OpenCode:
@@ -108,16 +109,29 @@ A connected OpenCode session is a conversation, picked where saved chats are pic
   - `closed`: the socket went away; the view shows the session as
     disconnected and the entry leaves the selector on the next refresh.
 - Sending calls `POST /remote/sessions/{id}/prompt` (CSRF) with `{message}`.
-  The response is a plain-text stream in the legacy chat format: thinking
-  wrapped in `<think>…</think>`, tool lines as `\n› <title>\n`, a permission
-  request as a line naming what is being asked. It ends when OpenCode reports
-  `done` or `error`, or the socket closes. One prompt per session at a time; a
-  second gets 409. A reply that ends with no text shows as an empty-reply
-  notice, never as a stuck "Thinking…". The transcript reloads after the
-  stream ends so it matches OpenCode exactly.
-- Transcript reloads fetch first and replace only the bubbles from the first
-  difference onward; an answer older than a later fetch, or for a session no
-  longer open, is dropped. A streamed reply that matches OpenCode's text
+  The response is newline-delimited JSON, one event per line:
+  `{"type":"text"|"thinking","id","delta"}`, `{"type":"thinking","id","ms"}`,
+  `{"type":"tool","id",name,title,status,command,output}`,
+  `{"type":"permission","id",title,detail}` and `{"type":"error","message"}`,
+  where `id` is the part (empty for OpenCode builds that do not send one). It
+  ends when OpenCode reports `done` or `error`, or the socket closes. One
+  prompt per session at a time; a second gets 409. A reply with no parts shows
+  an empty-reply notice. The transcript reloads after the stream ends so it
+  matches OpenCode exactly.
+- A reply is drawn as blocks in the order OpenCode produced them
+  (`static/remote-parts.js`): prose as markdown, each stretch of thinking and
+  each tool call as its own collapsed block that opens to its content. Shell
+  calls are command panels showing `$ command`; edits open to a coloured diff;
+  failures are red. Running blocks show a spinner, and an indicator above the
+  input shows while OpenCode is busy, whether the turn came from the chat or
+  the TUI.
+- Only prose is spoken. Thinking, commands, their output, permission requests
+  and errors never reach speech.
+- Transcript reloads fetch first, update replies that share a part id in place
+  (opened blocks stay open) and replace only the bubbles from the first
+  difference onward; turns that dropped out of the last 50 messages stay on
+  screen. An answer older than a later fetch, or for a session no
+  longer open, is dropped. A streamed reply that matches OpenCode's
   stays in place, so speech in progress is not cut off.
 - **New** inside a remote view calls `POST /remote/sessions/{id}/new`
   (CSRF), which sends `new_session`; the `session` event then loads the empty

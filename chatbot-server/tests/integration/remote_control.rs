@@ -351,17 +351,25 @@ async fn prompt_round_trip_and_history_and_abort_and_409() {
     assert_eq!(status, StatusCode::CONFLICT);
 
     for f in [
-        json!({"type":"delta","id":pid,"channel":"thinking","text":"pondering"}),
-        json!({"type":"delta","id":pid,"channel":"answer","text":"Hi "}),
+        json!({"type":"delta","id":pid,"part":"r","channel":"thinking","text":"pondering"}),
+        json!({"type":"thought","id":pid,"part":"r","ms":40}),
+        json!({"type":"delta","id":pid,"part":"t","channel":"answer","text":"Hi "}),
         json!({"type":"delta","id":pid,"channel":"answer","text":"there"}),
-        json!({"type":"tool","id":pid,"name":"bash","title":"run ls","status":"completed"}),
+        json!({"type":"tool","id":pid,"part":"c","name":"bash","title":"run ls","status":"completed","command":"ls","output":"a\nb"}),
         json!({"type":"permission","id":pid,"request_id":"r1","title":"run command","kind":"bash","detail":"rm x"}),
         json!({"type":"done","id":pid}),
     ] {
         ws.send(Message::Text(f.to_string().into())).await.unwrap();
     }
     let body = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task).await.unwrap().unwrap();
-    assert_eq!(body, "<think>pondering</think>Hi there\n› run ls\n\n⚠ OpenCode is asking to run command: rm x — approve it in OpenCode\n");
+    assert_eq!(ndjson(&body), [
+        json!({"type":"thinking","id":"r","delta":"pondering"}),
+        json!({"type":"thinking","id":"r","ms":40}),
+        json!({"type":"text","id":"t","delta":"Hi "}),
+        json!({"type":"text","id":"","delta":"there"}),
+        json!({"type":"tool","id":"c","name":"bash","title":"run ls","status":"completed","command":"ls","output":"a\nb"}),
+        json!({"type":"permission","id":"r1","title":"run command","detail":"rm x"}),
+    ]);
 
     // Aborted prompt: `{"type":"error","message":"Aborted"}` ends cleanly.
     {
@@ -383,7 +391,7 @@ async fn prompt_round_trip_and_history_and_abort_and_409() {
         ws.send(Message::Text(json!({"type":"delta","id":pid2,"channel":"answer","text":"partial"}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"type":"error","id":pid2,"message":"Aborted"}).to_string().into())).await.unwrap();
         let body = tokio::time::timeout(std::time::Duration::from_secs(5), abort_task).await.unwrap().unwrap();
-        assert_eq!(body, "partial", "aborted prompt must end cleanly without an error banner");
+        assert_eq!(ndjson(&body), [json!({"type":"text","id":"","delta":"partial"})], "aborted prompt must end cleanly without an error banner");
     }
 
     // History round trip.
@@ -400,13 +408,14 @@ async fn prompt_round_trip_and_history_and_abort_and_409() {
     let hframe = recv_json(&mut ws).await;
     assert_eq!(hframe["type"], "history");
     assert_eq!(hframe["limit"], 50, "history requests the last 50 messages");
-    ws.send(Message::Text(json!({"type":"history","id":hframe["id"],"session_id":"oc-1","messages":[{"role":"user","text":"q"},{"role":"assistant","text":"a"}]}).to_string().into())).await.unwrap();
+    ws.send(Message::Text(json!({"type":"history","id":hframe["id"],"session_id":"oc-1","messages":[{"role":"user","text":"q"},{"role":"assistant","text":"a","parts":[{"type":"text","id":"t","text":"a"}]}]}).to_string().into())).await.unwrap();
     let hresp = tokio::time::timeout(std::time::Duration::from_secs(5), hist_task).await.unwrap().unwrap();
     assert_eq!(hresp.status(), StatusCode::OK);
     let hbytes = to_bytes(hresp.into_body(), 1024 * 1024).await.unwrap();
     let hval: Value = serde_json::from_slice(&hbytes).unwrap();
     assert_eq!(hval["session_id"], "oc-1", "history passes OpenCode's session_id through");
     assert_eq!(hval["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(hval["messages"][1]["parts"][0]["id"], "t", "history passes message parts through");
 
     // Abort forwarded.
     let (status, _, _) = req(&router, "POST", &format!("/remote/sessions/{session_id}/abort"), Some(&alice), None, Some(json!({}))).await;
@@ -535,14 +544,37 @@ fn node_remote_sessions_fixture() {
     );
 }
 
-#[test]
-fn control_markers_neutralised() {
-    use chatbot_server::remote::neutralise;
-    assert_eq!(neutralise("a [ConsoleError] secret [/ConsoleError] b"), "a [ ConsoleError] secret [ /ConsoleError] b");
-    assert_eq!(neutralise("[BEGIN FINAL RESPONSE]"), "[ BEGIN FINAL RESPONSE]");
-    assert_eq!(neutralise("<think>x</think>"), "<\u{200b}think>x</\u{200b}think>");
-    assert_eq!(neutralise("[Error] boom"), "[ Error] boom");
-    assert_eq!(neutralise("plain text"), "plain text");
+/// OpenCode text that looks like a control marker or an event stays text.
+#[tokio::test]
+async fn control_markers_stay_text() {
+    let router = owned_with_remote();
+    let alice = make_user(&router, "alice");
+    let (addr, handle) = serve(&router).await;
+    let code = pair(&router, &alice).await;
+    let (token, _) = claim(&router, &code, true).await;
+    let (mut ws, _) = connect_and_hello(addr, &token, "My Project").await;
+    let session_id = listed_session_id(&router, &alice).await;
+    let reply = reqwest::Client::new()
+        .post(format!("http://{addr}/remote/sessions/{session_id}/prompt"))
+        .header("Cookie", &alice.cookie).header("X-Enc-Key", KEY).header("X-CSRF-Token", &alice.csrf)
+        .header("Content-Type", "application/json")
+        .body(json!({"message":"go"}).to_string())
+        .send().await.unwrap();
+    assert_eq!(reply.headers()[header::CONTENT_TYPE], "application/x-ndjson; charset=utf-8");
+    let id = recv_json(&mut ws).await["id"].as_str().unwrap().to_string();
+    let text = "[Error] <think>x</think>\n{\"type\":\"error\"}\n[ConsoleError]";
+    ws.send(Message::Text(json!({"type":"delta","id":id,"part":"t","channel":"answer","text":text}).to_string().into())).await.unwrap();
+    ws.send(Message::Text(json!({"type":"error","id":id,"message":"boom"}).to_string().into())).await.unwrap();
+    let body = reply.text().await.unwrap();
+    assert_eq!(ndjson(&body), [
+        json!({"type":"text","id":"t","delta":text}),
+        json!({"type":"error","message":"boom"}),
+    ]);
+    handle.abort();
+}
+
+fn ndjson(body: &str) -> Vec<Value> {
+    body.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
 async fn wait_opencode_session_id(router: &OwnedRouter, sess: &Sess, expected: &str) -> Value {

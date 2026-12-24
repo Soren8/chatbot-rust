@@ -807,10 +807,11 @@
         });
     }
 
-    // Remote prompt: POST the plain-text stream endpoint and drive the same
-    // render/TTS machinery as durable chat. Turns stay local-only (nothing
-    // is saved or regenerated through history); client disconnect never
-    // aborts OpenCode — only stopRemote (abort route) does.
+    // Remote prompt: POST the event stream endpoint, draw the reply as ordered
+    // blocks and speak its prose through the same TTS machinery as durable
+    // chat. Turns stay local-only (nothing is saved or regenerated through
+    // history); client disconnect never aborts OpenCode — only stopRemote
+    // (abort route) does.
     function sendRemoteMessage(ctxRemote) {
       var seq = ctxRemote.seq;
       var chatBinding = ctxRemote.chatBinding;
@@ -865,55 +866,25 @@
           if (playBtn) deps.setTimeout(() => { if (live()) deps.playMessageTts(playBtn); }, 50);
         }
         deps.scrollToBottom();
-        const $messageTextElement = $targetElement.find('.ai-message-text');
-        const $thinkingContainerWrapper = $targetElement.find('.thinking-container');
-        const $thinkingContentElement = $targetElement.find('.thinking-content');
         const reader = response.body.getReader();
         const decoder = new TextDecoder('utf-8');
-        const streamState = deps.streamDecoder.createStreamState();
-        let hasWrittenToDOM = false;
-        let fullVisibleText = '';
-        let fullThinkingText = '';
-        let visibleDirty = false;
-        let thinkingDirty = false;
-        let originalDirty = false;
+        const parts = [];
         const frame = frameRenderer(function () {
           if (!live()) return;
           const nearBottom = deps.shouldStickChatToBottom();
-          if (originalDirty) {
-            const aiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
-            $targetElement.attr('data-original', aiOriginal);
-            deps.publishMessagePlaybackText($targetElement, aiOriginal, fullVisibleText);
-          }
-          if (visibleDirty) $messageTextElement.html(deps.renderMarkdown(fullVisibleText));
-          if (thinkingDirty) $thinkingContentElement.text(fullThinkingText);
-          visibleDirty = thinkingDirty = originalDirty = false;
+          deps.renderRemoteReply($targetElement, parts);
           if (nearBottom) deps.scrollToBottom();
         });
-        function appendVisible(content) {
-          if (!content || !isLiveConversation(chatBinding)) return;
-          fullVisibleText += content; visibleDirty = true; frame.request(); hasWrittenToDOM = true; originalDirty = true;
+        function applyEvent(event) {
+          if (!isLiveConversation(chatBinding)) return;
+          deps.remoteParts.applyEvent(parts, event);
+          frame.request();
         }
-        function appendThinking(content) {
-          if (!content || !isLiveConversation(chatBinding)) return;
-          fullThinkingText += content;
-          $thinkingContainerWrapper.show();
-          $thinkingContainerWrapper.find('.toggle-thinking').show();
-          thinkingDirty = true; frame.request(); originalDirty = true;
-          if (!hasWrittenToDOM) { $messageTextElement.text(''); hasWrittenToDOM = true; }
-        }
-        function flushStreamRemainder() {
-          deps.streamDecoder.flushRemainder(streamState, { onVisible: appendVisible, onThinking: appendThinking });
-        }
+        const events = deps.remoteParts.createEventReader(applyEvent);
+        deps.renderRemoteReply($targetElement, parts);
         function settleRemote() {
+          if (!parts.length) applyEvent({ type: 'note', message: '(empty reply from OpenCode)' });
           frame.flush();
-          // An empty reply (stream ended with no visible text) must never
-          // leave a stuck "Thinking…": show a short empty-reply notice.
-          if (!fullVisibleText.trim()) {
-            appendVisible('(empty reply from OpenCode)');
-          }
-          const finalAiOriginal = combinedAiOriginal(fullVisibleText, fullThinkingText);
-          $targetElement.attr('data-original', finalAiOriginal);
           settleButtons($targetElement);
           markRemoteLocalOnly($pendingUserMessage, $targetElement);
           finishChatRequest(seq);
@@ -932,24 +903,18 @@
               try { deps.onRemotePromptProgress(remoteId); } catch (e) {}
             }
             if (result.done) {
-              flushStreamRemainder();
+              events.end();
               settleRemote();
               return;
             }
-            const chunk = decoder.decode(result.value, { stream: true });
-            deps.streamDecoder.pushChunk(streamState, chunk, {
-              onVisible: appendVisible, onThinking: appendThinking,
-              stripConsoleDetail: true,
-              onConsoleDetail: function (detail) { try { deps.console.error(detail); } catch (e) {} }
-            });
+            events.push(decoder.decode(result.value, { stream: true }));
             if (deps.isDocumentHidden()) frame.flush();
             return readStream();
           }).catch(function (err) {
             if (!live()) { endPrompt(); return; }
             settleButtons($targetElement);
             try { deps.console.error('Remote stream read failed:', err); } catch (e) {}
-            flushStreamRemainder();
-            appendVisible('\n[Error] The response stream was interrupted.');
+            applyEvent({ type: 'error', message: 'The response stream was interrupted.' });
             settleRemote();
           });
         }
@@ -959,7 +924,7 @@
         try { deps.console.error('Remote chat request failed:', error); } catch (e) {}
         if (error && error.name === 'AbortError') {
           const $lastAI = $('.ai-message:last-child');
-          $lastAI.find('.ai-message-text').append(' [Stopped]');
+          $lastAI.find('.ai-message-text').last().append(' [Stopped]');
           settleButtons($lastAI);
           markRemoteLocalOnly($pendingUserMessage, $lastAI);
           deps.finishMessagePlayback($lastAI);

@@ -16,6 +16,7 @@ assert(staticDir, 'usage: node page_chat_test.js <static dir>');
 const read = (name) => fs.readFileSync(path.join(staticDir, name), 'utf8');
 const stateSrc = read('conversation-state.js');
 const rendererSrc = read('chat-renderer.js');
+const remotePartsSrc = read('remote-parts.js');
 
 const MUTATIONS = {
   1: ["$('#chat-area .image-preview-container').remove();", "$('#image-preview').remove();"],
@@ -359,6 +360,7 @@ function loadPage() {
   vm.createContext(ctx);
   vm.runInContext(stateSrc, ctx, { filename: 'conversation-state.js' });
   vm.runInContext(rendererSrc, ctx, { filename: 'chat-renderer.js' });
+  vm.runInContext(remotePartsSrc, ctx, { filename: 'remote-parts.js' });
   vm.runInContext(chatSrc, ctx, { filename: 'chat.js' });
   while (readyQueue.length) readyQueue.shift().call(doc);
   const clickDocument = (target) => dispatch(doc, 'click', { target });

@@ -15,6 +15,7 @@ assert(staticDir, 'usage: node remote_sessions_test.js <static dir>');
 const harness = require(path.join(__dirname, 'conversation_harness.js'));
 const units = harness.loadUnits(staticDir);
 const Remote = require(path.join(staticDir, 'remote-sessions.js'));
+const Parts = require(path.join(staticDir, 'remote-parts.js'));
 assert.equal(typeof Remote.createRemoteSessions, 'function', 'createRemoteSessions must be exported');
 
 async function flush(n) { for (let i = 0; i < (n || 80); i++) await Promise.resolve(); }
@@ -293,6 +294,9 @@ async function sendPathCases() {
   env.onRemotePromptStart = (id) => { promptStarted = id; };
   env.onRemotePromptEnd = (id) => { promptEnded = id; };
   env.getAppData().loggedIn = true;
+  let drawn = null;
+  env.remoteParts = Parts;
+  env.renderRemoteReply = (el, parts) => { drawn = JSON.parse(JSON.stringify(parts)); };
 
   world.userInput._val = 'hello remote';
   gen.sendMessage();
@@ -309,15 +313,26 @@ async function sendPathCases() {
   const stream = makeStream(call);
   call.resolve({ status: 200, ok: true, body: stream.body, headers: { get: () => null } });
   await flush();
-  stream.pending[0].resolve({ done: false, value: new TextEncoder().encode('<think>thinking hard</think>Answer ') });
+  // Events arrive one per line; a line may be split across chunks.
+  const wire = [
+    { type: 'thinking', id: 'r1', delta: 'hard' },
+    { type: 'text', id: 't1', delta: 'Answer ' },
+    { type: 'text', id: 't1', delta: 'text' },
+    { type: 'tool', id: 'c1', name: 'bash', title: 'ls', status: 'running', command: 'ls' },
+    { type: 'tool', id: 'c1', name: 'bash', title: 'ls', status: 'completed', command: 'ls', output: 'a\nb' },
+  ].map((e) => JSON.stringify(e) + '\n').join('');
+  stream.pending[0].resolve({ done: false, value: new TextEncoder().encode(wire.slice(0, 70)) });
   await flush();
-  stream.pending[1].resolve({ done: false, value: new TextEncoder().encode('text') });
+  stream.pending[1].resolve({ done: false, value: new TextEncoder().encode(wire.slice(70)) });
   await flush();
-  stream.pending[2].resolve({ done: true, value: new TextEncoder().encode('') });
+  stream.pending[2].resolve({ done: true });
   await flush(120);
 
-  const aiText = world.textFake._html || '';
-  assert.match(aiText, /Answer text/, 'remote reply renders as visible text');
+  assert.deepEqual(drawn, [
+    { type: 'thinking', id: 'r1', text: 'hard', running: false },
+    { type: 'text', id: 't1', text: 'Answer text' },
+    { type: 'tool', id: 'c1', name: 'bash', title: 'ls', status: 'completed', command: 'ls', output: 'a\nb' },
+  ], 'the reply is drawn as ordered blocks');
   assert.ok(marked.length >= 1, 'turn must be marked local-only');
   assert.equal(world.loads.length, 0, 'remote turns must not reload durable sets');
   assert.equal(promptEnded, 's1', 'prompt-end hook fires so the transcript can reload');
@@ -334,7 +349,7 @@ async function sendPathCases() {
   await flush();
   stream2.pending[0].resolve({ done: true, value: new TextEncoder().encode('') });
   await flush(120);
-  assert.match(world.textFake._html || '', /empty reply/i, 'empty stream ends with an empty-reply notice');
+  assert.match(drawn[0].text, /empty reply/i, 'empty stream ends with an empty-reply notice');
 
   // Abort: posts to the abort route with no set_id.
   const stopping = gen.stopRemote();
@@ -443,6 +458,137 @@ async function transcriptCases() {
   await flush();
   assert.deepEqual(texts(), [], 'stale transcript never lands in a saved chat');
   console.log('remote_sessions transcript cases ran');
+}
+
+// Replies with parts: a growing reply is updated in place by part id, turns
+// that left the transcript's window stay, and `running` drives the indicator.
+async function partsTranscriptCases() {
+  const dom = [];
+  const working = [];
+  let messages = [];
+  const bubble = (role, text, parts) => {
+    const b = { role, said: text, parts, length: 1, updates: 0, remove() { dom.splice(dom.indexOf(b), 1); }, attr: () => text, text: () => text, hasClass: (c) => c === role };
+    dom.push(b);
+    return b;
+  };
+  const unit = Remote.createRemoteSessions({
+    $: (s) => fakeEl(String(s)),
+    request: async (url) => ({ ok: true, json: async () => (url.endsWith('/history') ? { session_id: 'oc1', messages } : { sessions: [] }) }),
+    withCsrf: (h) => h, isLoggedIn: () => true,
+    appendMessage: (text, role) => bubble(role, text),
+    appendAssistantMessage: (parts) => bubble('ai-message', '', parts),
+    updateAssistantMessage: (b, parts, first) => { b.parts = parts; b.first = first; b.updates++; },
+    onWorkingChange: (on) => { working.push(on); },
+    markRemoteLocalOnly: () => {}, clearChatContent: () => { dom.length = 0; },
+    createEventSource: (url) => new FakeEventSource(url), getOrigin: () => '', getBasePath: () => '',
+    setTimeout: () => 0, clearTimeout: () => {}, isDocumentHidden: () => false,
+  });
+  const load = async (next) => { messages = next; unit.handleRemoteEvent('changed', { session_id: 'oc1' }); await flush(); };
+  const tool = { type: 'tool', id: 'c1', name: 'bash', title: 'ls', status: 'running' };
+  const text = { type: 'text', id: 't1', text: 'Done.' };
+  const user = { role: 'user', text: 'go' };
+
+  messages = [user, { role: 'assistant', text: '', parts: [tool], running: true }];
+  unit.enterRemoteView('s1');
+  await flush();
+  assert.equal(dom.length, 2, 'a reply without prose yet is shown');
+  assert.deepEqual(working, [true]);
+  const reply = dom[1];
+
+  await load([user, { role: 'assistant', text: '', parts: [tool] }, { role: 'assistant', text: 'Done.', parts: [text] }]);
+  assert.equal(dom[1], reply, 'the growing reply keeps its bubble');
+  assert.deepEqual(reply.parts.map((p) => p.id), ['c1', 't1'], 'steps are one reply, in order');
+  assert.deepEqual(working, [true, false]);
+
+  // The window moved on: it now starts inside the reply.
+  await load([{ role: 'assistant', text: 'Done.', parts: [text] }, { role: 'user', text: 'next', running: true }]);
+  assert.equal(dom.length, 3, 'earlier turns stay');
+  assert.equal(dom[1], reply);
+  assert.equal(reply.first, true);
+  assert.equal(dom[2].said, 'next');
+  assert.deepEqual(working, [true, false, true], 'busy before the reply has any part');
+
+  unit.leaveRemoteView();
+  assert.equal(working[working.length - 1], false, 'leaving the view stops the indicator');
+  console.log('remote_sessions parts transcript cases ran');
+}
+
+function domDocument() {
+  class Node {
+    constructor(tag) { this.tag = tag; this.children = []; this.className = ''; this.own = ''; this.on = {}; this.made = Node.count++; }
+    get childNodes() { return this.children; }
+    get lastChild() { return this.children[this.children.length - 1]; }
+    get textContent() { return this.own + this.children.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.children = []; this.own = String(v); }
+    get classList() { return { add: (c) => { this.className += ' ' + c; } }; }
+    appendChild(c) { return this.insertBefore(c, null); }
+    insertBefore(c, ref) {
+      const at = this.children.indexOf(c);
+      if (at !== -1) this.children.splice(at, 1);
+      this.children.splice(ref ? this.children.indexOf(ref) : this.children.length, 0, c);
+      return c;
+    }
+    removeChild(c) { this.children.splice(this.children.indexOf(c), 1); }
+    querySelector(sel) {
+      for (const c of this.children) {
+        if (c.className.split(' ').includes(sel.slice(1))) return c;
+        const deep = c.querySelector(sel);
+        if (deep) return deep;
+      }
+      return null;
+    }
+    addEventListener(type, fn) { this.on[type] = fn; }
+  }
+  Node.count = 0;
+  return { createElement: (tag) => new Node(tag) };
+}
+
+// Blocks: only prose is spoken, order is kept, and an opened block survives
+// updates.
+function partsCases() {
+  const parts = [
+    { type: 'thinking', id: 'r1', text: '**Plan**\n\nsecret thoughts', ms: 1500 },
+    { type: 'text', id: 't1', text: "I'll look at the files:" },
+    { type: 'tool', id: 'c1', name: 'bash', title: 'List', status: 'running', command: 'ls -la' },
+  ];
+  assert.equal(Parts.speakable(parts), "I'll look at the files.", 'prose before a block is a finished sentence');
+  const more = parts.concat({ type: 'text', id: 't2', text: 'All good' });
+  assert.equal(Parts.speakable(more), "I'll look at the files.\n\nAll good");
+  assert.equal(Parts.speakable([{ type: 'text', id: 't', text: '```\nx\n```' }, parts[2]]), '```\nx\n```');
+
+  // Clients without part ids: consecutive events of a type are one block.
+  const old = [];
+  [{ type: 'thinking', id: '', delta: 'a' }, { type: 'thinking', id: '', delta: 'b' }, { type: 'text', id: '', delta: 'c' },
+    { type: 'tool', id: '', title: 'x' }, { type: 'tool', id: '', title: 'y' }, { type: 'text', id: '', delta: 'd' }]
+    .forEach((e) => Parts.applyEvent(old, e));
+  assert.deepEqual(old.map((p) => p.text || p.title), ['ab', 'c', 'x', 'y', 'd']);
+
+  const document = domDocument();
+  const host = document.createElement('div');
+  host.appendChild(document.createElement('strong')).textContent = 'AI:';
+  const buttons = host.appendChild(document.createElement('div'));
+  buttons.className = 'regenerate-container';
+  const view = Parts.createRemoteParts({ document, setMarkdown: (el, text) => { el.textContent = text; } });
+  view.render(host, parts);
+  const box = host.querySelector('.remote-parts');
+  assert.deepEqual(host.children, [box, buttons], 'the button row stays');
+  const [thinking, prose, shell] = box.children;
+  assert.equal(thinking.children[0].textContent, 'Thought: Plan1.5s');
+  assert.equal(prose.className, 'ai-message-text');
+  assert.equal(shell.children[0].textContent, '$ls -la');
+  assert.match(shell.className, /remote-shell running plain/);
+
+  const done = more.map((p) => (p.id === 'c1' ? Object.assign({}, p, { status: 'completed', output: 'one\ntwo\n' }) : p));
+  view.render(host, done);
+  assert.equal(box.children[2], shell, 'a finished command keeps its block');
+  assert.equal(shell.children[1].textContent, '', 'collapsed output is not drawn');
+  shell.open = true;
+  shell.on.toggle();
+  assert.equal(shell.children[1].textContent, 'one\ntwo');
+  assert.equal(box.children[3].textContent, 'All good');
+  assert.deepEqual(view.partIds(host), ['r1', 't1', 'c1', 't2']);
+  assert.deepEqual(view.withEarlier(host, done.slice(2)).map((p) => p.id), ['r1', 't1', 'c1', 't2'], 'parts outside the window stay');
+  console.log('remote_parts block cases ran');
 }
 
 // A page refresh reopens the OpenCode session that was open, and coming back
@@ -621,6 +767,8 @@ async function resumeCases() {
 (async () => {
   await sidebarCases();
   await transcriptCases();
+  await partsTranscriptCases();
+  partsCases();
   await sendPathCases();
   await refreshCases();
   await resumeCases();

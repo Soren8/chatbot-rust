@@ -1377,6 +1377,20 @@ function finishMessagePlayback($messageElement) {
   chatGeneration.dropLiveStreamSource(source);
 }
 
+// OpenCode replies are drawn as blocks; only their prose is published for
+// speech, and only when it changed.
+var remoteParts = RemoteParts.createRemoteParts({
+  document: document,
+  setMarkdown: function (el, text) { $(el).html(renderMarkdown(text)); }
+});
+function renderRemoteReply($message, parts) {
+  remoteParts.render($message[0], parts);
+  var text = RemoteParts.speakable(parts);
+  if ($message.attr('data-original') === text) return;
+  $message.attr('data-original', text);
+  publishMessagePlaybackText($message, text, '');
+}
+
 // Send, regenerate, durable admission, streamed rendering and recovered
 // activity live in static/chat-generation.js; chat supplies DOM/render and
 // playback sinks.
@@ -1424,6 +1438,8 @@ var chatGeneration = ChatGeneration.createChatGeneration({
   onRemotePromptEnd: function (id, outcome) {
     if (remoteSessions) remoteSessions.notifyPromptEnd(id, outcome);
   },
+  remoteParts: RemoteParts,
+  renderRemoteReply: function ($el, parts) { renderRemoteReply($el, parts); },
   remotePromptRequest: function (url, init) { return activitySync.request(url, init); },
   markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
   removeLocalOnlyTurn: function ($user) { removeLocalOnlyTurn($user); },
@@ -1493,12 +1509,21 @@ var remoteSessions = typeof RemoteSessions !== 'undefined' ? RemoteSessions.crea
   withCsrf: function (headers) { return withCsrf(headers); },
   isLoggedIn: function () { return !!(window.APP_DATA && window.APP_DATA.loggedIn); },
   appendMessage: function (text, cls) { return appendMessage(text, cls); },
-  appendAssistantMessage: function (text) {
-    var $ai = appendAiHistoryMessage(formatAiMessage(text));
-    $ai.attr('data-original', text);
-    bindMessagePlaybackSource($ai[0], { original: text, visible: '', boundSeq: null, finished: true });
+  appendAssistantMessage: function (parts) {
+    var stick = shouldStickChatToBottom();
+    var $ai = appendAiHistoryMessage('');
+    bindMessagePlaybackSource($ai[0], { original: '', visible: '', boundSeq: null, finished: true });
+    renderRemoteReply($ai, parts);
+    if (stick) scrollToBottom();
     return $ai;
   },
+  updateAssistantMessage: function ($ai, parts, first) {
+    var stick = shouldStickChatToBottom();
+    renderRemoteReply($ai, first ? remoteParts.withEarlier($ai[0], parts) : parts);
+    if (stick) scrollToBottom();
+  },
+  assistantPartIds: function ($ai) { return remoteParts.partIds($ai[0]); },
+  onWorkingChange: function (on) { $('body').toggleClass('remote-working', on); },
   markRemoteLocalOnly: function ($user, $ai) { markLocalOnlyTurn($user, $ai); },
   clearChatContent: clearChatContentRemote,
   createEventSource: function (url) { return new EventSource(url); },
@@ -2283,6 +2308,13 @@ $(document).ready(function() {
       const t = sentences[i].text;
       if (t && t.trim()) toPlay.push(t);
     }
+    // An OpenCode reply continues in the prose blocks after this one.
+    const texts = $message.find('.ai-message-text').toArray();
+    texts.slice(texts.indexOf(textEl) + 1).forEach(function (el) {
+      splitSentences(getDomPlainText(el)).forEach(function (s) {
+        if (s.text && s.text.trim()) toPlay.push(s.text);
+      });
+    });
     if (!toPlay.length) return;
 
     clearTtsHoverHighlight();
@@ -3352,7 +3384,7 @@ $(document).ready(function() {
       const $text = $lastAI.find('.ai-message-text');
       const raw = ($text.text() || '');
       if (raw.indexOf('[Stopped]') === -1) {
-        $text.append(' [Stopped]');
+        $text.last().append(' [Stopped]');
       }
       $lastAI.find('.regenerate-button').prop('disabled', false);
       $lastAI.find('.play-button').prop('disabled', false);

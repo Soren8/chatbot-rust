@@ -20,12 +20,10 @@
 //! Prompt relay: `POST /remote/sessions/{id}/prompt` claims the session's
 //! single in-flight slot (409 otherwise), forwards
 //! `{"type":"prompt","id":P,"text":X}` and streams the reply frames back
-//! as legacy plain text (`<think>` wrapping, `› <title>` tool lines, a
-//! permission line) until `done`/`error`/socket close. Dropping the HTTP
-//! stream never aborts OpenCode — only the abort route does. OpenCode text
-//! is neutralised so it cannot forge the stream decoder's control markers
-//! (`[ConsoleError]`, `[BEGIN FINAL RESPONSE]`, `<think>`/`</think>`,
-//! `[Error]`) in the visible channel.
+//! as newline-delimited JSON events (see [`prompt_event`]) until
+//! `done`/`error`/socket close. Dropping the HTTP stream never aborts
+//! OpenCode — only the abort route does. Every event is typed, so OpenCode
+//! text can never pass for thinking, a tool call or an error.
 
 use std::{
     collections::HashMap,
@@ -89,28 +87,6 @@ fn gen_id(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
     buf.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Neutralise control markers the client's stream decoder parses
-/// specially, so OpenCode text can never inject them into the *visible*
-/// channel: `[ConsoleError]`/`[/ConsoleError]` (hidden console detail),
-/// `[BEGIN FINAL RESPONSE]` (think close), literal `<think>`/`</think>`
-/// (visible-channel channel switch), and a leading `[Error]` marker
-/// (error styling). A zero-width space after the leading `[` (or `<`)
-/// keeps the text readable. The server's own `<think>` wrapping is added
-/// around thinking-channel text *after* neutralisation.
-pub fn neutralise(text: &str) -> String {
-    let mut out = text.replace("[ConsoleError]", "[ ConsoleError]")
-        .replace("[/ConsoleError]", "[ /ConsoleError]")
-        .replace("[BEGIN FINAL RESPONSE]", "[ BEGIN FINAL RESPONSE]");
-    // `<think>` inside visible text would flip the client into thinking
-    // mode; break every occurrence. Thinking-channel text gets the same
-    // treatment before the server adds its own wrapper tags.
-    out = out.replace("<think>", "<\u{200b}think>").replace("</think>", "</\u{200b}think>");
-    if out.starts_with("[Error]") {
-        out = format!("[ Error]{}", &out["[Error]".len()..]);
-    }
-    out
 }
 
 fn err(status: StatusCode, message: &str) -> HttpError {
@@ -784,9 +760,6 @@ pub async fn handle_prompt(
     let stream = async_stream::stream! {
         let mut rx = reply_rx;
         while let Some(text) = rx.recv().await {
-            if text.is_empty() {
-                break;
-            }
             yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(text));
         }
         // End of stream: free the in-flight slot.
@@ -801,7 +774,7 @@ pub async fn handle_prompt(
     let body = Body::from_stream(stream.map(|item| item.map_err(|e| std::io::Error::other(format!("{e}")))));
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
         .header("X-Accel-Buffering", "no")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
@@ -1175,7 +1148,7 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
                 let _ = tx.send(msg);
             }
         }
-        "delta" | "tool" | "permission" | "done" | "error" => {
+        "delta" | "thought" | "tool" | "permission" | "done" | "error" => {
             let Some(prompt_id) = value.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
                 return;
             };
@@ -1183,7 +1156,7 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
                 return;
             };
             let tx = slot.tx.clone();
-            let rendered = render_prompt_frame(&value);
+            let event = prompt_event(&value);
             // The page that sent the prompt may be gone (refreshed, suspended):
             // open views then follow the reply through `changed` reloads.
             if tx.is_closed() {
@@ -1210,13 +1183,10 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
                     }
                 }
                 drop(st2);
-                if rendered.is_empty() {
-                    // Channel drop ends the stream.
-                } else {
-                    let _ = tx.try_send(rendered);
-                }
-            } else if !rendered.is_empty() {
-                let _ = tx.try_send(rendered);
+            }
+            // After `done`/`error`, dropping `tx` ends the stream.
+            if let Some(event) = event {
+                let _ = tx.try_send(format!("{event}\n"));
             }
         }
         "history" => {
@@ -1241,50 +1211,46 @@ fn apply_incoming(registry: &RemoteRegistry, session_id: &str, text: &str) {
     }
 }
 
-/// Legacy plain-text rendering of one prompt reply frame. Empty string
-/// means "forward nothing" (e.g. a bare `done`).
-fn render_prompt_frame(value: &Value) -> String {
-    let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match kind {
-        "delta" => {
-            let channel = value.get("channel").and_then(|v| v.as_str()).unwrap_or("answer");
-            let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            if text.is_empty() {
-                return String::new();
-            }
-            let clean = neutralise(text);
-            if channel == "thinking" {
-                format!("<think>{clean}</think>")
-            } else {
-                clean
-            }
+/// Copies the string fields `keys` of `frame` that are present.
+fn copy_strings(frame: &Value, event: &mut Value, keys: &[&str]) {
+    for key in keys {
+        if let Some(text) = frame.get(key).and_then(Value::as_str) {
+            event[*key] = json!(text);
         }
+    }
+}
+
+/// The browser event for one prompt reply frame, or `None` when there is
+/// nothing to show (`done`, an empty delta, an abort). `id` is the message
+/// part the event belongs to; OpenCode clients that predate parts send none.
+fn prompt_event(frame: &Value) -> Option<Value> {
+    let text = |key: &str| frame.get(key).and_then(Value::as_str).unwrap_or("");
+    let id = text("part");
+    match text("type") {
+        "delta" if !text("text").is_empty() => {
+            let kind = if text("channel") == "thinking" { "thinking" } else { "text" };
+            Some(json!({"type": kind, "id": id, "delta": text("text")}))
+        }
+        "thought" => Some(json!({
+            "type": "thinking",
+            "id": id,
+            "ms": frame.get("ms").and_then(Value::as_u64).unwrap_or(0),
+        })),
         "tool" => {
-            let title = value
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or_else(|| value.get("name").and_then(|v| v.as_str()).unwrap_or("tool"));
-            format!("\n› {}\n", neutralise(title))
+            let mut event = json!({"type": "tool", "id": id});
+            copy_strings(frame, &mut event, &["name", "title", "status", "command", "output"]);
+            Some(event)
         }
         "permission" => {
-            let title = value.get("title").and_then(|v| v.as_str()).unwrap_or("permission");
-            let detail = value.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-            let detail = neutralise(detail).replace('\n', " ");
-            let detail = if detail.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", detail.trim())
-            };
-            format!("\n⚠ OpenCode is asking to {}{} — approve it in OpenCode\n", neutralise(title), detail)
+            let mut event = json!({"type": "permission", "id": text("request_id")});
+            copy_strings(frame, &mut event, &["title", "detail"]);
+            Some(event)
         }
-        "error" => {
-            let message = value.get("message").and_then(|v| v.as_str()).unwrap_or("OpenCode error");
-            // An aborted prompt ends the stream cleanly (no error banner).
-            if message == "Aborted" {
-                return String::new();
-            }
-            format!("\n[Error] {}\n", neutralise(message))
+        // An aborted prompt ends the stream cleanly (no error banner).
+        "error" if text("message") != "Aborted" => {
+            let message = Some(text("message")).filter(|m| !m.is_empty()).unwrap_or("OpenCode error");
+            Some(json!({"type": "error", "message": message}))
         }
-        _ => String::new(),
+        _ => None,
     }
 }

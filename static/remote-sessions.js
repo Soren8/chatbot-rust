@@ -45,8 +45,9 @@
     var eventSource = null;
     var closed = false;           // remote socket went away while open
     var promptStreaming = false;
+    var working = false;          // OpenCode is busy with a turn
     var pendingReload = false;    // changed arrived while streaming
-    var rendered = [];            // [{role, key, $el}] transcript bubbles in DOM order
+    var rendered = [];            // [{role, key, ids, $el}] transcript bubbles in DOM order
     var promptProgress = 0;       // counts chunks of prompt streams
     var hiddenAt = null;
     var resuming = null;          // resume in flight
@@ -411,9 +412,17 @@
       return original != null ? original : $el.text();
     }
 
-    // Fetch the transcript, then update the view in place: bubbles that
-    // already match OpenCode stay (so a reply being spoken keeps playing),
-    // and only the part from the first difference onward is replaced. An
+    // OpenCode is busy: a prompt of this page streams, or the transcript says
+    // the session is running.
+    function setWorking(on) {
+      if (on === working) return;
+      working = on;
+      if (typeof deps.onWorkingChange === 'function') deps.onWorkingChange(on);
+    }
+
+    // Fetch the transcript, then update the view in place: a reply that is
+    // already shown takes on its new parts (so it keeps playing and opened
+    // blocks stay open), and only what follows a mismatch is replaced. An
     // answer for a session that is no longer open, or older than a later
     // fetch, is dropped.
     function loadHistory(sessionId) {
@@ -434,12 +443,16 @@
 
     function reloadTranscript() {
       if (!activeId) return Promise.resolve([]);
-      return loadHistory(activeId).catch(function () { return []; });
+      return loadHistory(activeId).catch(function () {
+        if (!promptStreaming) setWorking(false);
+        return [];
+      });
     }
 
     function resetTranscript() {
       loadGen++;
       rendered = [];
+      setWorking(false);
       clearView();
     }
 
@@ -450,17 +463,22 @@
       messages.forEach(function (m) {
         var role = m.role === 'assistant' ? 'assistant' : 'user';
         var text = String(m.text == null ? '' : m.text).trim();
-        if (!text) return;
+        var parts = Array.isArray(m.parts) ? m.parts : text ? [{ type: 'text', id: '', text: text }] : [];
+        if (!text && !(role === 'assistant' && parts.length)) return;
         var last = turns[turns.length - 1];
-        if (role === 'assistant' && last && last.role === 'assistant') last.text += '\n\n' + text;
-        else turns.push({ role: role, text: text });
+        if (role === 'assistant' && last && last.role === 'assistant') {
+          last.text = last.text && text ? last.text + '\n\n' + text : last.text || text;
+          last.parts = last.parts.concat(parts);
+        } else {
+          turns.push({ role: role, text: text, parts: parts });
+        }
       });
       return turns;
     }
 
     function appendTurn(turn) {
       if (turn.role === 'assistant') {
-        if (typeof deps.appendAssistantMessage === 'function') return deps.appendAssistantMessage(turn.text);
+        if (typeof deps.appendAssistantMessage === 'function') return deps.appendAssistantMessage(turn.parts);
         var $ai = deps.appendMessage(turn.text, 'ai-message');
         return ($ai && $ai.length) ? $ai : $('.ai-message:last-child');
       }
@@ -468,19 +486,50 @@
       return ($user && $user.length) ? $user : $('.user-message:last-child');
     }
 
+    function turnKey(turn) { return (turn.role === 'assistant' ? 'a:' : 'u:') + bubbleKey(turn.text); }
+
+    function turnIds(turn) {
+      return turn.role === 'assistant' ? turn.parts.map(function (p) { return p.id; }).filter(Boolean) : [];
+    }
+
+    function showsTurn(entry, turn) {
+      if (entry.key === turnKey(turn)) return true;
+      return turnIds(turn).some(function (id) { return entry.ids.indexOf(id) !== -1; });
+    }
+
+    // Where the transcript starts in the view: it holds only the latest
+    // messages, so turns shown before them stay.
+    function transcriptStart(turns) {
+      for (var i = 0; turns.length && i < rendered.length; i++) {
+        var j = 0;
+        while (i + j < rendered.length && j < turns.length && j < 2 && showsTurn(rendered[i + j], turns[j])) j++;
+        if (j === 2 || (j && (i + j === rendered.length || j === turns.length))) return i;
+      }
+      return 0;
+    }
+
     function renderHistory(messages) {
       var turns = mergeTurns(messages);
-      var keys = turns.map(function (t) { return (t.role === 'assistant' ? 'a:' : 'u:') + bubbleKey(t.text); });
-      var same = 0;
-      while (same < rendered.length && same < keys.length && rendered[same].key === keys[same]) same++;
+      var start = transcriptStart(turns);
+      var same = start;
+      while (same < rendered.length && same - start < turns.length && showsTurn(rendered[same], turns[same - start])) {
+        var entry = rendered[same];
+        var turn = turns[same - start];
+        if (turnIds(turn).length && typeof deps.updateAssistantMessage === 'function') {
+          deps.updateAssistantMessage(entry.$el, turn.parts, same === start);
+        }
+        entry.key = turnKey(turn);
+        entry.ids = turnIds(turn);
+        same++;
+      }
       rendered.slice(same).forEach(function (entry) { entry.$el.remove(); });
       rendered = rendered.slice(0, same);
       var lastUser = null;
       if (same > 0 && rendered[same - 1].role === 'user-message') lastUser = rendered[same - 1].$el;
-      turns.slice(same).forEach(function (turn, offset) {
+      turns.slice(same - start).forEach(function (turn) {
         var role = turn.role === 'assistant' ? 'ai-message' : 'user-message';
         var $host = appendTurn(turn);
-        rendered.push({ role: role, key: keys[same + offset], $el: $host });
+        rendered.push({ role: role, key: turnKey(turn), ids: turnIds(turn), $el: $host });
         if (role === 'user-message') {
           lastUser = $host;
         } else if (lastUser && $host && $host.length) {
@@ -488,6 +537,8 @@
           lastUser = null;
         }
       });
+      var newest = messages[messages.length - 1];
+      setWorking(promptStreaming || !!(newest && newest.running));
     }
 
     // A chat prompt just streamed into the view: adopt its user and reply
@@ -498,7 +549,12 @@
         if (tracked.indexOf(this) !== -1) return;
         var $el = $(this);
         var role = $el.hasClass('ai-message') ? 'ai-message' : 'user-message';
-        rendered.push({ role: role, key: (role === 'ai-message' ? 'a:' : 'u:') + bubbleKey(bubbleText($el)), $el: $el });
+        rendered.push({
+          role: role,
+          key: (role === 'ai-message' ? 'a:' : 'u:') + bubbleKey(bubbleText($el)),
+          ids: role === 'ai-message' && typeof deps.assistantPartIds === 'function' ? deps.assistantPartIds($el) : [],
+          $el: $el
+        });
       });
     }
 
@@ -557,6 +613,7 @@
       closed = false;
       loadGen++;
       rendered = [];
+      setWorking(false);
       closeEventStream();
       if (typeof deps.onRemoteLeft === 'function') deps.onRemoteLeft();
       return Promise.resolve();
@@ -612,6 +669,7 @@
       }
       if (name === 'closed') {
         closed = true;
+        setWorking(false);
         closeEventStream();
         if (typeof deps.onRemoteClosed === 'function') deps.onRemoteClosed(activeSession);
         return { action: 'closed' };
@@ -622,6 +680,7 @@
     function notifyPromptStart(id) {
       if (id && activeId && id !== activeId) return;
       promptStreaming = true;
+      setWorking(true);
       promptProgress++;
     }
 
@@ -634,7 +693,10 @@
     function notifyPromptEnd(id, outcome) {
       if (id && activeId && id !== activeId) return Promise.resolve();
       promptStreaming = false;
-      if (outcome && outcome.failed && !pendingReload) return Promise.resolve();
+      if (outcome && outcome.failed && !pendingReload) {
+        setWorking(false);
+        return Promise.resolve();
+      }
       if (activeId) adoptStreamedBubbles();
       if (pendingReload && activeId) {
         pendingReload = false;
