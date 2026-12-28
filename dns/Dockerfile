@@ -1,6 +1,6 @@
 # Bridge-local DNS forwarder. Tracks the host resolver so the agent follows
 # host Wi-Fi DNS changes without container recreation. Standard library only.
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 # Explicit mode: the checkout may deny access to others, and this runs as 65534.
 # 0755 because COPY also applies it to the /opt/dns directory it creates.
