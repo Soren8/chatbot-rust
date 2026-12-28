@@ -115,16 +115,16 @@ dependencies {
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
-    implementation "androidx.biometric:biometric:1.1.0"
+    implementation "androidx.biometric:biometric:1.4.0"
     // Pure-Java Opus decoder for TTS clips (no NDK, no OEM codec variance).
     implementation "io.github.jaredmdobson:concentus:1.0.2"
     implementation project(':capacitor-cordova-android-plugins')
 
     implementation "androidx.car.app:app:1.4.0"
     implementation "androidx.car.app:app-projected:1.4.0"
-    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.30.0'
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.32.0'
     // Desktop native runtime lets JVM unit tests execute the exact packaged Silero model.
-    testImplementation 'com.microsoft.onnxruntime:onnxruntime:1.30.0'
+    testImplementation 'com.microsoft.onnxruntime:onnxruntime:1.32.0'
 }
 
 configurations.configureEach { configuration ->
