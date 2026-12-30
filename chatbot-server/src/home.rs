@@ -32,8 +32,14 @@ struct VoiceCapability {
 }
 
 #[derive(Serialize)]
+struct SttCapability {
+    privacy_level: PrivacyLevel,
+    streaming: bool,
+}
+
+#[derive(Serialize)]
 struct VoiceCapabilities {
-    stt: VoiceCapability,
+    stt: SttCapability,
     tts: VoiceCapability,
     tts_access: &'static str,
 }
@@ -197,7 +203,10 @@ pub async fn handle_home(request: Request<Body>) -> Result<Response<Body>, HttpE
         TtsAccess::Premium => "premium",
     };
     let voice_capabilities = VoiceCapabilities {
-        stt: VoiceCapability { privacy_level: policy.as_ref().map_or(PrivacyLevel::default_destination(), |p| p.stt) },
+        stt: SttCapability {
+            privacy_level: policy.as_ref().map_or(PrivacyLevel::default_destination(), |p| p.stt),
+            streaming: services.config_source().stt().streaming,
+        },
         tts: VoiceCapability { privacy_level: policy.as_ref().map_or(PrivacyLevel::default_destination(), |p| p.tts) },
         tts_access,
     };
@@ -465,7 +474,7 @@ mod tests {
             save_thoughts,
             send_thoughts,
             &VoiceCapabilities {
-                stt: VoiceCapability { privacy_level: PrivacyLevel::Private },
+                stt: SttCapability { privacy_level: PrivacyLevel::Private, streaming: false },
                 tts: VoiceCapability { privacy_level: PrivacyLevel::NonPrivate },
                 tts_access: "anyone",
             },

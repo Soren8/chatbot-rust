@@ -5,7 +5,7 @@ Minimal sample chart for the Rust **webserver** image. The GPU **voice-service**
 ## Sample-only values (unsupported)
 
 - `voiceService.enabled` is accepted but has **no effect**: no template under `templates/` reads `.Values.voiceService` and there is no voice-service Deployment. It exists only to document the intended topology. Run the standalone chatbot-voice service on the GPU host / bare metal (or a hosted OpenAI-compatible provider) and point the `tts:`/`stt:` blocks in the ConfigMap at it.
-- `stt_enabled` is a removed `.config.yml` key and the webserver refuses it; the `/stt` route always proxies to the `stt:` block's OpenAI-compatible `/audio/transcriptions` endpoint.
+- `stt_enabled` is a removed `.config.yml` key and the webserver refuses it; the `/stt` route always proxies to the `stt:` block's OpenAI-compatible `/audio/transcriptions` endpoint. With `stt.streaming: true` the browser also opens a WebSocket to `/stt/stream`, so an ingress in front of the webserver must allow WebSocket upgrades.
 
 ## Install
 

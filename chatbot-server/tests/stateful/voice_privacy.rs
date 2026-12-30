@@ -167,6 +167,7 @@ tts:
   privacy_level: {voice_level}
 stt:
   base_url: "http://{0}:{1}/v1"
+  streaming: true
   health_url: "http://{0}:{1}/health"
   privacy_level: {voice_level}
 "#, address.ip(), address.port())
@@ -488,4 +489,163 @@ async fn tts_legacy_hint_and_guest_set_rejection_never_issue_tokens_or_synthesiz
     assert_eq!(denied["error"], "set_id requires login");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     shutdown.send(()).unwrap(); server.await.unwrap();
+}
+
+type ClientSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Streaming voice service: one delta per audio message, then the byte count
+/// as the transcript. Counts opened and closed streams.
+async fn streaming_voice_stub() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    let opened = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let counters = (opened.clone(), closed.clone());
+    let router = Router::new().route("/v1/audio/transcriptions/stream", axum::routing::get(move |ws: WebSocketUpgrade| {
+        let (opened, closed) = counters.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                opened.fetch_add(1, Ordering::SeqCst);
+                let mut bytes = 0;
+                while let Some(Ok(message)) = socket.recv().await {
+                    let reply = match message {
+                        Message::Binary(audio) if &audio[..] == b"break" => json!({"type":"error","error":"internal detail"}),
+                        Message::Binary(audio) => { bytes += audio.len(); json!({"type":"delta","text":"word ","usage":1}) }
+                        Message::Text(text) => {
+                            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"type":"finish"}));
+                            json!({"type":"done","text":format!("{bytes} bytes")})
+                        }
+                        _ => break,
+                    };
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() { break; }
+                }
+                closed.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    (addr, opened, closed, server)
+}
+
+async fn serve(app: &Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    addr
+}
+
+async fn open_stream(addr: SocketAddr, session: &Session, start: Value) -> ClientSocket {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let mut request = format!("ws://{addr}/stt/stream").into_client_request().unwrap();
+    request.headers_mut().insert(header::COOKIE, session.cookie.parse().unwrap());
+    if !session.key.is_empty() {
+        request.headers_mut().insert("X-Enc-Key", session.key.parse().unwrap());
+    }
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    socket.send(Message::Text(start.to_string().into())).await.unwrap();
+    socket
+}
+
+async fn send_audio(socket: &mut ClientSocket, audio: &'static [u8]) {
+    use futures_util::SinkExt;
+    socket.send(tokio_tungstenite::tungstenite::Message::Binary(audio.into())).await.unwrap();
+}
+
+async fn next_event(socket: &mut ClientSocket) -> Value {
+    use futures_util::StreamExt;
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await;
+    match message {
+        Ok(Some(Ok(message))) if message.is_text() => serde_json::from_str(message.to_text().unwrap()).unwrap(),
+        other => panic!("expected a text message, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn streamed_speech_returns_text_while_audio_arrives_and_holds_the_set_mode() {
+    use futures_util::SinkExt;
+    let _guard = common::test_lock();
+    let (voice, opened, _, server) = streaming_voice_stub().await;
+    let (_workspace, app, first, second, _, set_id, version) = setup(voice).await;
+    let (status, changed) = json_post(&app, &second, "/set_privacy", json!({"set_id":set_id,"expected_version":version,"privacy_level":"non_private"})).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let version = changed["version"].as_u64().unwrap();
+    let to_private = json!({"set_id":set_id,"expected_version":version,"privacy_level":"private"});
+
+    let addr = serve(&app).await;
+    let mut socket = open_stream(addr, &first, json!({"type":"start","csrf_token":first.csrf,"set_id":set_id})).await;
+    send_audio(&mut socket, b"1234").await;
+    assert_eq!(next_event(&mut socket).await, json!({"type":"delta","text":"word "}), "only the transcript is relayed");
+    let (status, busy) = json_post(&app, &second, "/set_privacy", to_private.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+    send_audio(&mut socket, b"56").await;
+    assert_eq!(next_event(&mut socket).await["type"], "delta");
+    socket.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"finish"}).to_string().into())).await.unwrap();
+    assert_eq!(next_event(&mut socket).await, json!({"type":"done","text":"6 bytes"}));
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+    let mut status = StatusCode::CONFLICT;
+    for _ in 0..50 {
+        status = json_post(&app, &second, "/set_privacy", to_private.clone()).await.0;
+        if status == StatusCode::OK { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, StatusCode::OK, "the finished stream releases the set");
+    server.abort();
+}
+
+#[tokio::test]
+async fn streamed_speech_is_refused_before_the_voice_service_is_contacted() {
+    let _guard = common::test_lock();
+    let (voice, opened, _, server) = streaming_voice_stub().await;
+    // The set stays private while the destination is non_private.
+    let (_workspace, app, first, _, visitor, set_id, _) = setup(voice).await;
+    let addr = serve(&app).await;
+    let locked = Session { cookie: first.cookie.clone(), csrf: first.csrf.clone(), key: String::new() };
+    for (session, start, expected) in [
+        (&first, json!({"type":"start","csrf_token":"forged","set_id":set_id}), "Invalid or missing CSRF token"),
+        (&first, json!({"type":"start","set_id":set_id}), "expected a start message"),
+        (&first, json!({"type":"finish"}), "expected a start message"),
+        (&first, json!({"type":"start","csrf_token":first.csrf,"set_id":set_id}), "privacy_restricted"),
+        (&first, json!({"type":"start","csrf_token":first.csrf}), "privacy_restricted"),
+        (&first, json!({"type":"start","csrf_token":first.csrf,"set_id":set_id,"remote_session_id":"x"}), "set_id and remote_session_id are exclusive"),
+        (&first, json!({"type":"start","csrf_token":first.csrf,"remote_session_id":"x"}), "not found"),
+        (&locked, json!({"type":"start","csrf_token":first.csrf,"set_id":set_id}), "Encryption key required. Please unlock."),
+        (&visitor, json!({"type":"start","csrf_token":visitor.csrf,"set_id":set_id}), "set_id requires login"),
+    ] {
+        let mut socket = open_stream(addr, session, start.clone()).await;
+        assert_eq!(next_event(&mut socket).await, json!({"type":"error","error":expected}), "{start}");
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn streamed_speech_reports_backend_failure_and_stops_when_the_client_leaves() {
+    let _guard = common::test_lock();
+    let (voice, opened, closed, server) = streaming_voice_stub().await;
+    let (_workspace, app, _, _, visitor, _, _) = setup(voice).await;
+    let addr = serve(&app).await;
+    let start = json!({"type":"start","csrf_token":visitor.csrf});
+
+    let mut socket = open_stream(addr, &visitor, start.clone()).await;
+    send_audio(&mut socket, b"break").await;
+    assert_eq!(next_event(&mut socket).await, json!({"type":"error","error":"STT backend provider error"}));
+
+    let mut socket = open_stream(addr, &visitor, start.clone()).await;
+    send_audio(&mut socket, b"12").await;
+    assert_eq!(next_event(&mut socket).await["type"], "delta");
+    drop(socket);
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) == 2 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!((opened.load(Ordering::SeqCst), closed.load(Ordering::SeqCst)), (2, 2));
+
+    server.abort();
+    let _ = server.await;
+    let mut socket = open_stream(addr, &visitor, start).await;
+    assert_eq!(next_event(&mut socket).await, json!({"type":"error","error":"STT backend provider unreachable"}));
 }

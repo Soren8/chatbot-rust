@@ -290,7 +290,7 @@ function recorder(log, overrides) {
 const STUB_UNITS = [
   'ChatClipboard', 'ChatConversationMutations', 'ChatEncKeyGate', 'ChatHistoryImages', 'ChatHistoryView',
   'ChatPlaybackSource', 'ChatPrivacy', 'ChatScroll', 'ChatSessionClient', 'ChatStreamDecoder', 'ChatTtsPlayback',
-  'ChatVoiceCapture', 'ChatVoiceEvents', 'ChatVoiceLifecycle', 'ChatVoiceMode', 'ChatVoiceText',
+  'ChatVoiceCapture', 'ChatVoiceEvents', 'ChatVoiceLifecycle', 'ChatVoiceMode', 'ChatVoiceStream', 'ChatVoiceText',
   'NativeAudio', 'NativeBridge', 'bootstrap',
 ];
 

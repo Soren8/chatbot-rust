@@ -3,8 +3,9 @@ use std::time::Duration;
 use axum::{
     body::Body,
     extract::{FromRequest, Multipart},
-    http::{header, Request, Response, StatusCode},
+    http::{header, HeaderMap, Request, Response, StatusCode},
 };
+use chatbot_core::session::SessionContext;
 use once_cell::sync::Lazy;
 use reqwest::Client;
 use serde_json::Value;
@@ -15,6 +16,7 @@ use crate::http_error::{
     map_json_parse_err, map_response_build_err, map_serialization_err, map_session_err, HttpError,
 };
 use crate::services::AppServices;
+use crate::set_privacy_coordinator::ContentPermit;
 
 pub const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024; // 50 MB
 
@@ -144,97 +146,15 @@ pub async fn handle_stt(request: Request<Body>) -> Result<Response<Body>, HttpEr
         "STT audio received"
     );
 
-    // Privacy binding: the initiating conversation authorizes voice
-    // dispatch. Client-supplied privacy levels never authorize anything.
-    let data_context = crate::request_context::DataRequestContext::resolve(
-        &identity,
+    // The permit is held across the single outbound voice-service call.
+    let (session_context, _stt_permit) = authorize(
+        &services,
         &headers,
         cookie_header.as_deref(),
-        "stt::post::session",
-    )?;
-    let (session_context, encryption_key) = data_context.into_unverified_parts();
-    let chat = services.chat().clone();
-    let stt_level = services
-        .config_source()
-        .destination_policy()
-        .map(|policy| policy.stt)
-        .unwrap_or(chatbot_core::config::PrivacyLevel::NonPrivate);
-    // Shared set permits are held across the single outbound voice-service
-    // call so a mode change cannot slip between authorization and dispatch.
-    if set_id_raw.is_some() && remote_session_raw.is_some() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "set_id and remote_session_id are exclusive"));
-    }
-    let _stt_permit = match session_context.username.as_deref() {
-        Some(user) => {
-            if let Some(remote_session) = remote_session_raw.as_deref() {
-                // The remote view's audio feeds an owned live OpenCode
-                // session, a `non_private` destination
-                // (docs/opencode-remote.md); ownership is checked here.
-                chat.validate_encryption_key_for_user(user, encryption_key.as_ref())
-                    .map_err(map_encryption_key_validation_err)?;
-                if !services.remote().owns_session(user, remote_session) {
-                    return Err(api_error(StatusCode::NOT_FOUND, "not found"));
-                }
-                if !chatbot_core::config::destination_is_eligible(
-                    chatbot_core::config::PrivacyLevel::NonPrivate,
-                    stt_level,
-                ) {
-                    return Err(api_error_json(
-                        StatusCode::FORBIDDEN,
-                        serde_json::json!({"error":"privacy_restricted","destination":"stt"}),
-                    ));
-                }
-                None
-            } else if let Some(raw) = set_id_raw.as_deref() {
-                // Bound requests read the authoritative stored mode, which
-                // requires the valid per-request user key.
-                let key = encryption_key.as_ref().ok_or_else(|| {
-                    api_error(StatusCode::UNAUTHORIZED, "Encryption key required. Please unlock.")
-                })?;
-                chat.validate_encryption_key_for_user(user, Some(key))
-                    .map_err(map_encryption_key_validation_err)?;
-                let history = chat.history().map_err(|_| {
-                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "history unavailable")
-                })?;
-                let set_id =
-                    crate::set_privacy_coordinator::resolve_content_set(&history, user, Some(raw), None, key)
-                        .map_err(crate::set_privacy_coordinator::map_resolution_error)?;
-                let permit = services.set_privacy().content(user, set_id).await;
-                let level = history
-                    .privacy_level(user, set_id, key)
-                    .map_err(crate::set_privacy_coordinator::map_resolution_error)?;
-                if !chatbot_core::config::destination_is_eligible(level, stt_level) {
-                    return Err(api_error_json(
-                        StatusCode::FORBIDDEN,
-                        serde_json::json!({"error":"privacy_restricted","destination":"stt"}),
-                    ));
-                }
-                Some(permit)
-            } else {
-                chat.validate_encryption_key_for_user(user, encryption_key.as_ref())
-                    .map_err(map_encryption_key_validation_err)?;
-                if !chatbot_core::config::destination_is_eligible(
-                    chatbot_core::config::PrivacyLevel::Private,
-                    stt_level,
-                ) {
-                    return Err(api_error_json(
-                        StatusCode::FORBIDDEN,
-                        serde_json::json!({"error":"privacy_restricted","destination":"stt","hint":"bind_set_id"}),
-                    ));
-                }
-                None
-            }
-        }
-        None => {
-            if set_id_raw.is_some() {
-                return Err(api_error(StatusCode::BAD_REQUEST, "set_id requires login"));
-            }
-            if remote_session_raw.is_some() {
-                return Err(api_error(StatusCode::BAD_REQUEST, "remote_session_id requires login"));
-            }
-            None
-        }
-    };
+        set_id_raw.as_deref(),
+        remote_session_raw.as_deref(),
+    )
+    .await?;
 
     // Only an idempotent request needs the upload fingerprint.
     let operation = if headers.contains_key("idempotency-key") {
@@ -337,6 +257,108 @@ pub async fn handle_stt(request: Request<Body>) -> Result<Response<Body>, HttpEr
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(out))
         .map_err(|err| map_response_build_err(err, "stt::post::response"))
+}
+
+/// Authorizes sending one conversation's speech to the STT provider. The
+/// caller holds the returned set permit for as long as it sends audio, so a
+/// mode change cannot slip between authorization and dispatch.
+pub(crate) async fn authorize(
+    services: &AppServices,
+    headers: &HeaderMap,
+    cookie_header: Option<&str>,
+    set_id: Option<&str>,
+    remote_session: Option<&str>,
+) -> Result<(SessionContext, Option<ContentPermit>), HttpError> {
+    // Privacy binding: the initiating conversation authorizes voice
+    // dispatch. Client-supplied privacy levels never authorize anything.
+    let data_context = crate::request_context::DataRequestContext::resolve(
+        services.identity(),
+        headers,
+        cookie_header,
+        "stt::post::session",
+    )?;
+    let (session_context, encryption_key) = data_context.into_unverified_parts();
+    let chat = services.chat().clone();
+    let stt_level = services
+        .config_source()
+        .destination_policy()
+        .map(|policy| policy.stt)
+        .unwrap_or(chatbot_core::config::PrivacyLevel::NonPrivate);
+    if set_id.is_some() && remote_session.is_some() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "set_id and remote_session_id are exclusive"));
+    }
+    let permit = match session_context.username.as_deref() {
+        Some(user) => {
+            if let Some(remote_session) = remote_session {
+                // The remote view's audio feeds an owned live OpenCode
+                // session, a `non_private` destination
+                // (docs/opencode-remote.md); ownership is checked here.
+                chat.validate_encryption_key_for_user(user, encryption_key.as_ref())
+                    .map_err(map_encryption_key_validation_err)?;
+                if !services.remote().owns_session(user, remote_session) {
+                    return Err(api_error(StatusCode::NOT_FOUND, "not found"));
+                }
+                if !chatbot_core::config::destination_is_eligible(
+                    chatbot_core::config::PrivacyLevel::NonPrivate,
+                    stt_level,
+                ) {
+                    return Err(api_error_json(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({"error":"privacy_restricted","destination":"stt"}),
+                    ));
+                }
+                None
+            } else if let Some(raw) = set_id {
+                // Bound requests read the authoritative stored mode, which
+                // requires the valid per-request user key.
+                let key = encryption_key.as_ref().ok_or_else(|| {
+                    api_error(StatusCode::UNAUTHORIZED, "Encryption key required. Please unlock.")
+                })?;
+                chat.validate_encryption_key_for_user(user, Some(key))
+                    .map_err(map_encryption_key_validation_err)?;
+                let history = chat.history().map_err(|_| {
+                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "history unavailable")
+                })?;
+                let set_id =
+                    crate::set_privacy_coordinator::resolve_content_set(&history, user, Some(raw), None, key)
+                        .map_err(crate::set_privacy_coordinator::map_resolution_error)?;
+                let permit = services.set_privacy().content(user, set_id).await;
+                let level = history
+                    .privacy_level(user, set_id, key)
+                    .map_err(crate::set_privacy_coordinator::map_resolution_error)?;
+                if !chatbot_core::config::destination_is_eligible(level, stt_level) {
+                    return Err(api_error_json(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({"error":"privacy_restricted","destination":"stt"}),
+                    ));
+                }
+                Some(permit)
+            } else {
+                chat.validate_encryption_key_for_user(user, encryption_key.as_ref())
+                    .map_err(map_encryption_key_validation_err)?;
+                if !chatbot_core::config::destination_is_eligible(
+                    chatbot_core::config::PrivacyLevel::Private,
+                    stt_level,
+                ) {
+                    return Err(api_error_json(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({"error":"privacy_restricted","destination":"stt","hint":"bind_set_id"}),
+                    ));
+                }
+                None
+            }
+        }
+        None => {
+            if set_id.is_some() {
+                return Err(api_error(StatusCode::BAD_REQUEST, "set_id requires login"));
+            }
+            if remote_session.is_some() {
+                return Err(api_error(StatusCode::BAD_REQUEST, "remote_session_id requires login"));
+            }
+            None
+        }
+    };
+    Ok((session_context, permit))
 }
 
 fn extract_error(status: reqwest::StatusCode, body: &[u8]) -> String {

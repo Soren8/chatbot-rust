@@ -233,6 +233,10 @@ pub struct SttConfig {
     /// empty leaves routing unrestricted.
     #[serde(default, deserialize_with = "deserialize_trimmed_allowed_providers")]
     pub allowed_providers: Vec<String>,
+    /// The provider also serves chatbot-voice's streaming endpoint
+    /// (WebSocket `{base_url}/audio/transcriptions/stream`).
+    #[serde(default)]
+    pub streaming: bool,
 }
 
 /// An omitted `tts:` block targets the local chatbot-voice service.
@@ -263,6 +267,7 @@ impl Default for SttConfig {
             privacy_level: PrivacyLevel::default_destination(),
             health_url: Some(DEFAULT_VOICE_HEALTH_URL.to_string()),
             allowed_providers: Vec::new(),
+            streaming: false,
         }
     }
 }

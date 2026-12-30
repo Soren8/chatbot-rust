@@ -2867,8 +2867,80 @@ $(document).ready(function() {
     $micBtn.show();
   }
 
+  // Live recognition (static/voice-stream.js). The mic button and voice mode
+  // each own their streams, so stopping one leaves the other alone.
+  function createSpeechStreams() {
+    return ChatVoiceStream.createSpeechStreams({
+      isEnabled: function () {
+        const stt = window.APP_DATA.voiceCapabilities.stt;
+        return !!(stt && stt.streaming) && voicePathReady('stt');
+      },
+      createSocket: function () {
+        return new WebSocket(window.location.origin.replace(/^http/, 'ws') + '/stt/stream');
+      },
+      startMessage: function (binding) {
+        if (!isLiveVoiceBinding(binding)) throw new Error('Conversation changed');
+        const start = { csrf_token: withCsrf({})['X-CSRF-Token'] };
+        appendVoiceSetId({ append: function (name, value) { start[name] = value; } }, binding);
+        return start;
+      },
+      setTimeout: function (fn, ms) { return window.setTimeout(fn, ms); },
+      clearTimeout: function (id) { window.clearTimeout(id); },
+      log: function (msg) { nativeLog('VAD', msg); }
+    });
+  }
+  const micSpeechStreams = createSpeechStreams();
+  const voiceModeSpeechStreams = createSpeechStreams();
+
+  function startDictation(binding) {
+    const dictation = ChatVoiceStream.createDictation({
+      get: function () { return $('#user-input').val(); },
+      set: function (text) { $('#user-input').val(text); }
+    });
+    const speech = micSpeechStreams.open(binding, function (text) {
+      if (isLiveVoiceBinding(binding)) dictation.append(text);
+    });
+    return { dictation: dictation, speech: speech };
+  }
+
+  // Uses the streamed transcript, or uploads the recording without one.
+  async function finishDictation(binding, dictation, speech, encodeRecording) {
+    if (speech) {
+      let text = null;
+      try { text = await speech.finish(); } catch (err) { /* upload below */ }
+      if (!isLiveVoiceBinding(binding)) return;
+      if (text !== null) {
+        dictation.settle(text);
+        $('#user-input').focus();
+        return;
+      }
+    }
+    const { blob, filename } = await encodeRecording();
+    if (!isLiveVoiceBinding(binding)) return;
+    return fetchVoiceRetry('/stt', function () {
+      if (!isLiveVoiceBinding(binding)) throw new Error('Conversation changed');
+      const retryForm = new FormData();
+      appendVoiceSetId(retryForm, binding);
+      retryForm.append('audio', blob, filename);
+      return { method: 'POST', headers: withCsrf({}), body: retryForm };
+    })
+      .then(function (res) {
+        return res.json();
+      })
+      .then(function (data) {
+        if (!isLiveVoiceBinding(binding)) return;
+        dictation.settle(data.text || '');
+        $('#user-input').focus();
+      })
+      .catch(function (err) {
+        if (!isLiveVoiceBinding(binding)) return;
+        appendMessage(err && err.message ? err.message : String(err), 'error-message');
+      });
+  }
+
   let _nativeMicPcmChunks = []; // Int16Array chunks from NativeMic
   let _nativeMicBinding = null;
+  let _nativeMicDictation = null;
   let _mediaRecorder = null;
   let _audioChunks = [];
 
@@ -2883,6 +2955,8 @@ $(document).ready(function() {
         const binding = _nativeMicBinding;
         _nativeMicBinding = null;
         const chunks = _nativeMicPcmChunks;
+        const { dictation, speech } = _nativeMicDictation;
+        _nativeMicDictation = null;
         _nativeMicPcmChunks = [];
         $micBtn.removeClass('recording').text('\u{1F399}').attr('title', 'Voice Input');
 
@@ -2892,34 +2966,18 @@ $(document).ready(function() {
         }
 
         window.NativeMic.stop().then(async function () {
-          if (!isLiveVoiceBinding(binding) || chunks.length === 0) return;
-          const pcm16 = NativeAudio.mergePcm16Chunks(chunks);
-
-          const audioPayload = await NativeAudio.encodeAudioForStt(pcm16, NativeAudio.NATIVE_MIC_SAMPLE_RATE);
-          if (!isLiveVoiceBinding(binding)) return;
-          nativeLog('VAD', 'STT push-to-talk encoded format=' + audioPayload.filename + ' bytes=' + audioPayload.blob.size);
-
-          fetchVoiceRetry('/stt', function () {
-            if (!isLiveVoiceBinding(binding)) throw new Error('Conversation changed');
-            const retryForm = new FormData();
-            appendVoiceSetId(retryForm, binding);
-            retryForm.append('audio', audioPayload.blob, audioPayload.filename);
-            return { method: 'POST', headers: withCsrf({}), body: retryForm };
-          })
-            .then(function (res) {
-              return res.json();
-            })
-            .then(function (data) {
-              if (!isLiveVoiceBinding(binding)) return;
-              const current = $('#user-input').val();
-              const separator = current.trim() ? ' ' : '';
-              $('#user-input').val(current + separator + (data.text || '')).focus();
-            })
-            .catch(function (err) {
-              if (!isLiveVoiceBinding(binding)) return;
-              appendMessage(err && err.message ? err.message : String(err), 'error-message');
-            });
+          if (!isLiveVoiceBinding(binding) || chunks.length === 0) {
+            if (speech) speech.abort();
+            return;
+          }
+          await finishDictation(binding, dictation, speech, async function () {
+            const pcm16 = NativeAudio.mergePcm16Chunks(chunks);
+            const audioPayload = await NativeAudio.encodeAudioForStt(pcm16, NativeAudio.NATIVE_MIC_SAMPLE_RATE);
+            nativeLog('VAD', 'STT push-to-talk encoded format=' + audioPayload.filename + ' bytes=' + audioPayload.blob.size);
+            return audioPayload;
+          });
         }).catch(function (err) {
+          if (speech) speech.abort();
           appendMessage(err && err.message ? err.message : String(err), 'error-message');
         });
         return;
@@ -2934,20 +2992,26 @@ $(document).ready(function() {
       window.NativeMic.requestPermission().then(function (result) {
         if (!result.granted) throw new Error('Microphone permission denied');
         if (!isLiveVoiceBinding(startBinding)) return;
+        const recording = startDictation(startBinding);
+        _nativeMicDictation = recording;
         _nativeMicListener = window.NativeMic.addListener('nativeMicData', function (data) {
           if (data && data.data) {
-            recordingChunks.push(NativeAudio.decodeNativePcmBase64(data.data));
+            const pcm16 = NativeAudio.decodeNativePcmBase64(data.data);
+            recordingChunks.push(pcm16);
+            if (recording.speech) recording.speech.push(pcm16);
           }
         });
         return window.NativeMic.start();
       }).then(function () {
         if (!isLiveVoiceBinding(startBinding)) {
           if (_nativeMicListener) { _nativeMicListener.remove(); _nativeMicListener = null; }
+          micSpeechStreams.abortAll();
           window.NativeMic.stop().catch(function () {});
           return;
         }
         $micBtn.addClass('recording').html('&#x23F9;').attr('title', 'Stop Recording');
       }).catch(function (err) {
+        micSpeechStreams.abortAll();
         appendMessage('Microphone access denied: ' + (err && err.message ? err.message : String(err)), 'error-message');
       });
     });
@@ -2955,6 +3019,30 @@ $(document).ready(function() {
 
   // Browser mic push-to-talk (fallback)
   if (useBrowserMic) {
+    // Recording starts once the tap delivers audio, so that the stream hears
+    // the first word too; a browser without one uploads the recording.
+    async function tapForSpeech(stream, speech) {
+      const opening = ChatVoiceStream.tapMicrophone({
+        AudioContext: window.AudioContext,
+        AudioWorkletNode: window.AudioWorkletNode,
+        stream: stream,
+        onSamples: function (samples) { speech.push(samples); }
+      });
+      let timer;
+      const late = new Promise(function (resolve, reject) {
+        timer = window.setTimeout(function () { reject(new Error('microphone tap timed out')); }, 1000);
+      });
+      try {
+        return await Promise.race([opening, late]);
+      } catch (err) {
+        speech.abort();
+        opening.then(function (tap) { tap.stop(); }, function () {});
+        return null;
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
+
     $micBtn.on('click', function () {
       if (_mediaRecorder && _mediaRecorder.state === 'recording') {
         _mediaRecorder.stop();
@@ -2963,8 +3051,15 @@ $(document).ready(function() {
       if (!voicePathReady('stt')) return;
 
       const binding = captureVoiceBinding();
-      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-        if (!isLiveVoiceBinding(binding)) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(async function (stream) {
+        const { dictation, speech } = startDictation(binding);
+        const tap = speech && await tapForSpeech(stream, speech);
+        if (!isLiveVoiceBinding(binding)) {
+          if (tap) tap.stop();
+          if (speech) speech.abort();
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          return;
+        }
         _audioChunks = [];
         _mediaRecorder = new MediaRecorder(stream);
         const recorder = _mediaRecorder;
@@ -2975,33 +3070,18 @@ $(document).ready(function() {
         };
 
         _mediaRecorder.onstop = function () {
+          if (tap) tap.stop();
           stream.getTracks().forEach(function (t) { t.stop(); });
           if (_mediaRecorder === recorder) {
             $micBtn.removeClass('recording').text('\u{1F399}').attr('title', 'Voice Input');
           }
-          if (!isLiveVoiceBinding(binding)) return;
-          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-
-          fetchVoiceRetry('/stt', function () {
-            if (!isLiveVoiceBinding(binding)) throw new Error('Conversation changed');
-            const retryForm = new FormData();
-            appendVoiceSetId(retryForm, binding);
-            retryForm.append('audio', blob, 'recording.webm');
-            return { method: 'POST', headers: withCsrf({}), body: retryForm };
-          })
-            .then(function (res) {
-              return res.json();
-            })
-            .then(function (data) {
-              if (!isLiveVoiceBinding(binding)) return;
-              const current = $('#user-input').val();
-              const separator = current.trim() ? ' ' : '';
-              $('#user-input').val(current + separator + (data.text || '')).focus();
-            })
-            .catch(function (err) {
-              if (!isLiveVoiceBinding(binding)) return;
-              appendMessage(err && err.message ? err.message : String(err), 'error-message');
-            });
+          if (!isLiveVoiceBinding(binding)) {
+            if (speech) speech.abort();
+            return;
+          }
+          finishDictation(binding, dictation, speech, async function () {
+            return { blob: new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }), filename: 'recording.webm' };
+          });
         };
 
         _mediaRecorder.start();
@@ -3030,6 +3110,7 @@ $(document).ready(function() {
     voicePathReady: function (path) { return voicePathReady(path); },
     useNativeMic: function () { return window.nativeMicAvailable && isMobile; },
     nativeMic: function () { return window.NativeMic || null; },
+    abortSpeechStreams: function () { voiceModeSpeechStreams.abortAll(); },
     getRecoverNativeVoice: function () { return window._recoverNativeVoice || null; },
     createNativeBridge: function (registry, onError) {
       return new ChatVoiceCapture.NativeMicUtteranceVAD(createNativeVadHost(registry), onError);
@@ -3141,6 +3222,7 @@ $(document).ready(function() {
       reportThrottled: function (key, windowMs, kind, msg) { reportVoiceThrottled(key, windowMs, kind, msg); },
       isVoiceModeActive: function () { return !!window.voiceModeActive; },
       onBargeIn: function () { handleBargeIn(); },
+      openSpeechStream: function (binding) { return voiceModeSpeechStreams.open(binding); },
       onUtteranceEnd: function (binding) { handleSpeechEnd(undefined, binding); },
       onUtteranceRejected: function () { voiceMode.noteUtteranceRejected(); },
       captureBinding: function () { return captureVoiceBinding(); },
@@ -3164,7 +3246,8 @@ $(document).ready(function() {
       log: function (tag, msg) { nativeLog(tag, msg); },
       report: function (kind, msg) { reportVoice(kind, msg); },
       onBargeIn: function () { handleBargeIn(); },
-      onSpeechEnd: function (audio, binding) { handleSpeechEnd(audio, binding); },
+      openSpeechStream: function (binding) { return voiceModeSpeechStreams.open(binding); },
+      onSpeechEnd: function (audio, binding, stream) { handleSpeechEnd(audio, binding, stream); },
       onUtteranceRejected: function () { voiceMode.noteUtteranceRejected(); },
       captureBinding: function () { return captureVoiceBinding(); },
       onUtteranceStartedAt: function (ts) { voiceMode.noteUtteranceStartedAt(ts); }
@@ -3417,8 +3500,8 @@ $(document).ready(function() {
     return finalText;
   }
 
-  function handleSpeechEnd(vadAudio, binding) {
-    return voiceMode.handleSpeechEnd(vadAudio, binding);
+  function handleSpeechEnd(vadAudio, binding, stream) {
+    return voiceMode.handleSpeechEnd(vadAudio, binding, stream);
   }
 
   document.addEventListener('visibilitychange', function () {

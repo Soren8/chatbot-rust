@@ -24,6 +24,7 @@
   // syncSendButtonState(), getSttAbort(), setSttAbort(controller),
   // createAbortController(), setTimeout(fn, ms), clearTimeout(id), now(),
   // nativeAudio, postVoiceSttXhr(url, buildOptions), createFormData(),
+  // abortSpeechStreams(),
   // appendVoiceSetId(form, binding), isLiveVoiceBinding(binding), voiceText,
   // chatRequests, isSendButtonGenerating(), lastUserMessage() -> handle|null,
   // nextAiMessage(userHandle) -> element|null, applyVoiceAmend(handle, text),
@@ -105,6 +106,23 @@
       controllers.forEach(function (controller) {
         try { controller.abort(); } catch (e) { /* ignore */ }
       });
+      deps.abortSpeechStreams();
+    }
+
+    // Text of an utterance recognized while it was spoken, or null when it
+    // has to be uploaded.
+    async function streamedTranscript(stream, signal) {
+      if (!stream) return null;
+      signal.addEventListener('abort', stream.abort, { once: true });
+      try {
+        var text = await stream.finish();
+        deps.reportVoice('VOICE', 'STT streamed');
+        return text;
+      } catch (err) {
+        if (signal.aborted) throw err;
+        deps.reportVoice('VOICE', 'STT stream failed (' + err.message + '), uploading');
+        return null;
+      }
     }
 
     // Pending amend flush and barge-in resume check belong to the session.
@@ -592,7 +610,7 @@
       return true;
     }
 
-    async function handleSpeechEnd(vadAudio, binding) {
+    async function handleSpeechEnd(vadAudio, binding, stream) {
       binding = binding || (nativeMicBridge && nativeMicBridge.completedBinding);
       desktopUtteranceOpen = false;
       console.log('[VAD] handleSpeechEnd called, vadSttInProgress=', vadSttInProgress);
@@ -600,14 +618,22 @@
         // A stuck flag deadlocks voice with the button green; make it visible.
         deps.reportVoiceThrottled('stt-overlap', 30000, 'VOICE',
           'handleSpeechEnd skipped: STT already in flight');
+        if (stream) stream.abort();
         return;
       }
+      if (!stream && nativeMicBridge && nativeMicBridge.takeSpeechStream) {
+        stream = nativeMicBridge.takeSpeechStream();
+      }
       if (!deps.isActive()) {
+        if (stream) stream.abort();
         deps.reportVoiceThrottled('stt-inactive', 30000, 'VOICE',
           'handleSpeechEnd skipped: voice mode inactive');
         return;
       }
-      if (!deps.isLiveVoiceBinding(binding)) return;
+      if (!deps.isLiveVoiceBinding(binding)) {
+        if (stream) stream.abort();
+        return;
+      }
       var sessionGeneration = voiceModeSessionGeneration;
       // The upload owns its controller so stop() and pauseForPhoneCall()
       // always reach it. A live shared controller still aborts it as before;
@@ -637,7 +663,8 @@
       var nativeAudio = deps.nativeAudio;
       var routed = false;
       try {
-        var audioPayload;
+        var speech;
+        var source;
         if (nativeMicBridge && nativeMicBridge.hasSpeechCapture()) {
           var pcm16 = nativeMicBridge.takeSpeechPcm16 ? nativeMicBridge.takeSpeechPcm16() : null;
           if (!pcm16 || pcm16.length * 2 < nativeAudio.SPEECH_MIN_PCM_BYTES) {
@@ -646,43 +673,46 @@
               + (pcm16 ? pcm16.length * 2 : 0));
             return;
           }
-          audioPayload = await nativeAudio.encodeAudioForStt(pcm16, nativeAudio.NATIVE_MIC_SAMPLE_RATE);
-          deps.log('VAD', 'STT native encoded format=' + audioPayload.filename + ' bytes=' + audioPayload.blob.size);
-          deps.reportVoice('VOICE', 'STT upload start format=' + audioPayload.filename
-            + ' bytes=' + audioPayload.blob.size);
+          speech = pcm16;
+          source = 'native';
         } else if (vadAudio && vadAudio.length) {
-          audioPayload = await nativeAudio.encodeAudioForStt(vadAudio, nativeAudio.NATIVE_MIC_SAMPLE_RATE);
-          deps.log('VAD', 'STT desktop encoded format=' + audioPayload.filename + ' bytes=' + audioPayload.blob.size);
-          deps.reportVoice('VOICE', 'STT upload start format=' + audioPayload.filename
-            + ' bytes=' + audioPayload.blob.size);
+          speech = vadAudio;
+          source = 'desktop';
         } else {
           deps.reportVoice('VOICE-ERROR', 'STT skipped: no speech captured');
           return;
         }
-        if (!deps.isLiveVoiceBinding(binding)) return;
-        var sttOut = await deps.postVoiceSttXhr('/stt', function () {
-          if (!deps.isLiveVoiceBinding(binding)) throw new Error('Conversation changed');
-          var retryForm = deps.createFormData();
-          deps.appendVoiceSetId(retryForm, binding);
-          retryForm.append('audio', audioPayload.blob, audioPayload.filename);
-          return {
-            method: 'POST',
-            headers: deps.withCsrf({}),
-            body: retryForm,
-            bodyBytes: audioPayload.blob.size,
-            signal: sttSignal
-          };
-        });
-        var sttNet = sttOut.net || { bytes: audioPayload.blob.size, upMs: 0 };
-        deps.reportVoice('VOICE', 'STT net: bytes=' + sttNet.bytes
-          + ' upMs=' + sttNet.upMs
-          + ' upKbps=' + (sttNet.upMs > 0 ? ((sttNet.bytes * 8) / sttNet.upMs).toFixed(1) : 'n/a'));
+        var transcript = await streamedTranscript(stream, sttSignal);
+        if (transcript === null) {
+          var audioPayload = await nativeAudio.encodeAudioForStt(speech, nativeAudio.NATIVE_MIC_SAMPLE_RATE);
+          deps.log('VAD', 'STT ' + source + ' encoded format=' + audioPayload.filename + ' bytes=' + audioPayload.blob.size);
+          deps.reportVoice('VOICE', 'STT upload start format=' + audioPayload.filename
+            + ' bytes=' + audioPayload.blob.size);
+          if (!deps.isLiveVoiceBinding(binding)) return;
+          var sttOut = await deps.postVoiceSttXhr('/stt', function () {
+            if (!deps.isLiveVoiceBinding(binding)) throw new Error('Conversation changed');
+            var retryForm = deps.createFormData();
+            deps.appendVoiceSetId(retryForm, binding);
+            retryForm.append('audio', audioPayload.blob, audioPayload.filename);
+            return {
+              method: 'POST',
+              headers: deps.withCsrf({}),
+              body: retryForm,
+              bodyBytes: audioPayload.blob.size,
+              signal: sttSignal
+            };
+          });
+          var sttNet = sttOut.net || { bytes: audioPayload.blob.size, upMs: 0 };
+          deps.reportVoice('VOICE', 'STT net: bytes=' + sttNet.bytes
+            + ' upMs=' + sttNet.upMs
+            + ' upKbps=' + (sttNet.upMs > 0 ? ((sttNet.bytes * 8) / sttNet.upMs).toFixed(1) : 'n/a'));
+        }
         if (!deps.isActive() || sessionGeneration !== voiceModeSessionGeneration || !deps.isLiveVoiceBinding(binding)) {
           deps.reportVoice('VOICE', 'STT response discarded: session ended mid-upload');
           return;
         }
-        var data = JSON.parse(sttOut.responseText);
-        var text = (data.text || '').trim();
+        if (transcript === null) transcript = JSON.parse(sttOut.responseText).text;
+        var text = (transcript || '').trim();
 
         if (text && deps.isActive()
             && sessionGeneration === voiceModeSessionGeneration && deps.isLiveVoiceBinding(binding)) {
@@ -706,6 +736,7 @@
         }
       } finally {
         sttUploadControllers.delete(uploadController);
+        if (stream) stream.abort();
         if (forwardSharedAbort) sharedStt.signal.removeEventListener('abort', forwardSharedAbort);
         if (sessionGeneration === voiceModeSessionGeneration) {
           vadSttInProgress = false;

@@ -47,6 +47,7 @@ mod search;
 mod sets;
 mod signup;
 pub mod stt;
+mod stt_stream;
 pub mod test_instrumentation;
 mod tools;
 mod tts;
@@ -378,6 +379,7 @@ pub fn build_router_with_services(
             post(stt::handle_stt)
                 .layer(DefaultBodyLimit::max(stt::MAX_AUDIO_BYTES + 2 * 1024 * 1024)),
         )
+        .route("/stt/stream", get(stt_stream::handle_stt_stream))
         .route("/client_logs", post(client_logs::handle_client_logs))
         .route("/regenerate", post(regenerate::handle_regenerate))
         .layer(middleware::from_fn(rate_limit_middleware::middleware));

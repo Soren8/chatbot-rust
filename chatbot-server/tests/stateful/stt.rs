@@ -680,3 +680,21 @@ async fn stt_logs_received_codec_and_compression_flag_at_info() {
     shutdown.send(()).ok();
     handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn streaming_is_off_unless_the_provider_is_configured_for_it() {
+    common::init_tracing();
+    let _lock = common::test_lock();
+    let _workspace = TestWorkspace::with_config(&stt_test_config("127.0.0.1", 9));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(resolve_static_root());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    match tokio_tungstenite::connect_async(format!("ws://{addr}/stt/stream")).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        other => panic!("expected a refused handshake, got {other:?}"),
+    }
+    server.abort();
+}

@@ -140,7 +140,7 @@ A connected OpenCode session is a conversation, picked where saved chats are pic
 - Voice mode works in the remote view like in any chat: replies to chat
   prompts are spoken; transcript reloads are not.
 - Speech-to-text from the remote view sends `remote_session_id` instead of
-  `set_id`. `/stt` checks that the user owns that live session and admits the
+  `set_id`. `/stt` (and `/stt/stream`) checks that the user owns that live session and admits the
   audio at the session's `non_private` level, so STT works whatever the STT
   destination's privacy level. Another user's or an unknown session is a
   404; sending both bindings is a 400.

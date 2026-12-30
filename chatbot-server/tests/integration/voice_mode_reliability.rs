@@ -38,6 +38,13 @@ fn voice_mode_turn_routing() {
     run_fixture("voice_mode_session_test.js", &["turns"]);
 }
 
+/// Live recognition: start message, PCM batches, text, abort, and failures
+/// that hand the recording back to the upload path; dictation into the input.
+#[test]
+fn voice_stream_client() {
+    run_fixture("voice_stream_test.js", &[]);
+}
+
 /// Native Silero utterance capture: stop rendezvous, dropped PCM after stop,
 /// short-sound rejection, mid-sentence pauses, pre-roll and listen cooldown.
 #[test]

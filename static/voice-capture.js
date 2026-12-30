@@ -21,6 +21,10 @@
   // - isVoiceModeActive: () => bool (voice-mode flag adapter)
   // - onBargeIn: handleBargeIn (pause TTS)
   // - onUtteranceEnd: native utterance completion (chat runs STT upload)
+  // - openSpeechStream(binding): optional; a live recognition stream
+  //   (static/voice-stream.js) or null, fed from utterance start and aborted
+  //   when the utterance is discarded. The bridge hands a completed one over
+  //   through takeSpeechStream(), desktop through onSpeechEnd.
   // - onUtteranceRejected: an utterance closed too short to upload (native
   //   and desktop; a barge-in pause may resume)
   // - onUtteranceStartedAt/captureBinding: utterance start handoff (chat
@@ -33,7 +37,7 @@
   // - desktop host: vadLib (vad.MicVAD), nativeAudio, voiceLifecycle, now,
   //   log/report, onBargeIn, onUtteranceRejected,
   //   onUtteranceStartedAt/captureBinding, and
-  //   onSpeechEnd(audio, binding) in place of onUtteranceEnd
+  //   onSpeechEnd(audio, binding, stream) in place of onUtteranceEnd
   // No window/document access inside. Both platforms run the same
   // SileroUtteranceGate over Silero v5 scores.
 
@@ -49,8 +53,25 @@ SileroUtteranceGate.prototype._initGate = function (host) {
   this.preRollBuffer = new host.nativeAudio.Pcm16RingBuffer(host.nativeAudio.SPEECH_PREROLL_SAMPLES);
   this.utteranceChunks = [];
   this.utteranceBinding = null;
+  this.speechStream = null;
   this.inSpeech = false;
   this._resetSpeechCounters();
+};
+
+SileroUtteranceGate.prototype._appendSpeech = function (copy) {
+  this.utteranceChunks.push(copy);
+  if (this.speechStream) this.speechStream.push(copy);
+};
+
+SileroUtteranceGate.prototype.takeSpeechStream = function () {
+  const stream = this.speechStream;
+  this.speechStream = null;
+  return stream;
+};
+
+SileroUtteranceGate.prototype._dropSpeechStream = function () {
+  const stream = this.takeSpeechStream();
+  if (stream) stream.abort();
 };
 
 SileroUtteranceGate.prototype._resetSpeechCounters = function () {
@@ -81,7 +102,7 @@ SileroUtteranceGate.prototype._onSileroFrame = function _onSileroFrame(copy, pro
 
 SileroUtteranceGate.prototype._accumulateUtterance = function _accumulateUtterance(copy, probability, durationMs) {
   var host = this._host;
-  this.utteranceChunks.push(copy);
+  this._appendSpeech(copy);
   if (probability >= 0.3) this.modelSpeech = true;
   else if (probability <= 0.25) this.modelSpeech = false;
   if (this.modelSpeech) {
@@ -107,6 +128,9 @@ SileroUtteranceGate.prototype._beginUtterance = function _beginUtterance() {
   this.speechActiveMs = initialSpeechMs;
   const preRoll = this.preRollBuffer.snapshotChunks();
   this.utteranceChunks = preRoll.length ? preRoll : startChunks;
+  this._dropSpeechStream();
+  this.speechStream = host.openSpeechStream ? host.openSpeechStream(this.utteranceBinding) : null;
+  if (this.speechStream) this.utteranceChunks.forEach(this.speechStream.push);
   host.log('VAD', 'utterance begin (startChunks=' + startChunks.length + ' preRoll=' + this.utteranceChunks.length + ')');
 };
 
@@ -121,6 +145,7 @@ SileroUtteranceGate.prototype._endUtterance = function _endUtterance() {
       + ' min=' + host.nativeAudio.SPEECH_MIN_ACTIVE_MS);
     host.report('VOICE', 'utterance rejected too short speechMs=' + speechActiveMs);
     this.utteranceChunks = [];
+    this._dropSpeechStream();
     this.utteranceBinding = null;
     if (typeof host.onUtteranceRejected === 'function') host.onUtteranceRejected();
     return;
@@ -174,7 +199,7 @@ NativeMicUtteranceVAD.prototype._onNativePcm = function _onNativePcm(pcm16, prob
   this.preRollBuffer.push(copy);
   this.chunkCount++;
   if (durationMs === 0) {
-    if (this.inSpeech) this.utteranceChunks.push(copy);
+    if (this.inSpeech) this._appendSpeech(copy);
     return;
   }
 
@@ -232,6 +257,7 @@ NativeMicUtteranceVAD.prototype.start = async function () {
     host.log('VAD', 'NativeMicUtteranceVAD start (native Silero)');
     this.preRollBuffer.clear();
     this.utteranceChunks = [];
+    this._dropSpeechStream();
     this.completedBinding = null;
     this.startGateChunks = [];
     this.inSpeech = false;
@@ -342,6 +368,7 @@ NativeMicUtteranceVAD.prototype.stop = async function () {
 
     this.preRollBuffer.clear();
     this.utteranceChunks = [];
+    this._dropSpeechStream();
     this.completedBinding = null;
     this.startGateChunks = [];
     if (host.registry.isCurrent(this)) {
@@ -371,6 +398,7 @@ NativeMicUtteranceVAD.prototype.onTtsPlaybackStarted = function () {
   this.preRollBuffer.clear();
   this.inSpeech = false;
   this.utteranceChunks = [];
+  this._dropSpeechStream();
   this.startGateChunks = [];
   this._resetSpeechCounters();
 };
@@ -396,7 +424,7 @@ DesktopUtteranceVAD.prototype._completeUtterance = function (binding) {
   const audio = new Float32Array(chunks.reduce(function (sum, c) { return sum + c.length; }, 0));
   let offset = 0;
   chunks.forEach(function (c) { audio.set(c, offset); offset += c.length; });
-  this._host.onSpeechEnd(audio, binding);
+  this._host.onSpeechEnd(audio, binding, this.takeSpeechStream());
 };
 
 // vad-web supplies Silero scores and 16 kHz frames; its own segmenter only

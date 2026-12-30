@@ -80,6 +80,7 @@ function rig(opts) {
         async reinitialize() {},
         hasSpeechCapture: () => bridge.capture,
         takeSpeechPcm16() { bridge.capture = false; return new Int16Array(bridge.pcmLength); },
+        takeSpeechStream() { const stream = bridge.stream; bridge.stream = null; return stream || null; },
         hasCompletedSpeechCapture: () => bridge.completed,
       };
       s.bridges.push(bridge);
@@ -135,6 +136,7 @@ function rig(opts) {
       s.sttCalls.push(call);
       return call.promise;
     },
+    abortSpeechStreams() { s.streamAborts = (s.streamAborts || 0) + 1; },
     createFormData() {
       const fields = [];
       return { fields, append(name, value, filename) { fields.push([name, value, filename]); } };
@@ -375,7 +377,50 @@ async function bargedRig(offset, opts) {
   return r;
 }
 
+function speechStream() {
+  const stream = deferred();
+  stream.aborted = false;
+  stream.finish = () => stream.promise;
+  stream.abort = () => { stream.aborted = true; stream.reject(new Error('aborted')); };
+  stream.promise.catch(() => {});
+  return stream;
+}
+
 const turnsCases = [
+  ['a streamed utterance is sent without an upload, and uploaded when the stream fails', async () => {
+    const r = await startedRig();
+    const bridge = r.s.bridges[0];
+    bridge.capture = true;
+    bridge.stream = speechStream();
+    bridge.stream.resolve(' spoken text ');
+    await r.voiceMode.handleSpeechEnd(undefined, binding);
+    assert.equal(r.s.sttCalls.length, 0);
+    assert.deepEqual(r.s.inputs, ['spoken text']);
+
+    const desktop = await startedRig({ native: false });
+    const failed = speechStream();
+    failed.reject(new Error('connection closed'));
+    const pending = desktop.voiceMode.handleSpeechEnd(new Float32Array(8000), binding, failed);
+    await flush();
+    desktop.s.sttCalls[0].resolve({ status: 200, responseText: JSON.stringify({ text: 'uploaded' }) });
+    await pending;
+    assert.deepEqual(desktop.s.inputs, ['uploaded']);
+    assert.deepEqual(desktop.s.appended, [], 'the user sees no error');
+  }],
+  ['stopping while a stream finishes ends it without an upload or an error', async () => {
+    const r = await startedRig();
+    const stream = speechStream();
+    r.s.bridges[0].capture = true;
+    r.s.bridges[0].stream = stream;
+    const pending = r.voiceMode.handleSpeechEnd(undefined, binding);
+    await flush();
+    r.voiceMode.stop(1);
+    await pending;
+    assert.equal(stream.aborted, true);
+    assert.equal(r.s.streamAborts, 1, 'an utterance still being spoken is dropped too');
+    assert.equal(r.s.sttCalls.length, 0);
+    assert.deepEqual([r.s.inputs, r.s.appended], [[], []]);
+  }],
   ['STT uploads the captured utterance with the conversation and logs the measured uplink', async () => {
     const r = await startedRig();
     const turn = await speak(r, 'hello there');

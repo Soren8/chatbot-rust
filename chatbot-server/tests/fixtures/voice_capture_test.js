@@ -50,6 +50,7 @@ function makeHost(lifecycle, hooks) {
     isVoiceModeActive: () => true,
     // handleBargeIn pauses TTS; the session the gate checks stays open.
     onBargeIn: () => { lifecycle.pauseForBargeIn(); if (hooks.onBargeIn) hooks.onBargeIn(); },
+    openSpeechStream: hooks.openSpeechStream,
     onUtteranceEnd: hooks.onUtteranceEnd || (() => {}),
     onUtteranceRejected: hooks.onUtteranceRejected || (() => {}),
     onUtteranceStartedAt: hooks.onUtteranceStartedAt || (() => {}),
@@ -84,6 +85,17 @@ function feedFresh(vad, probability, count, amplitude) {
       sendPacket(vad, duration, probability, amplitude);
     } while (duration === 0);
   }
+}
+
+// Records what a live recognition stream receives.
+function fakeStreams() {
+  const streams = [];
+  return { streams, open() {
+    const stream = { samples: 0, aborted: false,
+      push(chunk) { stream.samples += chunk.length; }, abort() { stream.aborted = true; } };
+    streams.push(stream);
+    return stream;
+  } };
 }
 
 function readyVad(tts, hooks) {
@@ -133,6 +145,33 @@ async function desktopVad(tts, hooks) {
 
 const groups = {
   'native-gate': [
+    ['a live stream hears exactly the captured utterance and is dropped with it', async () => {
+      const live = fakeStreams();
+      let ended = 0;
+      const { vad } = readyVad(false, { openSpeechStream: live.open, onUtteranceEnd: () => { ended++; } });
+      feedFresh(vad, 0.1, 20, 100);
+      assert.equal(live.streams.length, 0, 'silence is never streamed');
+      feedFresh(vad, 0.8, 40, 1000);
+      feedFresh(vad, 0, 60, 0);
+      assert.equal(ended, 1);
+      const stream = vad.takeSpeechStream();
+      assert.equal(stream, live.streams[0]);
+      assert.equal(stream.samples, vad.takeSpeechPcm16().length);
+      assert.equal(stream.aborted, false);
+      assert.equal(vad.takeSpeechStream(), null);
+
+      feedFresh(vad, 0.8, 4, 1000);
+      feedFresh(vad, 0, 60, 0);
+      assert.equal(ended, 1, 'too short');
+      assert.equal(live.streams[1].aborted, true, 'a rejected sound');
+      feedFresh(vad, 0.8, 10, 1000);
+      vad.onTtsPlaybackStarted();
+      assert.equal(live.streams[2].aborted, true, 'an utterance discarded by playback');
+      feedFresh(vad, 0.8, 10, 1000);
+      await vad.stop();
+      assert.equal(live.streams[3].aborted, true, 'a stopped recorder');
+    }],
+
     ['loud confidence-negative coughs and background noise never start capture', () => {
       const { vad } = readyVad(false);
       feedFresh(vad, 0.05, 100, 24000);
@@ -376,6 +415,20 @@ const groups = {
   ],
 
   desktop: [
+    ['desktop hands the live stream over with the same audio', async () => {
+      const live = fakeStreams();
+      const ended = [];
+      const d = await desktopVad(false, { openSpeechStream: live.open,
+        onSpeechEnd: (audio, binding, stream) => ended.push([audio, stream]) });
+      await d.feed(0.1, 16);
+      await d.feed(0.8, 40);
+      await d.feed(0, 50);
+      assert.equal(ended.length, 1);
+      assert.equal(ended[0][1], live.streams[0]);
+      assert.equal(live.streams[0].samples, ended[0][0].length);
+      assert.equal(live.streams[0].aborted, false);
+    }],
+
     ['desktop ordinary speech is captured with onset padding', async () => {
       const ended = [];
       const d = await desktopVad(false, { onSpeechEnd: (audio) => ended.push(audio) });
