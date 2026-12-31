@@ -233,9 +233,9 @@ pub struct SttConfig {
     /// empty leaves routing unrestricted.
     #[serde(default, deserialize_with = "deserialize_trimmed_allowed_providers")]
     pub allowed_providers: Vec<String>,
-    /// The provider also serves chatbot-voice's streaming endpoint
-    /// (WebSocket `{base_url}/audio/transcriptions/stream`).
-    #[serde(default)]
+    /// Try chatbot-voice's streaming endpoint (WebSocket
+    /// `{base_url}/audio/transcriptions/stream`) before uploading a recording.
+    #[serde(default = "default_stt_streaming")]
     pub streaming: bool,
 }
 
@@ -267,7 +267,7 @@ impl Default for SttConfig {
             privacy_level: PrivacyLevel::default_destination(),
             health_url: Some(DEFAULT_VOICE_HEALTH_URL.to_string()),
             allowed_providers: Vec::new(),
-            streaming: false,
+            streaming: default_stt_streaming(),
         }
     }
 }
@@ -288,6 +288,10 @@ fn default_tts_model() -> String {
 
 fn default_stt_model() -> String {
     "parakeet-tdt-0.6b-v2".to_string()
+}
+
+fn default_stt_streaming() -> bool {
+    true
 }
 
 fn default_tts_sample_rate() -> u32 {
@@ -1787,6 +1791,17 @@ mod tests {
         assert_eq!(raw.stt.base_url, "http://localhost:5100/v1");
         assert_eq!(raw.stt.model_name, "parakeet-tdt-0.6b-v2");
         assert_eq!(raw.stt.health_url.as_deref(), Some("http://localhost:5100/health"));
+    }
+
+    #[test]
+    fn stt_streaming_is_on_unless_turned_off() {
+        for (yaml, streaming) in [
+            ("llms: []\n", true),
+            ("stt:\n  base_url: http://voice:5100/v1\nllms: []\n", true),
+            ("stt:\n  streaming: false\nllms: []\n", false),
+        ] {
+            assert_eq!(parse_yaml_config_contents(yaml).stt.streaming, streaming, "{yaml}");
+        }
     }
 
     #[test]

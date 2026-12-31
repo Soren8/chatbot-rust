@@ -7,7 +7,7 @@ const VoiceStream = require(path.join(process.argv[2], 'voice-stream.js'));
 
 function rig(opts) {
   opts = opts || {};
-  const r = { sockets: [], timers: [], texts: [] };
+  const r = { sockets: [], timers: [], delays: [], texts: [] };
   r.streams = VoiceStream.createSpeechStreams({
     isEnabled: () => opts.enabled !== false,
     createSocket() {
@@ -20,7 +20,7 @@ function rig(opts) {
       return socket;
     },
     startMessage: (binding) => ({ csrf_token: 't', set_id: binding.setId }),
-    setTimeout(fn) { r.timers.push(fn); return r.timers.length - 1; },
+    setTimeout(fn, ms) { r.delays.push(ms); r.timers.push(fn); return r.timers.length - 1; },
     clearTimeout(id) { r.timers[id] = null; },
     log() {},
   });
@@ -62,6 +62,34 @@ const cases = [
     assert.equal(samples(r.sockets[0]), 10);
     r.sockets[0].reply({ type: 'done', text: 'hi' });
     assert.equal(await finished, 'hi');
+  }],
+  ['a socket that is still not open at the end of speech gives up quickly', async () => {
+    const hung = rig();
+    const stream = hung.open();
+    stream.push(audio(1600));
+    const finished = stream.finish();
+    assert(hung.delays[0] <= 500, 'waits ' + hung.delays[0] + ' ms for the socket');
+    hung.timers[0]();
+    await assert.rejects(finished, /did not open/);
+    assert.equal(hung.sockets[0].closed, true);
+
+    const late = rig();
+    const recovered = late.open();
+    recovered.push(audio(1600));
+    const text = recovered.finish();
+    late.sockets[0].accept();
+    assert.equal(late.timers[0], null, 'the short wait ends when the socket opens');
+    assert.equal(late.delays[1], 5000, 'the transcript gets the full wait');
+    late.sockets[0].reply({ type: 'done', text: 'hi' });
+    assert.equal(await text, 'hi');
+    assert.equal(late.timers[1], null);
+
+    const open = rig();
+    const ready = open.open();
+    open.sockets[0].accept();
+    ready.push(audio(1600));
+    ready.finish().catch(() => {});
+    assert.deepEqual(open.delays, [5000]);
   }],
   ['float samples are clamped little-endian PCM16', async () => {
     const r = rig();

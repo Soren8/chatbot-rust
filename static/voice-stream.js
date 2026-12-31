@@ -21,6 +21,9 @@
   // Two seconds of unsent audio at the end of speech: the uplink cannot carry
   // raw audio, and a compressed upload is faster.
   var MAX_BACKLOG_BYTES = 64000;
+  // A socket still not open at the end of speech is probably held up by a proxy
+  // that does not forward WebSockets, so the upload starts almost at once.
+  var LATE_OPEN_TIMEOUT_MS = 500;
   var FINISH_TIMEOUT_MS = 5000;
   var OPEN = 1;
 
@@ -77,6 +80,11 @@
         if (waiter) waiter.reject(failure);
       }
 
+      function failAfter(ms, message) {
+        if (timer !== null) deps.clearTimeout(timer);
+        timer = deps.setTimeout(function () { fail(message); }, ms);
+      }
+
       function send(data) {
         if (socket.readyState !== OPEN) { unsent.push(data); return; }
         try { socket.send(data); } catch (err) { fail('send failed'); }
@@ -96,6 +104,7 @@
 
       socket.onopen = function () {
         if (closed) return;
+        if (finishing) failAfter(FINISH_TIMEOUT_MS, 'timed out');
         var start;
         try {
           start = Object.assign({ type: 'start' }, deps.startMessage(binding));
@@ -143,7 +152,8 @@
           finishing = true;
           return new Promise(function (resolve, reject) {
             waiter = { resolve: resolve, reject: reject };
-            timer = deps.setTimeout(function () { fail('timed out'); }, FINISH_TIMEOUT_MS);
+            if (socket.readyState === OPEN) failAfter(FINISH_TIMEOUT_MS, 'timed out');
+            else failAfter(LATE_OPEN_TIMEOUT_MS, 'connection did not open');
             flush();
             if (!closed) send(JSON.stringify({ type: 'finish' }));
           });

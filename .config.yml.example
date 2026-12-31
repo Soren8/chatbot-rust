@@ -36,8 +36,8 @@ stt:
   type: openai
   base_url: http://localhost:5100/v1     # POST {base_url}/audio/transcriptions
   model_name: parakeet-tdt-0.6b-v2
-  streaming: false                       # true when chatbot-voice runs in lightweight mode:
-                                         # speech is transcribed while the user talks
+  # streaming: false                     # Default true: transcribe while the user talks where the
+                                         # provider can (chatbot-voice in lightweight mode), else upload
   health_url: http://localhost:5100/health
   privacy_level: non_private
 # Hosted alternative (OpenRouter):
